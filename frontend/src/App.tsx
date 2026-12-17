@@ -1,0 +1,1265 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Cpu,
+  Crop,
+  FolderOpen,
+  Image as ImageIcon,
+  LayoutGrid,
+  Paintbrush,
+  Settings,
+  SlidersHorizontal,
+  Sparkles,
+  Tags,
+  Trash2,
+} from 'lucide-react';
+import { api } from './api';
+import { BulkTagsView } from './components/BulkTagsView';
+import { BulkTransformView } from './components/BulkTransformView';
+import { CaptionPanel } from './components/CaptionPanel';
+import { EditorCanvas, type EditorCanvasHandle } from './components/EditorCanvas';
+import { GalleryLanding } from './components/GalleryLanding';
+import { GallerySidebar } from './components/GallerySidebar';
+import { InlineExportName } from './components/InlineExportName';
+import { InpaintPanel } from './components/InpaintPanel';
+import { SettingsView } from './components/SettingsView';
+import { TransformPanel } from './components/TransformPanel';
+import {
+  DEFAULT_EDIT_STATE,
+  type AppSettings,
+  type AppView,
+  type BulkTagAction,
+  type BulkTransformRequest,
+  type CaptionRequest,
+  type EditorTool,
+  type HealthInfo,
+  type ImageEditState,
+  type InpaintMethod,
+  type MaskStroke,
+  type ProjectRecord,
+  type RightTab,
+  type WorkspaceImage,
+  type WorkspaceInfo,
+} from './types';
+
+const DEFAULT_CAPTION_CFG: CaptionRequest = {
+  mode: 'booru',
+  booru_model: 'pixai_v1',
+  natural_model: 'florence2_large',
+  florence_task: '<DETAILED_CAPTION>',
+  threshold: 0.35,
+  replace_underscores: true,
+  prefix: '',
+  suffix: '',
+  use_edited: true,
+  write_mode: 'replace',
+};
+
+const DEFAULT_SETTINGS: AppSettings = {
+  banned_tags: [],
+  auto_filter_banned: true,
+  default_target_mp: 1.0,
+  default_round_to: 64,
+  default_output_format: 'png',
+  default_upscaler: 'lanczos',
+  ui_font_scale: 100,
+  thumbnail_fit: 'cover',
+};
+
+export default function App() {
+  const [workspaceInput, setWorkspaceInput] = useState('');
+  const [outputInput, setOutputInput] = useState('');
+  const [projectName, setProjectName] = useState<string | null>(null);
+  const [workspaceDir, setWorkspaceDir] = useState<string | null>(null);
+  const [outputDir, setOutputDir] = useState<string | null>(null);
+  const [images, setImages] = useState<WorkspaceImage[]>([]);
+  const [selectedName, setSelectedName] = useState<string | null>(null);
+  const [cacheKeys, setCacheKeys] = useState<Record<string, number>>({});
+  const [view, setView] = useState<AppView>('gallery');
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [recentProjects, setRecentProjects] = useState<ProjectRecord[]>([]);
+  const [thumbSize, setThumbSize] = useState(190);
+  const [exportAutoRename, setExportAutoRename] = useState(false);
+  const [exportPrefix, setExportPrefix] = useState('');
+
+  // Editor state
+  const [rightTab, setRightTab] = useState<RightTab>('transform');
+  const [tool, setTool] = useState<EditorTool>('crop');
+  const [aspectRatio, setAspectRatio] = useState<number | null>(null);
+  const [undoStack, setUndoStack] = useState<Record<string, ImageEditState[]>>({});
+
+  // Inpaint state
+  const canvasRef = useRef<EditorCanvasHandle>(null);
+  const [strokes, setStrokes] = useState<MaskStroke[]>([]);
+  const [brushSize, setBrushSize] = useState(48);
+  const [eraser, setEraser] = useState(false);
+  const [inpaintMethod, setInpaintMethod] = useState<InpaintMethod>('opencv_telea');
+  const [inpaintRadius, setInpaintRadius] = useState(5);
+  const [inpaintPrompt, setInpaintPrompt] = useState('');
+  const [inpainting, setInpainting] = useState(false);
+
+  // Caption state
+  const [captionCfg, setCaptionCfg] = useState<CaptionRequest>(DEFAULT_CAPTION_CFG);
+  const [captioning, setCaptioning] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<{
+    label: string;
+    done: number;
+    total: number;
+    current: string;
+    cancelling: boolean;
+  } | null>(null);
+  const activeWsRef = useRef<WebSocket | null>(null);
+
+  // Misc UI state
+  const [exporting, setExporting] = useState(false);
+  const [opening, setOpening] = useState(false);
+  const [health, setHealth] = useState<HealthInfo | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const saveTimerRef = useRef<number | null>(null);
+  const prefsTimerRef = useRef<number | null>(null);
+
+  const persistProjectPrefsDebounced = useCallback(
+    (
+      nextCfg: CaptionRequest,
+      nextThumbSize: number,
+      nextAutoRename: boolean,
+      nextPrefix: string,
+    ) => {
+      if (!workspaceDir) return;
+      if (prefsTimerRef.current) window.clearTimeout(prefsTimerRef.current);
+      prefsTimerRef.current = window.setTimeout(() => {
+        api
+          .saveProjectPreferences({
+            caption_config: nextCfg,
+            thumb_size: nextThumbSize,
+            export_auto_rename: nextAutoRename,
+            export_prefix: nextPrefix,
+          })
+          .catch(() => {});
+      }, 300);
+    },
+    [workspaceDir],
+  );
+
+  const updateCaptionCfg = useCallback(
+    (patch: Partial<CaptionRequest>) => {
+      setCaptionCfg((prev) => {
+        const next = { ...prev, ...patch };
+        persistProjectPrefsDebounced(next, thumbSize, exportAutoRename, exportPrefix);
+        return next;
+      });
+    },
+    [persistProjectPrefsDebounced, thumbSize, exportAutoRename, exportPrefix],
+  );
+
+  const updateThumbSize = useCallback(
+    (nextSize: number) => {
+      setThumbSize(nextSize);
+      persistProjectPrefsDebounced(captionCfg, nextSize, exportAutoRename, exportPrefix);
+    },
+    [persistProjectPrefsDebounced, captionCfg, exportAutoRename, exportPrefix],
+  );
+
+  const updateExportRename = useCallback(
+    (nextAuto: boolean, nextPrefix: string) => {
+      setExportAutoRename(nextAuto);
+      setExportPrefix(nextPrefix);
+      persistProjectPrefsDebounced(captionCfg, thumbSize, nextAuto, nextPrefix);
+    },
+    [persistProjectPrefsDebounced, captionCfg, thumbSize],
+  );
+
+  const refreshHealth = useCallback(async () => {
+    try {
+      const h = await api.health();
+      setHealth(h);
+    } catch {
+      // backend may still be starting
+    }
+  }, []);
+
+  const refreshProjects = useCallback(async () => {
+    try {
+      const res = await api.listProjects();
+      setRecentProjects(res.projects);
+    } catch {
+      // ignore if backend starting
+    }
+  }, []);
+
+  useEffect(() => {
+    const scale = settings.ui_font_scale ?? 100;
+    document.documentElement.style.fontSize = `${scale}%`;
+  }, [settings.ui_font_scale]);
+
+  useEffect(() => {
+    refreshHealth();
+    refreshProjects();
+    api.getSettings().then(setSettings).catch(() => {});
+    const id = window.setInterval(refreshHealth, 15000);
+    return () => window.clearInterval(id);
+  }, [refreshHealth, refreshProjects]);
+
+  const showStatus = (msg: string) => {
+    setErrorMsg(null);
+    setStatusMsg(msg);
+  };
+
+  const showError = (err: unknown) => {
+    setErrorMsg(err instanceof Error ? err.message : String(err));
+  };
+
+  const selectedIndex = useMemo(
+    () => images.findIndex((i) => i.name === selectedName),
+    [images, selectedName],
+  );
+  const selectedImage = selectedIndex >= 0 ? images[selectedIndex] : null;
+
+  // Clear mask strokes when switching images
+  useEffect(() => {
+    setStrokes([]);
+  }, [selectedName]);
+
+  // Sync canvas tool with active tab
+  const selectTab = (tab: RightTab) => {
+    setRightTab(tab);
+    if (tab === 'inpaint') setTool('mask');
+    else if (tab === 'transform') setTool('crop');
+  };
+
+  const applyOpenedWorkspace = (data: WorkspaceInfo) => {
+    setProjectName(data.project_name);
+    setWorkspaceDir(data.workspace_dir);
+    setOutputDir(data.output_dir);
+    setWorkspaceInput(data.workspace_dir);
+    setOutputInput(data.output_dir);
+    setImages(data.images);
+    setSelectedName(data.images[0]?.name ?? null);
+    setCaptionCfg({ ...DEFAULT_CAPTION_CFG, ...(data.caption_config ?? {}) });
+    if (typeof data.thumb_size === 'number') setThumbSize(data.thumb_size);
+    setExportAutoRename(Boolean(data.export_auto_rename));
+    setExportPrefix(data.export_prefix ?? '');
+    setView('gallery');
+    setUndoStack({});
+    setStrokes([]);
+    refreshProjects();
+    showStatus(`Loaded "${data.project_name}" (${data.images.length} images) → ${data.output_dir}`);
+  };
+
+  const openProjectFolder = async (wsDir: string, outDir?: string, name?: string) => {
+    if (!wsDir.trim()) return;
+    setOpening(true);
+    setErrorMsg(null);
+    try {
+      const data = await api.openWorkspace(wsDir.trim(), outDir?.trim() || undefined, name?.trim() || undefined);
+      applyOpenedWorkspace(data);
+    } catch (err) {
+      showError(err);
+    } finally {
+      setOpening(false);
+    }
+  };
+
+  const handleOpenWorkspace = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    await openProjectFolder(workspaceInput, outputInput || undefined);
+  };
+
+  const handleOpenProjectFile = async (projFile: string) => {
+    setOpening(true);
+    setErrorMsg(null);
+    try {
+      const data = await api.openProjectFile(projFile);
+      applyOpenedWorkspace(data);
+    } catch (err) {
+      showError(err);
+    } finally {
+      setOpening(false);
+    }
+  };
+
+  const handleRemoveRecentProject = async (projFile: string) => {
+    try {
+      await api.removeRecentProject(projFile);
+      refreshProjects();
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handleRescanWorkspace = async () => {
+    if (!workspaceDir) return;
+    setOpening(true);
+    setErrorMsg(null);
+    try {
+      const prevCount = images.length;
+      const data = await api.rescanWorkspace();
+      setImages(data.images);
+      if (selectedName && !data.images.some((i) => i.name === selectedName)) {
+        setSelectedName(data.images[0]?.name ?? null);
+      }
+      refreshProjects();
+      const diff = data.images.length - prevCount;
+      const diffNote = diff > 0 ? ` (+${diff} new)` : diff < 0 ? ` (${diff} removed)` : ' (no changes)';
+      showStatus(`Rescanned "${data.project_name}": ${data.images.length} images${diffNote}`);
+    } catch (err) {
+      showError(err);
+    } finally {
+      setOpening(false);
+    }
+  };
+
+  const handleCloseProject = () => {
+    setProjectName(null);
+    setWorkspaceDir(null);
+    setOutputDir(null);
+    setImages([]);
+    setSelectedName(null);
+    setView('gallery');
+    refreshProjects();
+  };
+
+  const persistStateDebounced = useCallback(
+    (name: string, nextState: ImageEditState, refreshThumb = false) => {
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = window.setTimeout(() => {
+        api
+          .saveState(name, nextState)
+          .then(() => {
+            if (refreshThumb) {
+              setCacheKeys((k) => ({ ...k, [name]: (k[name] ?? 0) + 1 }));
+            }
+          })
+          .catch((err) => showError(err));
+      }, 250);
+    },
+    [],
+  );
+
+  const updateSelectedState = useCallback(
+    (patch: Partial<ImageEditState>, pushUndo = true) => {
+      if (!selectedImage) return;
+      const name = selectedImage.name;
+      const prev = selectedImage.state;
+      const next: ImageEditState = { ...prev, ...patch, exported: false };
+      const visualChanged =
+        'crop' in patch ||
+        'rotate90' in patch ||
+        'straighten' in patch ||
+        'flip_h' in patch ||
+        'flip_v' in patch;
+
+      if (pushUndo) {
+        setUndoStack((u) => ({
+          ...u,
+          [name]: [...(u[name] ?? []).slice(-29), prev],
+        }));
+      }
+
+      setImages((list) =>
+        list.map((item) => (item.name === name ? { ...item, state: next } : item)),
+      );
+      persistStateDebounced(name, next, visualChanged);
+    },
+    [selectedImage, persistStateDebounced],
+  );
+
+  const handleUndo = () => {
+    if (!selectedImage) return;
+    const name = selectedImage.name;
+    const history = undoStack[name] ?? [];
+    if (history.length === 0) return;
+    const previous = history[history.length - 1];
+    setUndoStack((u) => ({ ...u, [name]: history.slice(0, -1) }));
+    setImages((list) =>
+      list.map((item) => (item.name === name ? { ...item, state: previous } : item)),
+    );
+    persistStateDebounced(name, previous, true);
+  };
+
+  const handleResetEdits = () => {
+    if (!selectedImage) return;
+    setAspectRatio(null);
+    updateSelectedState({
+      ...DEFAULT_EDIT_STATE,
+      caption: selectedImage.state.caption,
+      inpainted_file: selectedImage.state.inpainted_file,
+    });
+    showStatus(`Reset transform edits for ${selectedImage.name}`);
+  };
+
+  const navigate = useCallback(
+    (delta: number) => {
+      if (images.length === 0) return;
+      const nextIdx = (selectedIndex + delta + images.length) % images.length;
+      setSelectedName(images[nextIdx].name);
+    },
+    [images, selectedIndex],
+  );
+
+  // Global keyboard shortcuts (ArrowLeft / ArrowRight when in Editor view and not typing in an input)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (view !== 'editor') return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'ArrowLeft') navigate(-1);
+      else if (e.key === 'ArrowRight') navigate(1);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [navigate, view]);
+
+  const handleExportSingle = async () => {
+    if (!selectedImage) return;
+    setExporting(true);
+    try {
+      await api.saveState(selectedImage.name, selectedImage.state);
+      const res = await api.exportSingle(selectedImage.name);
+      setImages((list) =>
+        list.map((item) =>
+          item.name === selectedImage.name
+            ? { ...item, state: { ...item.state, exported: true } }
+            : item,
+        ),
+      );
+      showStatus(`Exported ${res.name} (${res.width}×${res.height}) → ${res.output_image}`);
+    } catch (err) {
+      showError(err);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleCancelBatch = () => {
+    const ws = activeWsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'cancel' }));
+      setBatchProgress((p) => (p ? { ...p, cancelling: true } : null));
+      showStatus('Cancelling after current image...');
+    }
+  };
+
+  const handleExportAll = async () => {
+    if (images.length === 0) return;
+    if (selectedImage) {
+      await api.saveState(selectedImage.name, selectedImage.state).catch(() => {});
+    }
+    return new Promise<void>((resolve) => {
+      setExporting(true);
+      setErrorMsg(null);
+      setBatchProgress({
+        label: 'Exporting',
+        done: 0,
+        total: 0,
+        current: 'Preparing export...',
+        cancelling: false,
+      });
+
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${window.location.host}/api/ws/export-all`);
+      activeWsRef.current = ws;
+
+      const finish = () => {
+        activeWsRef.current = null;
+        setExporting(false);
+        setBatchProgress(null);
+        refreshHealth();
+        resolve();
+      };
+
+      ws.onopen = () => {
+        ws.send(
+          JSON.stringify({
+            names: null,
+            auto_rename: exportAutoRename,
+            rename_prefix: exportPrefix,
+          }),
+        );
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'start') {
+            setBatchProgress({
+              label: 'Exporting',
+              done: 0,
+              total: msg.total,
+              current: msg.total > 0 ? 'Starting...' : '',
+              cancelling: false,
+            });
+          } else if (msg.type === 'progress') {
+            setBatchProgress((prev) => ({
+              label: prev?.label ?? 'Exporting',
+              done: msg.done,
+              total: msg.total,
+              current: msg.name ?? '',
+              cancelling: prev?.cancelling ?? false,
+            }));
+            if (!msg.error && msg.name) {
+              setImages((list) =>
+                list.map((item) =>
+                  item.name === msg.name
+                    ? { ...item, state: { ...item.state, exported: true } }
+                    : item,
+                ),
+              );
+            }
+          } else if (msg.type === 'done') {
+            const skipNote =
+              msg.skipped_excluded && msg.skipped_excluded > 0
+                ? `, skipped ${msg.skipped_excluded} excluded`
+                : '';
+            const errCount = Array.isArray(msg.errors) ? msg.errors.length : 0;
+            const errNote = errCount > 0 ? ` (${errCount} errors)` : '';
+            const prefix = msg.cancelled ? 'Cancelled — exported' : 'Batch exported';
+            showStatus(`${prefix} ${msg.exported_count} images${skipNote} → ${msg.output_dir}${errNote}`);
+            finish();
+          } else if (msg.type === 'error') {
+            showError(msg.detail || 'Batch export failed');
+            finish();
+          }
+        } catch {
+          // ignore malformed frame
+        }
+      };
+
+      ws.onerror = () => {
+        showError('WebSocket connection error during batch export');
+        finish();
+      };
+
+      ws.onclose = () => {
+        if (activeWsRef.current === ws) finish();
+      };
+    });
+  };
+
+  const handleRunInpaint = async () => {
+    if (!selectedImage) return;
+    const maskPng = canvasRef.current?.exportMaskPng();
+    if (!maskPng) return;
+    setInpainting(true);
+    showStatus(`Running ${inpaintMethod} inpainting on ${selectedImage.name}...`);
+    try {
+      await api.saveState(selectedImage.name, selectedImage.state);
+      const res = await api.inpaint(
+        selectedImage.name,
+        maskPng,
+        inpaintMethod,
+        inpaintRadius,
+        inpaintPrompt,
+      );
+      setImages((list) =>
+        list.map((item) => (item.name === selectedImage.name ? { ...item, state: res.state } : item)),
+      );
+      setCacheKeys((k) => ({ ...k, [selectedImage.name]: (k[selectedImage.name] ?? 0) + 1 }));
+      setStrokes([]);
+      showStatus(`Inpaint applied to ${selectedImage.name}`);
+      refreshHealth();
+    } catch (err) {
+      showError(err);
+    } finally {
+      setInpainting(false);
+    }
+  };
+
+  const handleRevertInpaint = async () => {
+    if (!selectedImage) return;
+    setInpainting(true);
+    try {
+      const res = await api.clearInpaint(selectedImage.name);
+      setImages((list) =>
+        list.map((item) => (item.name === selectedImage.name ? { ...item, state: res.state } : item)),
+      );
+      setCacheKeys((k) => ({ ...k, [selectedImage.name]: (k[selectedImage.name] ?? 0) + 1 }));
+      showStatus(`Reverted ${selectedImage.name} to original`);
+    } catch (err) {
+      showError(err);
+    } finally {
+      setInpainting(false);
+    }
+  };
+
+  const handleGenerateCaption = async () => {
+    if (!selectedImage) return;
+    setCaptioning(true);
+    showStatus(`Loading model & captioning ${selectedImage.name}...`);
+    try {
+      await api.saveState(selectedImage.name, selectedImage.state);
+      const res = await api.caption(selectedImage.name, captionCfg);
+      setImages((list) =>
+        list.map((item) =>
+          item.name === selectedImage.name
+            ? { ...item, state: { ...item.state, caption: res.caption } }
+            : item,
+        ),
+      );
+      showStatus(`Captioned ${selectedImage.name}`);
+      refreshHealth();
+    } catch (err) {
+      showError(err);
+    } finally {
+      setCaptioning(false);
+    }
+  };
+
+  const handleBatchCaption = (overwrite: boolean, names: string[] | null = null): Promise<void> => {
+    if (images.length === 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      setCaptioning(true);
+      setErrorMsg(null);
+      setBatchProgress({
+        label: 'Captioning',
+        done: 0,
+        total: 0,
+        current: 'Loading model...',
+        cancelling: false,
+      });
+      showStatus('Connecting batch caption stream...');
+
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${window.location.host}/api/ws/caption-batch`);
+      activeWsRef.current = ws;
+
+      const finish = () => {
+        activeWsRef.current = null;
+        setCaptioning(false);
+        setBatchProgress(null);
+        refreshHealth();
+        resolve();
+      };
+
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ ...captionCfg, overwrite, names }));
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'start') {
+            setBatchProgress({
+              label: 'Captioning',
+              done: 0,
+              total: msg.total,
+              current: msg.total > 0 ? 'Starting...' : '',
+              cancelling: false,
+            });
+            showStatus(`Captioning ${msg.total} image(s)...`);
+          } else if (msg.type === 'progress') {
+            setBatchProgress((prev) => ({
+              label: prev?.label ?? 'Captioning',
+              done: msg.done,
+              total: msg.total,
+              current: msg.name ?? '',
+              cancelling: prev?.cancelling ?? false,
+            }));
+            if (typeof msg.caption === 'string') {
+              setImages((list) =>
+                list.map((item) =>
+                  item.name === msg.name
+                    ? { ...item, state: { ...item.state, caption: msg.caption } }
+                    : item,
+                ),
+              );
+            }
+          } else if (msg.type === 'done') {
+            const errCount = Array.isArray(msg.errors) ? msg.errors.length : 0;
+            const prefix = msg.cancelled ? 'Cancelled — captioned' : 'Batch captioned';
+            showStatus(`${prefix} ${msg.captioned_count} image(s) (${errCount} errors)`);
+            finish();
+          } else if (msg.type === 'error') {
+            showError(msg.detail || 'Batch captioning failed');
+            finish();
+          }
+        } catch {
+          // ignore malformed frame
+        }
+      };
+
+      ws.onerror = () => {
+        showError('WebSocket connection error during batch captioning');
+        finish();
+      };
+
+      ws.onclose = () => {
+        if (activeWsRef.current === ws) finish();
+      };
+    });
+  };
+
+  const handleFindReplace = async (
+    find: string,
+    replace: string,
+    caseSensitive: boolean,
+    names: string[] | null = null,
+  ) => {
+    try {
+      const res = await api.batchFindReplace(find, replace, caseSensitive, names);
+      setImages((list) =>
+        list.map((item) =>
+          res.captions[item.name] !== undefined
+            ? { ...item, state: { ...item.state, caption: res.captions[item.name] } }
+            : item,
+        ),
+      );
+      showStatus(`Updated captions in ${res.updated_count} images`);
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handleBulkTagAction = async (
+    action: BulkTagAction,
+    tags: string[],
+    names: string[] | null = null,
+  ) => {
+    try {
+      const res = await api.bulkEditTags(action, tags, names);
+      setImages((list) =>
+        list.map((item) =>
+          res.captions[item.name] !== undefined
+            ? { ...item, state: { ...item.state, caption: res.captions[item.name] } }
+            : item,
+        ),
+      );
+      showStatus(`Bulk tag edit updated ${res.updated_count} image(s)`);
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handleBulkTransform = async (req: BulkTransformRequest) => {
+    try {
+      const res = await api.bulkTransform(req);
+      setImages((list) =>
+        list.map((item) =>
+          res.states[item.name] !== undefined
+            ? { ...item, state: res.states[item.name] }
+            : item,
+        ),
+      );
+      const changedNames = Object.keys(res.states);
+      if (changedNames.length > 0) {
+        setCacheKeys((k) => {
+          const next = { ...k };
+          for (const n of changedNames) next[n] = (next[n] ?? 0) + 1;
+          return next;
+        });
+      }
+      showStatus(`Bulk transform updated ${res.updated_count} image(s)`);
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handleCopyTransformsToAll = async () => {
+    if (!selectedImage) return;
+    const s = selectedImage.state;
+    await handleBulkTransform({
+      set_rotate90: s.rotate90,
+      flip_h: s.flip_h,
+      flip_v: s.flip_v,
+      straighten: s.straighten,
+      clear_crop: s.crop === null,
+      copy_crop: s.crop,
+      apply_target_mp: true,
+      target_mp: s.target_mp,
+      round_to: s.round_to,
+      upscaler: s.upscaler,
+      upscale_preset: s.upscale_preset,
+      upscale_model_path: s.upscale_model_path,
+      output_format: s.output_format,
+    });
+  };
+
+  const handleSaveSettings = async (next: AppSettings) => {
+    try {
+      const saved = await api.saveSettings(next);
+      setSettings(saved);
+      showStatus(`Saved global settings (${saved.banned_tags.length} banned tags)`);
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handlePurgeThumbCache = async () => {
+    try {
+      const res = await api.purgeThumbCache();
+      setCacheKeys((k) => {
+        const next: Record<string, number> = {};
+        for (const img of images) next[img.name] = (k[img.name] ?? 0) + 1;
+        return next;
+      });
+      showStatus(`Purged ${res.purged_count} cached thumbnail(s)`);
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handleOpenImageInEditor = (name: string) => {
+    setSelectedName(name);
+    setView('editor');
+  };
+
+  const handleRenameImage = (name: string, exportStem: string | null) => {
+    const target = images.find((i) => i.name === name);
+    if (!target) return;
+    const nextState: ImageEditState = {
+      ...target.state,
+      export_stem: exportStem,
+      exported: false,
+    };
+    setImages((list) =>
+      list.map((item) => (item.name === name ? { ...item, state: nextState } : item)),
+    );
+    api.saveState(name, nextState).catch((err) => showError(err));
+    showStatus(exportStem ? `Set export name → ${exportStem}.${nextState.output_format}` : `Reset export name for ${name}`);
+  };
+
+  const handleToggleExclude = (name: string) => {
+    const target = images.find((i) => i.name === name);
+    if (!target) return;
+    const nextState: ImageEditState = {
+      ...target.state,
+      excluded: !target.state.excluded,
+    };
+    setImages((list) =>
+      list.map((item) => (item.name === name ? { ...item, state: nextState } : item)),
+    );
+    api.saveState(name, nextState).catch((err) => showError(err));
+    showStatus(
+      nextState.excluded ? `Excluded ${name} from dataset` : `Restored ${name} to dataset`,
+    );
+  };
+
+  const handleSaveAndNext = async () => {
+    if (!selectedImage) return;
+    try {
+      await api.saveState(selectedImage.name, selectedImage.state);
+      showStatus(`Saved caption for ${selectedImage.name}`);
+      navigate(1);
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handleUnloadVram = async () => {
+    try {
+      const res = await api.unloadModels();
+      showStatus(
+        res.unloaded.length > 0
+          ? `Unloaded ${res.unloaded.length} model(s) · VRAM: ${res.vram_allocated_mb} MB`
+          : 'No models currently loaded in VRAM',
+      );
+      refreshHealth();
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  return (
+    <div className="h-screen w-screen flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden">
+      {/* Top Bar */}
+      <header className="h-12 shrink-0 border-b border-zinc-800 bg-zinc-900 px-3 flex items-center gap-3">
+        <div className="flex items-center gap-2 shrink-0">
+          <div className="w-7 h-7 rounded-md bg-indigo-600 flex items-center justify-center font-bold text-xs">
+            LS
+          </div>
+          <span className="font-semibold text-sm tracking-tight hidden sm:inline">
+            LoRA Dataset Studio
+          </span>
+        </div>
+
+        <form onSubmit={handleOpenWorkspace} className="flex-1 flex items-center gap-1.5 max-w-2xl">
+          <input
+            type="text"
+            value={workspaceInput}
+            onChange={(e) => setWorkspaceInput(e.target.value)}
+            placeholder="Source folder path (e.g. G:\datasets\my-lora)"
+            className="flex-1 bg-zinc-950 border border-zinc-700 rounded-md px-2.5 py-1 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-indigo-500"
+          />
+          <input
+            type="text"
+            value={outputInput}
+            onChange={(e) => setOutputInput(e.target.value)}
+            placeholder="Output folder (default: /output)"
+            className="w-44 hidden xl:block bg-zinc-950 border border-zinc-800 rounded-md px-2.5 py-1 text-xs text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-indigo-500"
+          />
+          <button
+            type="submit"
+            disabled={opening || !workspaceInput.trim()}
+            className="flex items-center gap-1.5 px-3 py-1 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-xs font-medium text-white shrink-0"
+          >
+            <FolderOpen className="w-3.5 h-3.5" />
+            {opening ? 'Opening...' : 'Open'}
+          </button>
+        </form>
+
+        {/* View Switcher */}
+        <nav className="flex items-center gap-1 bg-zinc-950 p-0.5 rounded-md border border-zinc-800 shrink-0">
+          {(
+            [
+              { id: 'gallery', label: 'Gallery', icon: LayoutGrid },
+              { id: 'editor', label: 'Editor', icon: ImageIcon },
+              { id: 'bulk-transform', label: 'Bulk Transform', icon: SlidersHorizontal },
+              { id: 'bulk-tags', label: 'Bulk Tags', icon: Tags },
+              { id: 'settings', label: 'Settings', icon: Settings },
+            ] as const
+          ).map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              onClick={() => setView(id)}
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium transition-colors ${
+                view === id
+                  ? 'bg-indigo-600 text-white'
+                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">{label}</span>
+            </button>
+          ))}
+        </nav>
+
+        {/* GPU / VRAM */}
+        <div className="ml-auto flex items-center gap-2 shrink-0">
+          {health && (
+            <div className="hidden md:flex items-center gap-1.5 px-2 py-1 rounded bg-zinc-950 border border-zinc-800 text-[11px] text-zinc-400">
+              <Cpu className={`w-3.5 h-3.5 ${health.cuda_available ? 'text-emerald-400' : 'text-amber-400'}`} />
+              <span>{health.gpu_name ? health.gpu_name.replace('NVIDIA GeForce ', '') : 'CPU'}</span>
+              {health.cuda_available && (
+                <span className="text-zinc-500">· {health.vram_allocated_mb} MB</span>
+              )}
+              {health.loaded_models.length > 0 && (
+                <span className="text-indigo-400 font-medium">
+                  ({health.loaded_models.length} loaded)
+                </span>
+              )}
+            </div>
+          )}
+          <button
+            onClick={handleUnloadVram}
+            title="Unload AI models from VRAM"
+            className="flex items-center gap-1 px-2 py-1 rounded-md bg-zinc-800 hover:bg-zinc-700 text-[11px] text-zinc-300"
+          >
+            <Trash2 className="w-3 h-3" /> Unload VRAM
+          </button>
+        </div>
+      </header>
+
+      {/* Main Body */}
+      {view === 'gallery' ? (
+        <GalleryLanding
+          projectName={projectName}
+          workspaceDir={workspaceDir}
+          outputDir={outputDir}
+          images={images}
+          cacheKeys={cacheKeys}
+          recentProjects={recentProjects}
+          thumbSize={thumbSize}
+          thumbFit={settings.thumbnail_fit ?? 'cover'}
+          onThumbSizeChange={updateThumbSize}
+          exporting={exporting}
+          opening={opening}
+          onOpenImage={handleOpenImageInEditor}
+          onToggleExclude={handleToggleExclude}
+          onRenameImage={handleRenameImage}
+          onRescanWorkspace={handleRescanWorkspace}
+          onExportAll={handleExportAll}
+          exportAutoRename={exportAutoRename}
+          exportPrefix={exportPrefix}
+          onExportRenameChange={updateExportRename}
+          onCreateOrOpenProject={openProjectFolder}
+          onOpenRecentProject={(p) => openProjectFolder(p.workspace_dir, p.output_dir, p.name)}
+          onOpenProjectFile={handleOpenProjectFile}
+          onRemoveRecentProject={handleRemoveRecentProject}
+          onCloseProject={handleCloseProject}
+        />
+      ) : view === 'bulk-transform' ? (
+        <BulkTransformView
+          images={images}
+          cacheKeys={cacheKeys}
+          thumbSize={thumbSize}
+          thumbFit={settings.thumbnail_fit ?? 'cover'}
+          onThumbSizeChange={updateThumbSize}
+          onBulkTransform={handleBulkTransform}
+          onOpenImage={handleOpenImageInEditor}
+        />
+      ) : view === 'bulk-tags' ? (
+        <BulkTagsView
+          images={images}
+          cacheKeys={cacheKeys}
+          bannedTagCount={settings.banned_tags.length}
+          thumbSize={thumbSize}
+          thumbFit={settings.thumbnail_fit ?? 'cover'}
+          onThumbSizeChange={updateThumbSize}
+          captionCfg={captionCfg}
+          onCaptionCfgChange={updateCaptionCfg}
+          captioning={captioning}
+          onBatchCaption={handleBatchCaption}
+          onBulkAction={handleBulkTagAction}
+          onFindReplace={handleFindReplace}
+          onOpenImage={handleOpenImageInEditor}
+        />
+      ) : view === 'settings' ? (
+        <SettingsView
+          settings={settings}
+          hasWorkspace={images.length > 0}
+          onSave={handleSaveSettings}
+          onStripBannedFromWorkspace={() => handleBulkTagAction('strip_banned', [], null)}
+          onPurgeThumbCache={handlePurgeThumbCache}
+        />
+      ) : (
+        <div className="flex-1 flex min-h-0">
+        {/* Left Gallery */}
+        <GallerySidebar
+          images={images}
+          selectedName={selectedName}
+          onSelect={setSelectedName}
+          cacheKeys={cacheKeys}
+          thumbFit={settings.thumbnail_fit ?? 'cover'}
+        />
+
+        {/* Center Canvas */}
+        <main className="flex-1 flex flex-col min-w-0 bg-zinc-950">
+          {/* Canvas toolbar */}
+          <div className="h-10 shrink-0 border-b border-zinc-800/80 bg-zinc-900/40 px-3 flex items-center justify-between">
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => {
+                  setTool('crop');
+                  if (rightTab === 'inpaint') setRightTab('transform');
+                }}
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium ${
+                  tool === 'crop'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800'
+                }`}
+              >
+                <Crop className="w-3.5 h-3.5" /> Crop
+              </button>
+              <button
+                onClick={() => {
+                  setTool('mask');
+                  setRightTab('inpaint');
+                }}
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium ${
+                  tool === 'mask'
+                    ? 'bg-red-600 text-white'
+                    : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800'
+                }`}
+              >
+                <Paintbrush className="w-3.5 h-3.5" /> Mask Brush
+              </button>
+            </div>
+
+            {selectedImage && (
+              <div className="flex items-center gap-2 text-xs text-zinc-400">
+                <button
+                  onClick={() => navigate(-1)}
+                  className="p-1 rounded hover:bg-zinc-800 text-zinc-300"
+                  title="Previous image (←)"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <div className="flex items-center gap-1.5 font-mono text-zinc-400 max-w-sm">
+                  <span className="shrink-0">
+                    {selectedIndex + 1}/{images.length} ·
+                  </span>
+                  <InlineExportName
+                    sourceName={selectedImage.name}
+                    exportStem={selectedImage.state.export_stem}
+                    outputFormat={selectedImage.state.output_format}
+                    excluded={selectedImage.state.excluded}
+                    compact
+                    onCommit={(nextStem) => updateSelectedState({ export_stem: nextStem })}
+                  />
+                </div>
+                <button
+                  onClick={() => navigate(1)}
+                  className="p-1 rounded hover:bg-zinc-800 text-zinc-300"
+                  title="Next image (→)"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
+            <div className="text-[11px] text-zinc-500 hidden xl:block truncate max-w-xs">
+              {outputDir ? `Out: ${outputDir}` : 'Non-destructive workspace'}
+            </div>
+          </div>
+
+          {selectedImage ? (
+            <EditorCanvas
+              ref={canvasRef}
+              imageUrl={api.imageUrl(selectedImage.name, cacheKeys[selectedImage.name] ?? 0)}
+              state={selectedImage.state}
+              tool={tool}
+              aspectRatio={aspectRatio}
+              brushSize={brushSize}
+              eraser={eraser}
+              strokes={strokes}
+              onStrokesChange={setStrokes}
+              onCropChange={(crop) => updateSelectedState({ crop })}
+            />
+          ) : (
+            <div className="flex-1 flex flex-col items-center justify-center text-zinc-500 gap-3 p-6 text-center">
+              <FolderOpen className="w-12 h-12 text-zinc-700" />
+              <div className="space-y-1">
+                <p className="text-sm font-medium text-zinc-300">Open a dataset folder to begin</p>
+                <p className="text-xs text-zinc-500 max-w-md">
+                  Paste any local image directory above. Originals are never overwritten—processed
+                  images and <code className="text-zinc-400">.txt</code> captions export to{' '}
+                  <code className="text-zinc-400">/output</code>.
+                </p>
+              </div>
+            </div>
+          )}
+        </main>
+
+        {/* Right Inspector */}
+        <aside className="w-80 shrink-0 border-l border-zinc-800 bg-zinc-900/70 flex flex-col h-full">
+          <div className="grid grid-cols-3 border-b border-zinc-800 shrink-0">
+            {(
+              [
+                { id: 'transform', label: 'Transform', icon: SlidersHorizontal },
+                { id: 'inpaint', label: 'Inpaint', icon: Paintbrush },
+                { id: 'caption', label: 'Caption', icon: Sparkles },
+              ] as const
+            ).map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                onClick={() => selectTab(id)}
+                className={`flex items-center justify-center gap-1.5 py-2.5 text-xs font-medium border-b-2 transition-colors ${
+                  rightTab === id
+                    ? 'border-indigo-500 text-indigo-300 bg-zinc-900'
+                    : 'border-transparent text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-3.5">
+            {!selectedImage ? (
+              <div className="text-xs text-zinc-500 text-center py-10">
+                Select an image to edit
+              </div>
+            ) : rightTab === 'transform' ? (
+              <TransformPanel
+                image={selectedImage}
+                state={selectedImage.state}
+                aspectRatio={aspectRatio}
+                onAspectRatioChange={setAspectRatio}
+                onChange={(patch) => updateSelectedState(patch)}
+                onUndo={handleUndo}
+                canUndo={(undoStack[selectedImage.name]?.length ?? 0) > 0}
+                onReset={handleResetEdits}
+                onCopyToAll={handleCopyTransformsToAll}
+                onExportSingle={handleExportSingle}
+                onExportAll={handleExportAll}
+                exportAutoRename={exportAutoRename}
+                exportPrefix={exportPrefix}
+                onExportRenameChange={updateExportRename}
+                exporting={exporting}
+              />
+            ) : rightTab === 'inpaint' ? (
+              <InpaintPanel
+                state={selectedImage.state}
+                brushSize={brushSize}
+                onBrushSizeChange={setBrushSize}
+                eraser={eraser}
+                onEraserChange={setEraser}
+                hasStrokes={strokes.length > 0}
+                onUndoStroke={() => setStrokes((s) => s.slice(0, -1))}
+                onClearMask={() => setStrokes([])}
+                method={inpaintMethod}
+                onMethodChange={setInpaintMethod}
+                radius={inpaintRadius}
+                onRadiusChange={setInpaintRadius}
+                prompt={inpaintPrompt}
+                onPromptChange={setInpaintPrompt}
+                onRunInpaint={handleRunInpaint}
+                onRevertInpaint={handleRevertInpaint}
+                running={inpainting}
+              />
+            ) : (
+              <CaptionPanel
+                caption={selectedImage.state.caption}
+                onCaptionChange={(caption) => updateSelectedState({ caption }, false)}
+                config={captionCfg}
+                onConfigChange={updateCaptionCfg}
+                onGenerateSingle={handleGenerateCaption}
+                onGenerateBatch={handleBatchCaption}
+                onFindReplace={handleFindReplace}
+                onSaveAndNext={handleSaveAndNext}
+                running={captioning}
+              />
+            )}
+          </div>
+        </aside>
+      </div>
+      )}
+
+      {/* Status Footer */}
+      {(statusMsg || errorMsg || workspaceDir || batchProgress) && (
+        <footer className="h-8 shrink-0 border-t border-zinc-800 bg-zinc-900 px-3 flex items-center justify-between gap-4 text-[11px]">
+          {batchProgress ? (
+            <div className="flex-1 flex items-center gap-3 min-w-0">
+              <span className="text-indigo-300 font-medium shrink-0">
+                {batchProgress.cancelling
+                  ? 'Cancelling...'
+                  : batchProgress.total > 0
+                    ? `${batchProgress.label} ${batchProgress.done}/${batchProgress.total}`
+                    : `Preparing ${batchProgress.label.toLowerCase()}...`}
+              </span>
+              <div className="flex-1 max-w-md h-2 bg-zinc-800 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-indigo-500 transition-all duration-200"
+                  style={{
+                    width: `${
+                      batchProgress.total > 0
+                        ? Math.round((batchProgress.done / batchProgress.total) * 100)
+                        : 15
+                    }%`,
+                  }}
+                />
+              </div>
+              {batchProgress.current && (
+                <span className="text-zinc-400 truncate max-w-xs">{batchProgress.current}</span>
+              )}
+              <button
+                onClick={handleCancelBatch}
+                disabled={batchProgress.cancelling}
+                className="px-2.5 py-0.5 rounded bg-red-600/90 hover:bg-red-500 disabled:opacity-40 text-white font-medium shrink-0"
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <div className="truncate">
+              {errorMsg ? (
+                <span className="text-red-400 font-medium">Error: {errorMsg}</span>
+              ) : statusMsg ? (
+                <span className="text-zinc-300">{statusMsg}</span>
+              ) : (
+                <span className="text-zinc-500">Workspace: {workspaceDir}</span>
+              )}
+            </div>
+          )}
+          <span className="text-zinc-500 shrink-0 hidden sm:inline">
+            ←/→ Navigate · Ctrl+Enter Save Caption
+          </span>
+        </footer>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,169 @@
+export interface CropBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type UpscalerMode = 'lanczos' | 'spandrel';
+export type UpscalePreset = '4x-ultrasharp' | '4x-nmkd-siax' | 'realesrgan-x4plus' | 'custom';
+
+export interface ImageEditState {
+  crop: CropBox | null;
+  rotate90: 0 | 90 | 180 | 270;
+  straighten: number;
+  flip_h: boolean;
+  flip_v: boolean;
+  target_mp: number | null;
+  round_to: 8 | 16 | 32 | 64;
+  upscaler: UpscalerMode;
+  upscale_preset: UpscalePreset;
+  upscale_model_path: string;
+  output_format: 'png' | 'jpg' | 'webp';
+  export_stem?: string | null;
+  caption: string;
+  inpainted_file: string | null;
+  exported: boolean;
+  excluded: boolean;
+}
+
+export interface WorkspaceImage {
+  name: string;
+  width: number;
+  height: number;
+  size_bytes: number;
+  state: ImageEditState;
+}
+
+export interface ProjectRecord {
+  name: string;
+  workspace_dir: string;
+  output_dir: string;
+  project_file: string;
+  last_opened: string;
+  image_count: number;
+  exists?: boolean;
+}
+
+export interface WorkspaceInfo {
+  project_name: string;
+  project_file: string;
+  workspace_dir: string;
+  output_dir: string;
+  caption_config?: Partial<CaptionRequest>;
+  thumb_size?: number;
+  export_auto_rename?: boolean;
+  export_prefix?: string;
+  images: WorkspaceImage[];
+}
+
+export interface HealthInfo {
+  status: string;
+  cuda_available: boolean;
+  gpu_name: string | null;
+  vram_allocated_mb: number;
+  loaded_models: string[];
+}
+
+export type EditorTool = 'crop' | 'mask' | 'pan';
+export type RightTab = 'transform' | 'inpaint' | 'caption';
+export type AppView = 'gallery' | 'editor' | 'bulk-transform' | 'bulk-tags' | 'settings';
+
+export type BulkTagAction = 'add_prefix' | 'add_suffix' | 'remove_tags' | 'strip_banned';
+
+export interface BorderTrimSpec {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+  unit: 'px' | 'pct';
+}
+
+export interface BulkTransformRequest {
+  names?: string[] | null;
+  rotate_delta?: 0 | 90 | 180 | 270 | null;
+  set_rotate90?: 0 | 90 | 180 | 270 | null;
+  flip_h?: boolean | null;
+  flip_v?: boolean | null;
+  straighten?: number | null;
+  border_trim?: BorderTrimSpec | null;
+  auto_trim_border?: boolean;
+  auto_trim_tolerance?: number;
+  clear_crop?: boolean;
+  copy_crop?: CropBox | null;
+  apply_target_mp?: boolean;
+  target_mp?: number | null;
+  round_to?: 8 | 16 | 32 | 64 | null;
+  upscaler?: UpscalerMode | null;
+  upscale_preset?: UpscalePreset | null;
+  upscale_model_path?: string | null;
+  output_format?: 'png' | 'jpg' | 'webp' | null;
+  reset_transforms?: boolean;
+}
+
+export type ThumbnailFit = 'cover' | 'contain';
+
+export interface AppSettings {
+  banned_tags: string[];
+  auto_filter_banned: boolean;
+  default_target_mp: number | null;
+  default_round_to: 8 | 16 | 32 | 64;
+  default_output_format: 'png' | 'jpg' | 'webp';
+  default_upscaler: UpscalerMode;
+  ui_font_scale: number;
+  thumbnail_fit: ThumbnailFit;
+  recent_projects?: ProjectRecord[];
+}
+
+export interface MaskStroke {
+  points: number[]; // Normalized [0..1] in post-orientation image space: [x0, y0, x1, y1, ...]
+  size: number;     // Brush diameter in natural image pixels
+  eraser: boolean;
+}
+
+export type InpaintMethod = 'opencv_telea' | 'opencv_ns' | 'lama' | 'sdxl';
+
+export type CaptionMode = 'booru' | 'natural' | 'combined';
+export type CaptionWriteMode = 'replace' | 'append_line' | 'append_comma';
+export type BooruModel =
+  | 'pixai_v1'
+  | 'pixai_v09'
+  | 'joytag'
+  | 'wd14_eva02'
+  | 'wd14_vit_large'
+  | 'wd14_swinv2'
+  | 'wd14_convnext';
+export type NaturalModel = 'florence2_large' | 'florence2_base' | 'joycaption' | 'blip2';
+export type FlorenceTask = '<CAPTION>' | '<DETAILED_CAPTION>' | '<MORE_DETAILED_CAPTION>';
+
+export interface CaptionRequest {
+  mode: CaptionMode;
+  booru_model: BooruModel;
+  natural_model: NaturalModel;
+  florence_task: FlorenceTask;
+  threshold: number;
+  replace_underscores: boolean;
+  prefix: string;
+  suffix: string;
+  use_edited: boolean;
+  write_mode: CaptionWriteMode;
+}
+
+export const DEFAULT_EDIT_STATE: ImageEditState = {
+  crop: null,
+  rotate90: 0,
+  straighten: 0,
+  flip_h: false,
+  flip_v: false,
+  target_mp: 1.0,
+  round_to: 64,
+  upscaler: 'lanczos',
+  upscale_preset: '4x-ultrasharp',
+  upscale_model_path: '',
+  output_format: 'png',
+  export_stem: null,
+  caption: '',
+  inpainted_file: null,
+  exported: false,
+  excluded: false,
+};

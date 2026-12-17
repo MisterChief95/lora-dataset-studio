@@ -1,0 +1,255 @@
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+SETTINGS_PATH = Path.home() / ".lora-dataset-studio-settings.json"
+
+# In-memory cache keyed by (resolved_path, mtime_ns) so large banned lists aren't re-parsed per image
+_CACHE_KEY: tuple[Path, int] | None = None
+_CACHE_SETTINGS: AppSettings | None = None
+_CACHE_BANNED_KEYS: frozenset[str] = frozenset()
+
+
+class ProjectRecord(BaseModel):
+    name: str
+    workspace_dir: str
+    output_dir: str
+    project_file: str
+    last_opened: str
+    image_count: int = 0
+    caption_config: dict[str, object] = Field(default_factory=dict)
+    thumb_size: int = 190
+    export_auto_rename: bool = False
+    export_prefix: str = ""
+
+
+class AppSettings(BaseModel):
+    banned_tags: list[str] = Field(default_factory=list)
+    auto_filter_banned: bool = True
+    default_target_mp: float | None = Field(1.0, gt=0.0, le=25.0)
+    default_round_to: Literal[8, 16, 32, 64] = 64
+    default_output_format: Literal["png", "jpg", "webp"] = "png"
+    default_upscaler: Literal["lanczos", "spandrel"] = "lanczos"
+    ui_font_scale: int = Field(100, ge=80, le=150)
+    thumbnail_fit: Literal["cover", "contain"] = "cover"
+    recent_projects: list[ProjectRecord] = Field(default_factory=list)
+
+
+def normalize_tag_key(tag: str) -> str:
+    return " ".join(tag.lower().replace("_", " ").split())
+
+
+def clean_tag_list(tags: list[str]) -> list[str]:
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for raw in tags:
+        t = raw.strip()
+        if not t:
+            continue
+        key = normalize_tag_key(t)
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(t)
+    return cleaned
+
+
+def _update_cache(target: Path, settings: AppSettings) -> None:
+    global _CACHE_KEY, _CACHE_SETTINGS, _CACHE_BANNED_KEYS
+    mtime = target.stat().st_mtime_ns if target.is_file() else -1
+    _CACHE_KEY = (target, mtime)
+    _CACHE_SETTINGS = settings
+    _CACHE_BANNED_KEYS = frozenset(
+        normalize_tag_key(t) for t in settings.banned_tags if t.strip()
+    )
+
+
+def load_settings(path: Path | None = None) -> AppSettings:
+    target = (path or SETTINGS_PATH).resolve()
+    mtime = target.stat().st_mtime_ns if target.is_file() else -1
+    if _CACHE_KEY == (target, mtime) and _CACHE_SETTINGS is not None:
+        return _CACHE_SETTINGS.model_copy(deep=True)
+
+    if not target.is_file():
+        settings = AppSettings()
+    else:
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            settings = AppSettings.model_validate(raw)
+        except Exception:
+            settings = AppSettings()
+
+    _update_cache(target, settings)
+    return settings.model_copy(deep=True)
+
+
+def get_banned_tag_keys(path: Path | None = None) -> frozenset[str]:
+    load_settings(path)
+    return _CACHE_BANNED_KEYS
+
+
+def save_settings(settings: AppSettings, path: Path | None = None) -> AppSettings:
+    target = (path or SETTINGS_PATH).resolve()
+    settings.banned_tags = clean_tag_list(settings.banned_tags)
+    target.write_text(json.dumps(settings.model_dump(), indent=2), encoding="utf-8")
+    _update_cache(target, settings)
+    return settings.model_copy(deep=True)
+
+
+def filter_tags_from_caption(
+    caption: str,
+    tags_to_remove: Iterable[str],
+    *,
+    precomputed_keys: frozenset[str] | None = None,
+) -> str:
+    if not caption.strip():
+        return caption
+    remove_keys = (
+        precomputed_keys
+        if precomputed_keys is not None
+        else frozenset(normalize_tag_key(t) for t in tags_to_remove if t.strip())
+    )
+    if not remove_keys:
+        return caption
+
+    out_lines: list[str] = []
+    for line in caption.splitlines():
+        kept = [
+            p
+            for raw in line.split(",")
+            if (p := raw.strip()) and normalize_tag_key(p) not in remove_keys
+        ]
+        if kept:
+            out_lines.append(", ".join(kept))
+    return "\n".join(out_lines)
+
+
+def add_tags_to_caption(caption: str, tags_to_add: list[str], position: Literal["prefix", "suffix"]) -> str:
+    add_clean = clean_tag_list(tags_to_add)
+    if not add_clean:
+        return caption
+
+    lines = caption.splitlines() if caption.strip() else [""]
+    existing_keys = {
+        normalize_tag_key(p)
+        for line in lines
+        for p in line.split(",")
+        if p.strip()
+    }
+    new_tags = [t for t in add_clean if normalize_tag_key(t) not in existing_keys]
+    if not new_tags:
+        return caption
+
+    if position == "prefix":
+        first = lines[0].strip()
+        lines[0] = ", ".join([*new_tags, first]) if first else ", ".join(new_tags)
+    else:
+        last = lines[-1].strip()
+        lines[-1] = ", ".join([last, *new_tags]) if last else ", ".join(new_tags)
+    return "\n".join(lines)
+
+
+def replace_tags_in_caption(caption: str, mapping: dict[str, str]) -> str:
+    """Tag-aware rename/merge/remove that preserves line breaks and prevents duplicates."""
+    if not caption.strip() or not mapping:
+        return caption
+    norm_map: dict[str, str] = {}
+    for old_tag, new_tag in mapping.items():
+        key = normalize_tag_key(old_tag)
+        if key:
+            norm_map[key] = new_tag.strip()
+    if not norm_map:
+        return caption
+
+    seen: set[str] = set()
+    out_lines: list[str] = []
+    for line in caption.splitlines():
+        kept: list[str] = []
+        for raw in line.split(","):
+            part = raw.strip()
+            if not part:
+                continue
+            key = normalize_tag_key(part)
+            replacement = norm_map.get(key, part)
+            if not replacement:
+                continue
+            rep_key = normalize_tag_key(replacement)
+            if rep_key in seen:
+                continue
+            seen.add(rep_key)
+            kept.append(replacement)
+        if kept:
+            out_lines.append(", ".join(kept))
+    return "\n".join(out_lines)
+
+
+def write_and_record_project(
+    name: str,
+    workspace_dir: Path,
+    output_dir: Path,
+    image_count: int,
+    project_file: Path | None = None,
+    caption_config: dict[str, object] | None = None,
+    thumb_size: int | None = None,
+    export_auto_rename: bool | None = None,
+    export_prefix: str | None = None,
+) -> ProjectRecord:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    proj_path = (project_file or (output_dir / "project.loraproj.json")).resolve()
+
+    # Preserve previously saved project preferences if caller didn't override them
+    existing_cfg: dict[str, object] = {}
+    existing_thumb = 190
+    existing_auto_rename = False
+    existing_prefix = ""
+    if proj_path.is_file():
+        try:
+            prev = ProjectRecord.model_validate(json.loads(proj_path.read_text(encoding="utf-8")))
+            existing_cfg = prev.caption_config
+            existing_thumb = prev.thumb_size
+            existing_auto_rename = prev.export_auto_rename
+            existing_prefix = prev.export_prefix
+        except Exception:
+            pass
+
+    record = ProjectRecord(
+        name=name.strip() or workspace_dir.name,
+        workspace_dir=str(workspace_dir.resolve()),
+        output_dir=str(output_dir.resolve()),
+        project_file=str(proj_path),
+        last_opened=datetime.now(timezone.utc).isoformat(),
+        image_count=image_count,
+        caption_config=existing_cfg if caption_config is None else caption_config,
+        thumb_size=existing_thumb if thumb_size is None else thumb_size,
+        export_auto_rename=existing_auto_rename if export_auto_rename is None else export_auto_rename,
+        export_prefix=existing_prefix if export_prefix is None else export_prefix,
+    )
+    proj_path.write_text(json.dumps(record.model_dump(), indent=2), encoding="utf-8")
+
+    settings = load_settings()
+    ws_key = str(workspace_dir.resolve()).lower()
+    out_key = str(output_dir.resolve()).lower()
+    remaining = [
+        p
+        for p in settings.recent_projects
+        if not (p.workspace_dir.lower() == ws_key and p.output_dir.lower() == out_key)
+    ]
+    settings.recent_projects = [record, *remaining][:20]
+    save_settings(settings)
+    return record
+
+
+def remove_recent_project(project_file: str) -> list[ProjectRecord]:
+    settings = load_settings()
+    key = project_file.lower()
+    settings.recent_projects = [
+        p for p in settings.recent_projects if p.project_file.lower() != key
+    ]
+    save_settings(settings)
+    return settings.recent_projects
+

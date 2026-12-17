@@ -1,0 +1,187 @@
+# LoRA Dataset Studio
+
+A local-first, **non-destructive** image pre-processing, inpainting, upscaling, and auto-captioning studio for LoRA training datasets — built with **FastAPI + PyTorch (CUDA)** on the backend and **React + TypeScript + Vite + Konva** on the frontend.
+
+> **Your source images are never modified.** All edits, captions, inpaint results, thumbnail caches, project metadata, and exported files are stored in a separate `output/` folder (or a custom output directory you choose).
+
+---
+
+## Key Features
+
+### Non-Destructive Projects & Workspace Management
+- **Projects Home & `.loraproj.json`:** Re-open recent datasets in one click or load any saved `project.loraproj.json`. Per-project UI preferences (captioner settings, thumbnail size, batch auto-rename options) persist automatically.
+- **Nested Subdirectory Support:** Organize concepts, outfits, or multi-character datasets in nested folders; directory structure is mirrored on export.
+- **Rescan & Exclude:** Pick up newly added source images anytime with **Rescan**, and exclude unwanted images from exports and bulk operations without deleting them.
+- **JSON-Level Renaming & Auto-Numbering:** Set a custom `Export Name` per image (click-to-rename inline in the Gallery, Editor header, or Inspector) or enable **Auto-number** on batch export for zero-padded sequential filenames with an optional prefix (e.g. `test_001.png` + `test_001.txt`).
+
+### Single-Image & Bulk Transforms
+- **Single-Image Editor:** Rotate (`±90°`), flip H/V, fine straighten (`-45°` to `+45°`), and interactive Konva crop box with aspect-locked handles (`Free`, `1:1`, `2:3`, `3:2`, `3:4`, `4:3`, `3:5`, `5:3`, `9:16`, `16:9`, plus custom `W:H`) and live cropped resolution readout.
+- **Megapixel Normalization & Snapping:** Resize to a target megapixel budget (`Orig`, `0.25`, `0.5`, `1.0`, `1.5`, `2.0` MP, or custom) rounded to multiples of `8`, `16`, `32`, or `64` pixels.
+- **AI Upscaling (Spandrel):** Automatic warning when target dimensions exceed the cropped source size, with tiled GPU upscaling via `spandrel` (`4x-UltraSharp`, `4x_NMKD-Siax_200k`, `RealESRGAN_x4plus`, or any local `.pth`/`.safetensors` model).
+- **Bulk Transform Tab:** Select multiple images (or all active) to batch-rotate, flip, straighten, inset-crop borders (`px` or `%`), auto-detect & trim solid borders, or apply megapixel/upscaler/output format settings (`png`, `jpg`, `webp`).
+
+### Tiered Inpainting
+Paint masks directly on the canvas (brush, eraser, adjustable size) to remove watermarks, UI overlays, or unwanted objects:
+- **OpenCV Telea / Navier-Stokes:** Instant CPU content-aware fill.
+- **LaMa ONNX (`Carve/LaMa-ONNX`):** Fast GPU structural inpainting via `onnxruntime-gpu` with mask-bounding-box context cropping.
+- **SDXL Inpainting (`diffusers/stable-diffusion-xl-1.0-inpainting-0.1`):** Prompt-guided generative inpainting.
+
+### Auto-Captioning & Bulk Tag Management
+- **Uses Edited Images:** Captions are generated from the inpainted, rotated, and cropped image (toggleable).
+- **Booru Tagging Models:**
+  - **PixAI Tagger v1.0** (`pixai-labs/pixai-tagger-v1.0`, default) & **PixAI v0.9** (`pixai-labs/pixai-tagger-v0.9`)
+  - **WD14 v3 ONNX family:** `wd-eva02-large-tagger-v3`, `wd-vit-large-tagger-v3`, `wd-swinv2-tagger-v3`, `wd-convnext-tagger-v3`
+  - **JoyTag** (`fancyfeast/joytag`)
+- **Natural-Language VLMs:**
+  - **Florence-2 Large & Base** (`florence-community/Florence-2-large` / `base`, with `<CAPTION>`, `<DETAILED_CAPTION>`, `<MORE_DETAILED_CAPTION>`)
+  - **JoyCaption Alpha 2** (`fancyfeast/llama-joycaption-alpha-two-hf-llava`)
+  - **BLIP-2** (`Salesforce/blip2-opt-2.7b`)
+- **Flexible Combine & Write Modes:** Run Booru only, Natural only, or **Combined** (each on its own line); choose `Replace`, `Append (new line)`, or `Append (comma)` so you can layer multiple taggers.
+- **Live WebSocket Progress + Cancel:** Batch captioning and batch exporting stream progress to a bottom status bar with a **Cancel** button.
+- **Bulk Tags Tab:** Tag frequency table, click-to-filter, add prefix/suffix tags, remove tags, find & replace, and strip banned tags.
+- **Global Settings:** Import/export `.txt` banned/deprecated tag lists (automatically filtered during captioning), set new-image defaults, switch thumbnail fit (`cover` / `contain`), purge thumbnail cache, and scale UI font size (`80%–150%`).
+- **VRAM Control:** Live GPU memory indicator and one-click **Unload VRAM** button.
+
+### AI-Addressable REST API & MCP Server
+Connect an AI assistant (Antigravity, Claude Code, Claude Desktop, Cursor, VS Code) to visually inspect edited images alongside their tags, audit tag consistency, and clean up or merge tags safely.
+
+---
+
+## Requirements
+
+- **OS:** Windows (tested) or Linux/macOS
+- **Python:** `3.13+`
+- **uv:** [Astral `uv`](https://docs.astral.sh/uv/) for fast Python environment & dependency management
+- **Node.js & pnpm:** Node.js `18+` and `pnpm` (`11+` recommended)
+- **GPU (recommended):** NVIDIA GPU with CUDA support for PyTorch (`cu132` index configured in `backend/pyproject.toml`) and `onnxruntime-gpu`. Models download lazily from Hugging Face on first use.
+
+---
+
+## Installation
+
+1. **Clone the repository:**
+   ```bash
+   git clone <your-repo-url>
+   cd dataset-processor
+   ```
+
+2. **Install backend dependencies:**
+   ```bash
+   uv sync --project backend
+   ```
+
+3. **Install frontend dependencies and build the UI:**
+   ```bash
+   pnpm --dir frontend install
+   pnpm --dir frontend build
+   ```
+   *(On Windows, you can also run `build.bat` after `pnpm --dir frontend install`.)*
+
+---
+
+## Running the App
+
+### Production / Everyday Local Use (Single Process)
+Serves the built frontend and API together on **`http://127.0.0.1:8000`**:
+
+- **Windows:** Double-click or run:
+  ```bat
+  run.bat
+  ```
+  *(Automatically builds `frontend/dist` if missing, opens your browser, and starts Uvicorn.)*
+
+- **Manual / Cross-platform:**
+  ```bash
+  uv run --project backend uvicorn main:app --app-dir backend --host 127.0.0.1 --port 8000
+  ```
+
+### Development Mode (Hot Reload)
+Runs FastAPI (`:8000`) and Vite (`:5173`) concurrently with `/api` and WebSocket proxying:
+- **Windows:** `start.bat`
+- **Linux/macOS:** `./start.sh`
+- **Or directly:** `python start.py`
+
+---
+
+## Typical Workflow
+
+1. **Open a Dataset:** On the **Projects Home** screen, paste or pick a source image folder (and optionally a custom output directory), or click a recent project.
+2. **Cull & Organize (Gallery):** Toggle **Exclude** on unusable images, adjust thumbnail size with the slider, and optionally click any image's filename to set a custom non-destructive export name.
+3. **Bulk Cleanup (Bulk Transform):** Fix shared rotation/flip issues, trim uniform borders (or use **Auto-Trim Solid Borders**), and set target MP / output format across selected images.
+4. **Fine-Tune Individual Images (Editor):** Click any thumbnail to crop with locked aspect ratios, straighten, or paint a mask and run **LaMa** / **OpenCV** / **SDXL** inpainting.
+5. **Caption & Audit Tags (Editor / Bulk Tags):** Run **PixAI v1.0** or **WD14 v3** for booru tags, optionally append **Florence-2** / **JoyCaption** on a new line, and use **Bulk Tags** to add trigger words (`prefix`), normalize tags, and strip banned tags.
+6. **Export:** Click **Export All** in the Gallery (enable **Auto-number** + optional prefix if you want `prefix_001.png` / `prefix_001.txt`), or export individual images from the Editor.
+
+---
+
+## Connecting an AI Assistant (MCP & REST)
+
+While the app is running on `http://127.0.0.1:8000`, it exposes an **MCP Streamable HTTP** endpoint at `/mcp` that shares the live workspace session with the UI.
+
+### Streamable HTTP (Antigravity, Claude Code, Cursor, VS Code)
+```json
+{
+  "mcpServers": {
+    "lora-dataset-studio": {
+      "url": "http://127.0.0.1:8000/mcp"
+    }
+  }
+}
+```
+
+### Stdio Bridge (Claude Desktop)
+Keep `run.bat` (or `start.bat`) running, then configure:
+```json
+{
+  "mcpServers": {
+    "lora-dataset-studio": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--project",
+        "G:/AI/dataset-processor/backend",
+        "python",
+        "G:/AI/dataset-processor/backend/mcp_server.py"
+      ]
+    }
+  }
+}
+```
+*(Set `LORA_STUDIO_URL` if running on a custom host/port.)*
+
+### Available MCP Tools
+| Tool | Purpose |
+| :--- | :--- |
+| `list_projects` | List recent projects and workspace paths |
+| `open_workspace` | Open a dataset folder in the live session |
+| `list_images` | Filter images by subfolder, tag, missing caption, or excluded status |
+| `get_tag_summary` | Tag frequency table + image lists to spot typos/duplicates |
+| `inspect_image` | Returns edited JPEG preview (crop/rotate/inpaint applied) + JSON metadata & tags |
+| `update_image_caption` | Safely update caption/tags or `excluded` flag without touching image edits |
+| `merge_tags` | Tag-aware bulk rename/merge/remove without creating duplicates |
+| `bulk_edit_tags` | Bulk `add_prefix`, `add_suffix`, `remove_tags`, or `strip_banned` |
+
+### AI-Addressable REST Endpoints
+In addition to the UI endpoints (documented interactively at `http://127.0.0.1:8000/docs`):
+- `GET /api/workspace` — Filtered, paginated image & caption listing
+- `GET /api/image-info/{name}` — Metadata, edit flags, and parsed tags for one image
+- `GET /api/preview/{name}?max_size=1024` — Edited JPEG preview (cropped/rotated/inpainted)
+- `GET /api/tags/summary` — Tag counts and image mappings
+- `PATCH /api/caption/{name}` — Safe single-image tag/caption/exclude update
+- `POST /api/captions/merge-tags` — Duplicate-safe tag merge/rename across active or selected images
+
+*(If an external AI edits tags via MCP/REST while the browser UI is open, click **Rescan** in the Gallery to refresh the UI state.)*
+
+---
+
+## Running Tests
+
+```bash
+uv run --project backend pytest backend/test_backend.py -v
+```
+
+---
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).

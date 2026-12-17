@@ -1,0 +1,202 @@
+import type {
+  AppSettings,
+  BulkTagAction,
+  BulkTransformRequest,
+  CaptionRequest,
+  HealthInfo,
+  ImageEditState,
+  InpaintMethod,
+  ProjectRecord,
+  WorkspaceInfo,
+} from './types';
+
+function encodeRelPath(name: string): string {
+  return name.split('/').map(encodeURIComponent).join('/');
+}
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    let detail = res.statusText;
+    try {
+      const body = await res.json();
+      if (body?.detail) detail = typeof body.detail === 'string' ? body.detail : JSON.stringify(body.detail);
+    } catch {
+      // ignore parse error
+    }
+    throw new Error(detail || `HTTP ${res.status}`);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  health: () => request<HealthInfo>('/api/health'),
+
+  openWorkspace: (workspace_dir: string, output_dir?: string, project_name?: string) =>
+    request<WorkspaceInfo>('/api/workspace/open', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        workspace_dir,
+        output_dir: output_dir || null,
+        project_name: project_name || null,
+      }),
+    }),
+
+  rescanWorkspace: () =>
+    request<WorkspaceInfo>('/api/workspace/rescan', { method: 'POST' }),
+
+  listProjects: () => request<{ projects: ProjectRecord[] }>('/api/projects'),
+
+  openProjectFile: (project_file: string) =>
+    request<WorkspaceInfo>('/api/projects/open-file', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project_file }),
+    }),
+
+  removeRecentProject: (project_file: string) =>
+    request<{ projects: ProjectRecord[] }>('/api/projects/remove', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project_file }),
+    }),
+
+  saveProjectPreferences: (prefs: {
+    caption_config?: Partial<CaptionRequest>;
+    thumb_size?: number;
+    export_auto_rename?: boolean;
+    export_prefix?: string;
+  }) =>
+    request<{
+      caption_config: Partial<CaptionRequest>;
+      thumb_size: number;
+      export_auto_rename: boolean;
+      export_prefix: string;
+    }>(
+      '/api/project/preferences',
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(prefs),
+      },
+    ),
+
+  purgeThumbCache: () =>
+    request<{ purged_count: number }>('/api/project/thumb-cache', { method: 'DELETE' }),
+
+  imageUrl: (name: string, cacheKey = 0, useInpaint = true) =>
+    `/api/image/${encodeRelPath(name)}?use_inpaint=${useInpaint}&v=${cacheKey}`,
+
+  thumbnailUrl: (name: string, cacheKey = 0) =>
+    `/api/thumbnail/${encodeRelPath(name)}?v=${cacheKey}`,
+
+  saveState: (name: string, state: ImageEditState) =>
+    request<{ name: string; state: ImageEditState }>(`/api/state/${encodeRelPath(name)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(state),
+    }),
+
+  exportSingle: (name: string) =>
+    request<{ name: string; output_image: string; output_caption: string | null; width: number; height: number }>(
+      `/api/export/${encodeRelPath(name)}`,
+      { method: 'POST' },
+    ),
+
+  exportAll: (names?: string[], auto_rename = false, rename_prefix = '') =>
+    request<{ exported_count: number; skipped_excluded?: number; errors: string[]; output_dir: string }>(
+      '/api/export-all',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ names: names ?? null, auto_rename, rename_prefix }),
+      },
+    ),
+
+  inpaint: (
+    name: string,
+    maskPngBase64: string,
+    method: InpaintMethod,
+    radius: number,
+    prompt: string,
+  ) =>
+    request<{ name: string; state: ImageEditState }>(`/api/inpaint/${encodeRelPath(name)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mask_png_base64: maskPngBase64,
+        method,
+        radius,
+        prompt,
+      }),
+    }),
+
+  clearInpaint: (name: string) =>
+    request<{ name: string; state: ImageEditState }>(`/api/inpaint/${encodeRelPath(name)}`, {
+      method: 'DELETE',
+    }),
+
+  caption: (name: string, req: CaptionRequest) =>
+    request<{ name: string; caption: string; booru?: string; natural?: string }>(
+      `/api/caption/${encodeRelPath(name)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(req),
+      },
+    ),
+
+  batchCaption: (req: CaptionRequest & { names?: string[] | null; overwrite?: boolean }) =>
+    request<{ captioned_count: number; errors: string[]; captions: Record<string, string> }>(
+      '/api/caption-batch',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(req),
+      },
+    ),
+
+  batchFindReplace: (
+    find: string,
+    replace: string,
+    case_sensitive = false,
+    names?: string[] | null,
+  ) =>
+    request<{ updated_count: number; captions: Record<string, string> }>('/api/captions/find-replace', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ find, replace, case_sensitive, names: names ?? null }),
+    }),
+
+  bulkEditTags: (action: BulkTagAction, tags: string[] = [], names?: string[] | null) =>
+    request<{ updated_count: number; captions: Record<string, string> }>('/api/captions/bulk-edit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, tags, names: names ?? null }),
+    }),
+
+  bulkTransform: (req: BulkTransformRequest) =>
+    request<{ updated_count: number; states: Record<string, ImageEditState> }>(
+      '/api/transforms/bulk',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(req),
+      },
+    ),
+
+  getSettings: () => request<AppSettings>('/api/settings'),
+
+  saveSettings: (settings: AppSettings) =>
+    request<AppSettings>('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(settings),
+    }),
+
+  unloadModels: () =>
+    request<{ unloaded: string[]; vram_allocated_mb: number }>('/api/models/unload', {
+      method: 'POST',
+    }),
+};

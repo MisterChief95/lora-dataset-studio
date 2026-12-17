@@ -1,0 +1,780 @@
+from __future__ import annotations
+
+import base64
+import io
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from image_ops import CropBox, ImageEditState, compute_target_dimensions
+from main import app
+
+client = TestClient(app)
+
+
+def _make_image(path: Path, size: tuple[int, int] = (1200, 800), color=(40, 120, 200)) -> None:
+    Image.new("RGB", size, color).save(path, format="PNG")
+
+
+def _make_mask_b64(size: tuple[int, int]) -> str:
+    mask = Image.new("L", size, 0)
+    for x in range(size[0] // 4, size[0] // 2):
+        for y in range(size[1] // 4, size[1] // 2):
+            mask.putpixel((x, y), 255)
+    buf = io.BytesIO()
+    mask.save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def test_megapixel_math():
+    assert compute_target_dimensions(1000, 1000, 0.25, 64) == (512, 512)
+    assert compute_target_dimensions(2000, 2000, 1.0, 64) == (1024, 1024)
+    w, h = compute_target_dimensions(1920, 1080, 1.0, 64)
+    assert w % 64 == 0 and h % 64 == 0
+    assert abs((w * h) / 1_000_000 - 1.0) < 0.15
+
+
+def test_workspace_edit_inpaint_and_export(tmp_path: Path, monkeypatch):
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "dataset"
+    src_dir.mkdir()
+    src_img = src_dir / "sample.png"
+    _make_image(src_img, (1200, 800))
+    orig_bytes = src_img.read_bytes()
+
+    # Open workspace
+    res = client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)})
+    assert res.status_code == 200
+    body = res.json()
+    assert len(body["images"]) == 1
+    assert body["images"][0]["width"] == 1200
+
+    # Save non-destructive edits (rotate 90, crop, 0.5 MP, caption)
+    state = ImageEditState(
+        rotate90=90,
+        flip_h=True,
+        crop=CropBox(x=0.1, y=0.1, width=0.8, height=0.8),
+        target_mp=0.5,
+        round_to=64,
+        caption="ohwx style, blue square",
+    )
+    res = client.put("/api/state/sample.png", json=state.model_dump())
+    assert res.status_code == 200
+
+    # OpenCV inpaint (mask is in post-rotate90 space: 800x1200)
+    mask_b64 = _make_mask_b64((800, 1200))
+    res = client.post(
+        "/api/inpaint/sample.png",
+        json={"mask_png_base64": mask_b64, "method": "opencv_telea", "radius": 5, "prompt": ""},
+    )
+    assert res.status_code == 200
+    assert res.json()["state"]["inpainted_file"] == ".inpaint_cache/sample.png"
+
+    # Batch find & replace
+    res = client.post(
+        "/api/captions/find-replace",
+        json={"find": "blue", "replace": "cerulean", "case_sensitive": False},
+    )
+    assert res.status_code == 200
+    assert res.json()["updated_count"] == 1
+    assert "cerulean" in res.json()["captions"]["sample.png"]
+
+    # Export
+    res = client.post("/api/export/sample.png")
+    assert res.status_code == 200
+    exp = res.json()
+    assert exp["width"] % 64 == 0 and exp["height"] % 64 == 0
+    assert Path(exp["output_image"]).is_file()
+    assert Path(exp["output_caption"]).read_text(encoding="utf-8") == "ohwx style, cerulean square"
+
+    # Original file must be 100% untouched
+    assert src_img.read_bytes() == orig_bytes
+
+    # Revert inpaint
+    res = client.delete("/api/inpaint/sample.png")
+    assert res.status_code == 200
+    assert res.json()["state"]["inpainted_file"] is None
+
+
+def test_health_endpoint():
+    res = client.get("/api/health")
+    assert res.status_code == 200
+    assert res.json()["status"] == "ok"
+
+
+def test_spandrel_upscale_only_when_smaller(monkeypatch):
+    from image_ops import apply_edits
+    import upscaler
+
+    calls = []
+
+    def fake_upscale(img, preset="4x-ultrasharp", custom_path=None):
+        calls.append((img.size, preset))
+        return img.resize((img.width * 4, img.height * 4), Image.Resampling.NEAREST)
+
+    monkeypatch.setattr(upscaler.upscale_service, "upscale", fake_upscale)
+
+    # Larger image -> downscaling should NOT invoke spandrel
+    big = Image.new("RGB", (2000, 2000), (10, 20, 30))
+    state = ImageEditState(target_mp=1.0, round_to=64, upscaler="spandrel")
+    out_big = apply_edits(big, state)
+    assert out_big.size == (1024, 1024)
+    assert len(calls) == 0
+
+    # Smaller image -> upscaling SHOULD invoke spandrel, then snap to exact target
+    small = Image.new("RGB", (512, 512), (10, 20, 30))
+    out_small = apply_edits(small, state)
+    assert out_small.size == (1024, 1024)
+    assert calls == [((512, 512), "4x-ultrasharp")]
+
+
+def test_bulk_tags_and_banned_filter(tmp_path: Path, monkeypatch):
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+
+    src_dir = tmp_path / "ds"
+    src_dir.mkdir()
+    _make_image(src_dir / "a.png", (512, 512))
+    _make_image(src_dir / "b.png", (512, 512))
+
+    # Save global banned tags
+    res = client.put(
+        "/api/settings",
+        json={
+            "banned_tags": ["bad_hands", "watermark"],
+            "auto_filter_banned": True,
+            "default_target_mp": 1.0,
+            "default_round_to": 64,
+            "default_output_format": "png",
+            "default_upscaler": "lanczos",
+        },
+    )
+    assert res.status_code == 200
+    assert client.get("/api/settings").json()["banned_tags"] == ["bad_hands", "watermark"]
+
+    assert client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)}).status_code == 200
+
+    # Bulk prepend tags
+    res = client.post(
+        "/api/captions/bulk-edit",
+        json={"action": "add_prefix", "tags": ["ohwx", "bad hands", "1girl", "watermark"]},
+    )
+    assert res.status_code == 200
+    assert res.json()["updated_count"] == 2
+
+    # Strip banned tags (should match "bad hands" even though banned list has "bad_hands")
+    res = client.post("/api/captions/bulk-edit", json={"action": "strip_banned"})
+    assert res.status_code == 200
+    assert res.json()["updated_count"] == 2
+    assert res.json()["captions"]["a.png"] == "ohwx, 1girl"
+    assert res.json()["captions"]["b.png"] == "ohwx, 1girl"
+
+
+def test_projects_persistence_and_open_file(tmp_path: Path, monkeypatch):
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "my_lora"
+    src_dir.mkdir()
+    _make_image(src_dir / "img1.png", (640, 640))
+
+    res = client.post(
+        "/api/workspace/open",
+        json={"workspace_dir": str(src_dir), "project_name": "Character LoRA"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["project_name"] == "Character LoRA"
+    proj_file = Path(body["project_file"])
+    assert proj_file.is_file()
+
+    # Listed in recent projects
+    listed = client.get("/api/projects").json()["projects"]
+    assert len(listed) == 1
+    assert listed[0]["name"] == "Character LoRA"
+    assert listed[0]["exists"] is True
+
+    # Reopen directly from .loraproj.json
+    reopened = client.post("/api/projects/open-file", json={"project_file": str(proj_file)})
+    assert reopened.status_code == 200
+    assert reopened.json()["project_name"] == "Character LoRA"
+    assert len(reopened.json()["images"]) == 1
+
+    # Remove from recent list (keeps file on disk)
+    removed = client.post("/api/projects/remove", json={"project_file": str(proj_file)})
+    assert removed.status_code == 200
+    assert removed.json()["projects"] == []
+    assert proj_file.is_file()
+
+
+def test_excluded_image_skipped_in_batch_export_and_bulk_tags(tmp_path: Path, monkeypatch):
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "cull_ds"
+    src_dir.mkdir()
+    _make_image(src_dir / "keep.png", (512, 512))
+    _make_image(src_dir / "skip.png", (512, 512))
+
+    assert client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)}).status_code == 200
+
+    # Mark skip.png as excluded
+    excluded_state = ImageEditState(excluded=True)
+    assert client.put("/api/state/skip.png", json=excluded_state.model_dump()).status_code == 200
+
+    # Bulk tag edit should only touch keep.png
+    res = client.post(
+        "/api/captions/bulk-edit", json={"action": "add_prefix", "tags": ["ohwx"]}
+    )
+    assert res.status_code == 200
+    assert list(res.json()["captions"].keys()) == ["keep.png"]
+
+    # Batch export should export only keep.png and report skipped_excluded == 1
+    exp = client.post("/api/export-all").json()
+    assert exp["exported_count"] == 1
+    assert exp["skipped_excluded"] == 1
+    out_dir = Path(exp["output_dir"])
+    assert (out_dir / "keep.png").is_file()
+    assert not (out_dir / "skip.png").exists()
+
+
+def test_bulk_transform_rotate_border_trim_and_auto_trim(tmp_path: Path, monkeypatch):
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "game_shots"
+    src_dir.mkdir()
+
+    # Create a 200x100 image with a 10px black border around a bright interior
+    img = Image.new("RGB", (200, 100), (0, 0, 0))
+    for x in range(10, 190):
+        for y in range(10, 90):
+            img.putpixel((x, y), (200, 150, 100))
+    img.save(src_dir / "shot1.png", format="PNG")
+
+    assert client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)}).status_code == 200
+
+    # Bulk rotate +90 and auto-trim solid border
+    res = client.post(
+        "/api/transforms/bulk",
+        json={"rotate_delta": 90, "auto_trim_border": True, "auto_trim_tolerance": 10},
+    )
+    assert res.status_code == 200
+    st = res.json()["states"]["shot1.png"]
+    assert st["rotate90"] == 90
+    # After 90deg rotation, image is 100x200 with 10px border -> x=0.10, y=0.05, w=0.80, h=0.90
+    assert abs(st["crop"]["x"] - 0.10) < 0.01
+    assert abs(st["crop"]["y"] - 0.05) < 0.01
+    assert abs(st["crop"]["width"] - 0.80) < 0.01
+    assert abs(st["crop"]["height"] - 0.90) < 0.01
+
+    # Pixel border trim (20px on all sides of 100x200 -> x=0.20, y=0.10, w=0.60, h=0.80)
+    res2 = client.post(
+        "/api/transforms/bulk",
+        json={"border_trim": {"top": 20, "right": 20, "bottom": 20, "left": 20, "unit": "px"}},
+    )
+    assert res2.status_code == 200
+    st2 = res2.json()["states"]["shot1.png"]
+    assert abs(st2["crop"]["x"] - 0.20) < 0.01
+    assert abs(st2["crop"]["y"] - 0.10) < 0.01
+
+
+def test_caption_merge_modes():
+    from captioner import merge_caption
+
+    assert merge_caption("1girl, solo", "A portrait.", "replace") == "A portrait."
+    assert merge_caption("1girl, solo", "A portrait.", "append_line") == "1girl, solo\nA portrait."
+    assert merge_caption("1girl, solo", "detailed", "append_comma") == "1girl, solo, detailed"
+    assert merge_caption("", "A portrait.", "append_line") == "A portrait."
+
+
+def test_rescan_picks_up_new_images(tmp_path: Path, monkeypatch):
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "growing_ds"
+    src_dir.mkdir()
+    _make_image(src_dir / "first.png", (512, 512))
+
+    res = client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)})
+    assert res.status_code == 200
+    assert len(res.json()["images"]) == 1
+
+    # Drop a new image into the folder while project is open
+    _make_image(src_dir / "second.png", (512, 512))
+
+    rescanned = client.post("/api/workspace/rescan")
+    assert rescanned.status_code == 200
+    names = [img["name"] for img in rescanned.json()["images"]]
+    assert names == ["first.png", "second.png"]
+
+
+def test_nested_subdirectories_mirrored_export_and_inpaint(tmp_path: Path, monkeypatch):
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "uber_lora"
+    (src_dir / "outfit_a").mkdir(parents=True)
+    (src_dir / "outfit_b").mkdir(parents=True)
+    (src_dir / ".hidden").mkdir(parents=True)
+    _make_image(src_dir / "outfit_a" / "01.png", (512, 512))
+    _make_image(src_dir / "outfit_b" / "01.png", (512, 512))
+    _make_image(src_dir / ".hidden" / "ignore.png", (512, 512))
+
+    res = client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)})
+    assert res.status_code == 200
+    names = [img["name"] for img in res.json()["images"]]
+    assert names == ["outfit_a/01.png", "outfit_b/01.png"]
+
+    # Fetch image & thumbnail via nested path route
+    assert client.get("/api/image/outfit_a/01.png").status_code == 200
+    assert client.get("/api/thumbnail/outfit_b/01.png").status_code == 200
+
+    # Tag only outfit_a/01.png
+    res = client.post(
+        "/api/captions/bulk-edit",
+        json={"action": "add_prefix", "tags": ["casual dress"], "names": ["outfit_a/01.png"]},
+    )
+    assert res.status_code == 200
+
+    # Inpaint outfit_a/01.png -> cache should mirror subdir
+    inp = client.post(
+        "/api/inpaint/outfit_a/01.png",
+        json={"mask_png_base64": _make_mask_b64((512, 512)), "method": "opencv_telea", "radius": 3},
+    )
+    assert inp.status_code == 200
+    assert inp.json()["state"]["inpainted_file"] == ".inpaint_cache/outfit_a/01.png"
+
+    # Batch export mirrors both subdirs and never re-scans output/ on rescan
+    exp = client.post("/api/export-all").json()
+    assert exp["exported_count"] == 2
+    out_dir = Path(exp["output_dir"])
+    assert (out_dir / "outfit_a" / "01.png").is_file()
+    assert (out_dir / "outfit_a" / "01.txt").read_text(encoding="utf-8") == "casual dress"
+    assert (out_dir / "outfit_b" / "01.png").is_file()
+
+    # Rescan must still exclude output/
+    rescanned = client.post("/api/workspace/rescan").json()
+    assert [img["name"] for img in rescanned["images"]] == ["outfit_a/01.png", "outfit_b/01.png"]
+
+
+def test_websocket_batch_caption_and_cancel(tmp_path: Path, monkeypatch):
+    import captioner
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "ws_ds"
+    src_dir.mkdir()
+    _make_image(src_dir / "1.png", (256, 256))
+    _make_image(src_dir / "2.png", (256, 256))
+    _make_image(src_dir / "3.png", (256, 256))
+
+    assert client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)}).status_code == 200
+
+    monkeypatch.setattr(
+        captioner.caption_service,
+        "generate",
+        lambda img, cfg: {"caption": "mock_tag, test", "booru": "mock_tag, test", "natural": ""},
+    )
+
+    with client.websocket_connect("/api/ws/caption-batch") as ws:
+        ws.send_json({"mode": "booru", "booru_model": "pixai_v1", "overwrite": True})
+        start = ws.receive_json()
+        assert start == {"type": "start", "total": 3}
+
+        first = ws.receive_json()
+        assert first["type"] == "progress" and first["done"] == 1 and first["caption"] == "mock_tag, test"
+
+        # Cancel remaining items after the first image completes
+        ws.send_json({"type": "cancel"})
+        # Drain until done
+        done_msg = None
+        for _ in range(5):
+            msg = ws.receive_json()
+            if msg["type"] == "done":
+                done_msg = msg
+                break
+        assert done_msg is not None
+        assert done_msg["cancelled"] is True
+        assert done_msg["captioned_count"] < 3
+
+
+def test_websocket_batch_export_and_cancel(tmp_path: Path, monkeypatch):
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "ws_export_ds"
+    src_dir.mkdir()
+    _make_image(src_dir / "a.png", (256, 256))
+    _make_image(src_dir / "b.png", (256, 256))
+    _make_image(src_dir / "c.png", (256, 256))
+
+    assert client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)}).status_code == 200
+    # Mark c.png excluded so total should be 2
+    assert client.put("/api/state/c.png", json=ImageEditState(excluded=True).model_dump()).status_code == 200
+
+    with client.websocket_connect("/api/ws/export-all") as ws:
+        ws.send_json({"names": None})
+        assert ws.receive_json() == {"type": "start", "total": 2}
+        first = ws.receive_json()
+        assert first["type"] == "progress" and first["done"] == 1 and first["name"] == "a.png"
+        ws.send_json({"type": "cancel"})
+        done_msg = None
+        for _ in range(5):
+            msg = ws.receive_json()
+            if msg["type"] == "done":
+                done_msg = msg
+                break
+        assert done_msg is not None
+        assert done_msg["cancelled"] is True
+        assert done_msg["skipped_excluded"] == 1
+        assert (Path(done_msg["output_dir"]) / "a.png").is_file()
+
+
+def test_project_preferences_persistence(tmp_path: Path, monkeypatch):
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "prefs_ds"
+    src_dir.mkdir()
+    _make_image(src_dir / "img.png", (256, 256))
+
+    assert client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)}).status_code == 200
+
+    # Save prefix/suffix and thumb_size
+    res = client.put(
+        "/api/project/preferences",
+        json={"caption_config": {"prefix": "ohwx style", "suffix": "masterpiece"}, "thumb_size": 240},
+    )
+    assert res.status_code == 200
+
+    # Reopen project -> preferences restored
+    reopened = client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)}).json()
+    assert reopened["caption_config"]["prefix"] == "ohwx style"
+    assert reopened["caption_config"]["suffix"] == "masterpiece"
+    assert reopened["thumb_size"] == 240
+
+    # Clear prefix/suffix -> stays cleared on reopen
+    assert client.put(
+        "/api/project/preferences",
+        json={"caption_config": {"prefix": "", "suffix": ""}},
+    ).status_code == 200
+    reopened2 = client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)}).json()
+    assert reopened2["caption_config"]["prefix"] == ""
+    assert reopened2["caption_config"]["suffix"] == ""
+    assert reopened2["thumb_size"] == 240
+
+
+def test_edited_thumbnail_reflects_rotation_and_crop(tmp_path: Path, monkeypatch):
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "thumb_ds"
+    src_dir.mkdir()
+    _make_image(src_dir / "wide.png", (400, 200))
+
+    assert client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)}).status_code == 200
+
+    # Original thumbnail should be landscape (width > height)
+    r1 = client.get("/api/thumbnail/wide.png")
+    assert r1.status_code == 200
+    t1 = Image.open(io.BytesIO(r1.content))
+    assert t1.width > t1.height
+
+    # Rotate 90deg -> edited thumbnail should now be portrait (height > width)
+    assert client.put("/api/state/wide.png", json=ImageEditState(rotate90=90).model_dump()).status_code == 200
+    r2 = client.get("/api/thumbnail/wide.png")
+    assert r2.status_code == 200
+    t2 = Image.open(io.BytesIO(r2.content))
+    assert t2.height > t2.width
+
+    # Cache should have 2 entries (original + rotated) and purge cleanly
+    cache_dir = src_dir / "output" / ".thumb_cache"
+    assert cache_dir.is_dir() and len(list(cache_dir.glob("*.jpg"))) == 2
+    purged = client.delete("/api/project/thumb-cache").json()
+    assert purged["purged_count"] == 2
+    assert not cache_dir.exists()
+
+
+def test_ai_rest_endpoints_and_tag_merge(tmp_path: Path, monkeypatch):
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "ai_rest_ds"
+    (src_dir / "outfit_a").mkdir(parents=True)
+    _make_image(src_dir / "outfit_a" / "a.png", (800, 400))
+    _make_image(src_dir / "b.png", (600, 600))
+    _make_image(src_dir / "c.png", (500, 500))
+
+    assert client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)}).status_code == 200
+
+    # Set initial states: a.png has rotation + crop + tags, b.png has synonym tag + second line, c.png is excluded
+    assert client.put(
+        "/api/state/outfit_a/a.png",
+        json=ImageEditState(
+            rotate90=90,
+            crop=CropBox(x=0.0, y=0.0, width=1.0, height=0.5),
+            caption="1girl, very long hair, long hair, bad_tag",
+        ).model_dump(),
+    ).status_code == 200
+    assert client.put(
+        "/api/state/b.png",
+        json=ImageEditState(caption="1girl, very_long_hair\nA portrait outdoors.").model_dump(),
+    ).status_code == 200
+    assert client.put(
+        "/api/state/c.png",
+        json=ImageEditState(caption="1girl, excluded_only", excluded=True).model_dump(),
+    ).status_code == 200
+
+    # GET /api/workspace excludes excluded by default and supports filters
+    ws = client.get("/api/workspace").json()
+    assert ws["total_images"] == 3
+    assert ws["active_images"] == 2
+    assert ws["excluded_images"] == 1
+    assert [i["name"] for i in ws["images"]] == ["b.png", "outfit_a/a.png"]
+
+    sub = client.get("/api/workspace", params={"subfolder": "outfit_a"}).json()
+    assert [i["name"] for i in sub["images"]] == ["outfit_a/a.png"]
+
+    by_tag = client.get("/api/workspace", params={"has_tag": "very_long_hair"}).json()
+    assert len(by_tag["images"]) == 2
+
+    # GET /api/preview applies rotation + crop (800x400 -> rot90 400x800 -> top half 400x400)
+    prev = client.get("/api/preview/outfit_a/a.png", params={"max_size": 256})
+    assert prev.status_code == 200
+    assert prev.headers["content-type"] == "image/jpeg"
+    prev_img = Image.open(io.BytesIO(prev.content))
+    assert prev_img.size == (256, 256)
+
+    # GET /api/tags/summary ignores excluded by default
+    summary = client.get("/api/tags/summary").json()
+    assert summary["total_images"] == 2
+    tag_map = {t["key"]: t for t in summary["tags"]}
+    assert tag_map["1girl"]["count"] == 2
+    assert tag_map["very long hair"]["count"] == 2
+    assert "excluded only" not in tag_map
+
+    # PATCH /api/caption updates tags without clobbering crop/rotation
+    patched = client.patch(
+        "/api/caption/outfit_a/a.png",
+        json={
+            "remove_tags": ["bad_tag"],
+            "add_prefix": ["ohwx"],
+            "add_suffix": ["solo"],
+        },
+    )
+    assert patched.status_code == 200
+    assert patched.json()["caption"] == "ohwx, 1girl, very long hair, long hair, solo"
+    # Verify crop & rotate90 survived untouched
+    info = client.get("/api/image-info/outfit_a/a.png").json()
+    assert info["rotate90"] == 90
+    assert info["has_crop"] is True
+
+    # POST /api/captions/merge-tags merges synonyms without duplicating and preserves line 2
+    merged = client.post(
+        "/api/captions/merge-tags",
+        json={"mapping": {"very long hair": "long hair"}},
+    )
+    assert merged.status_code == 200
+    assert merged.json()["updated_count"] == 2
+    assert merged.json()["captions"]["outfit_a/a.png"] == "ohwx, 1girl, long hair, solo"
+    assert merged.json()["captions"]["b.png"] == "1girl, long hair\nA portrait outdoors."
+    # Excluded c.png should remain untouched
+    assert client.get("/api/image-info/c.png").json()["caption"] == "1girl, excluded_only"
+
+
+def test_mcp_streamable_http_and_stdio_adapter(tmp_path: Path, monkeypatch):
+    import json as _json
+    import httpx
+    import settings_store
+    from mcp_server import HttpStudioBackend
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "mcp_ds"
+    (src_dir / "nested").mkdir(parents=True)
+    _make_image(src_dir / "nested" / "hero.png", (600, 300), color=(200, 40, 40))
+
+    mcp_headers = {
+        "Accept": "application/json, text/event-stream",
+        "Host": "127.0.0.1:8000",
+    }
+
+    with TestClient(app) as tc:
+        # 1. tools/list works directly at /mcp with no 307 redirect
+        r_list = tc.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            headers=mcp_headers,
+            follow_redirects=False,
+        )
+        assert r_list.status_code == 200
+        tool_names = {t["name"] for t in r_list.json()["result"]["tools"]}
+        assert {
+            "list_projects",
+            "open_workspace",
+            "list_images",
+            "get_tag_summary",
+            "inspect_image",
+            "update_image_caption",
+            "merge_tags",
+            "bulk_edit_tags",
+        }.issubset(tool_names)
+
+        # 2. open_workspace + update_image_caption + inspect_image via MCP
+        r_open = tc.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "open_workspace", "arguments": {"workspace_dir": str(src_dir)}},
+            },
+            headers=mcp_headers,
+        )
+        assert r_open.status_code == 200
+        assert r_open.json()["result"]["isError"] is False
+
+        # Rotate image via REST, then edit tags via MCP and inspect visually via MCP
+        assert tc.put(
+            "/api/state/nested/hero.png",
+            json=ImageEditState(rotate90=90, caption="1girl, red_dress").model_dump(),
+        ).status_code == 200
+
+        r_upd = tc.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "update_image_caption",
+                    "arguments": {
+                        "name": "nested/hero.png",
+                        "replace_tags": {"red_dress": "crimson dress"},
+                        "add_suffix": ["looking at viewer"],
+                    },
+                },
+            },
+            headers=mcp_headers,
+        )
+        assert r_upd.status_code == 200
+        assert r_upd.json()["result"]["isError"] is False
+
+        r_insp = tc.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "inspect_image", "arguments": {"name": "nested/hero.png", "max_size": 300}},
+            },
+            headers=mcp_headers,
+        )
+        assert r_insp.status_code == 200
+        blocks = r_insp.json()["result"]["content"]
+        assert len(blocks) == 2
+        assert blocks[0]["type"] == "text"
+        meta = _json.loads(blocks[0]["text"])
+        assert meta["caption"] == "1girl, crimson dress, looking at viewer"
+        assert meta["rotate90"] == 90
+
+        assert blocks[1]["type"] == "image"
+        assert blocks[1]["mimeType"] == "image/jpeg"
+        decoded = Image.open(io.BytesIO(base64.b64decode(blocks[1]["data"])))
+        # Original 600x300 rotated 90deg -> 300x600 -> scaled to max_size=300 -> 150x300
+        assert decoded.size == (150, 300)
+
+        # 3. Verify stdio HttpStudioBackend adapter talks cleanly to the REST endpoints
+        bridge = HttpStudioBackend(base_url="http://testserver")
+        monkeypatch.setattr(bridge, "_request", lambda method, path, **kw: tc.request(method, path, **kw))
+        meta2, raw_jpg = bridge.get_image_info_and_preview("nested/hero.png", max_size=200)
+        assert meta2["name"] == "nested/hero.png"
+        assert Image.open(io.BytesIO(raw_jpg)).size == (100, 200)
+        merged = bridge.merge_tags({"crimson dress": "red dress"})
+        assert merged["updated_count"] == 1
+        assert merged["captions"]["nested/hero.png"] == "1girl, red dress, looking at viewer"
+
+
+def test_non_destructive_export_rename_and_auto_number(tmp_path: Path, monkeypatch):
+    import settings_store
+    from image_ops import format_auto_export_stem
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+
+    # Exact user example: 13th export of 105 with prefix 'test' -> test_013; without prefix -> 013
+    assert format_auto_export_stem(13, 105, "test") == "test_013"
+    assert format_auto_export_stem(13, 105, "") == "013"
+    assert format_auto_export_stem(1, 9, "char-") == "char-01"
+
+    src_dir = tmp_path / "rename_ds"
+    src_dir.mkdir()
+    _make_image(src_dir / "raw_alpha.png", (300, 300))
+    _make_image(src_dir / "raw_beta.png", (300, 300))
+    _make_image(src_dir / "raw_skip.png", (300, 300))
+
+    assert client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)}).status_code == 200
+
+    # Non-destructive per-image JSON rename (export_stem)
+    assert client.put(
+        "/api/state/raw_alpha.png",
+        json=ImageEditState(export_stem="custom_hero", caption="1girl, hero").model_dump(),
+    ).status_code == 200
+    assert client.put(
+        "/api/state/raw_beta.png",
+        json=ImageEditState(caption="1boy, sidekick").model_dump(),
+    ).status_code == 200
+    assert client.put(
+        "/api/state/raw_skip.png",
+        json=ImageEditState(excluded=True, caption="ignored").model_dump(),
+    ).status_code == 200
+
+    single = client.post("/api/export/raw_alpha.png")
+    assert single.status_code == 200
+    assert (src_dir / "output" / "custom_hero.png").is_file()
+    assert (src_dir / "output" / "custom_hero.txt").read_text(encoding="utf-8") == "1girl, hero"
+    # Original source filename stays untouched
+    assert (src_dir / "raw_alpha.png").is_file()
+
+    # Persist project-level auto-rename preferences
+    prefs = client.put(
+        "/api/project/preferences",
+        json={"export_auto_rename": True, "export_prefix": "test"},
+    )
+    assert prefs.status_code == 200
+    reopened = client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)}).json()
+    assert reopened["export_auto_rename"] is True
+    assert reopened["export_prefix"] == "test"
+
+    # WebSocket batch export with auto_rename + prefix (2 active images -> test_01, test_02)
+    with client.websocket_connect("/api/ws/export-all") as ws:
+        ws.send_json({"names": None, "auto_rename": True, "rename_prefix": "test"})
+        events = []
+        while True:
+            msg = ws.receive_json()
+            events.append(msg)
+            if msg["type"] == "done":
+                break
+        assert events[-1]["exported_count"] == 2
+        assert events[-1]["skipped_excluded"] == 1
+
+    assert (src_dir / "output" / "test_01.png").is_file()
+    assert (src_dir / "output" / "test_01.txt").read_text(encoding="utf-8") == "1girl, hero"
+    assert (src_dir / "output" / "test_02.png").is_file()
+    assert (src_dir / "output" / "test_02.txt").read_text(encoding="utf-8") == "1boy, sidekick"
+
+
+
+
+
+
+
+
+
+
+
+
+
