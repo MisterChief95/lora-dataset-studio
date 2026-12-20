@@ -1,7 +1,6 @@
 import { useState } from 'react';
 import {
   ArrowUpRight,
-  Copy,
   Crop,
   Download,
   Eye,
@@ -85,7 +84,6 @@ interface TransformPanelProps {
   onUndo: () => void;
   canUndo: boolean;
   onReset: () => void;
-  onCopyToAll: () => void;
   onExportSingle: () => void;
   onExportAll: () => void;
   exportAutoRename: boolean;
@@ -103,7 +101,6 @@ export function TransformPanel({
   onUndo,
   canUndo,
   onReset,
-  onCopyToAll,
   onExportSingle,
   onExportAll,
   exportAutoRename,
@@ -501,15 +498,6 @@ export function TransformPanel({
               <EyeOff className="w-3.5 h-3.5" /> Exclude from Dataset
             </>
           )}
-        </button>
-
-        <button
-          onClick={onCopyToAll}
-          disabled={exporting}
-          title="Copy this image's rotation, flip, crop, MP target, and upscaler to all active images"
-          className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-md bg-zinc-800 hover:bg-indigo-600/80 disabled:opacity-40 text-zinc-200 hover:text-white font-medium transition-colors"
-        >
-          <Copy className="w-3.5 h-3.5" /> Apply Transforms to All Active
         </button>
 
         <button

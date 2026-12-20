@@ -2,10 +2,44 @@ import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useSta
 import { Circle, Group, Image as KonvaImage, Layer, Line, Rect, Stage, Transformer } from 'react-konva';
 import type Konva from 'konva';
 import { Maximize2, Minus, Plus } from 'lucide-react';
-import type { CropBox, EditorTool, ImageEditState, MaskStroke } from '../types';
+import type { ChromaKeySettings, CropBox, EditorTool, ImageEditState, MaskStroke } from '../types';
 
 export interface EditorCanvasHandle {
   exportMaskPng: () => string | null;
+}
+
+export function screenDeltaToBgOffsetDelta(
+  dx: number,
+  dy: number,
+  width: number,
+  height: number,
+  state: Pick<ImageEditState, 'rotate90' | 'straighten' | 'flip_h' | 'flip_v'>,
+): { dOffsetX: number; dOffsetY: number } {
+  // Inverse of EditorCanvas order: straighten -> flip -> rotate90
+  const sRad = (-state.straighten * Math.PI) / 180;
+  let vx = dx * Math.cos(sRad) - dy * Math.sin(sRad);
+  let vy = dx * Math.sin(sRad) + dy * Math.cos(sRad);
+
+  if (state.flip_h) vx = -vx;
+  if (state.flip_v) vy = -vy;
+
+  const rRad = (-state.rotate90 * Math.PI) / 180;
+  const rx = vx * Math.cos(rRad) - vy * Math.sin(rRad);
+  const ry = vx * Math.sin(rRad) + vy * Math.cos(rRad);
+
+  return {
+    dOffsetX: rx / Math.max(width, 1),
+    dOffsetY: ry / Math.max(height, 1),
+  };
+}
+
+function wrapDegrees(deg: number): number {
+  const wrapped = ((((deg + 180) % 360) + 360) % 360) - 180;
+  return Math.round(wrapped * 10) / 10;
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
 }
 
 interface EditorCanvasProps {
@@ -22,6 +56,9 @@ interface EditorCanvasProps {
   onStrokesChange: (strokes: MaskStroke[]) => void;
   onCropChange: (crop: CropBox) => void;
   onPickColor?: (hex: string) => void;
+  onBgTransformChange?: (
+    patch: Partial<Pick<ChromaKeySettings, 'bg_scale' | 'bg_offset_x' | 'bg_offset_y' | 'bg_rotate'>>,
+  ) => void;
 }
 
 const MIN_ZOOM = 0.05;
@@ -48,6 +85,7 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
       onStrokesChange,
       onCropChange,
       onPickColor,
+      onBgTransformChange,
     },
     ref,
   ) {
@@ -63,11 +101,20 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
     const [customScale, setCustomScale] = useState(1);
     const [pan, setPan] = useState({ x: 0, y: 0 });
     const [spaceHeld, setSpaceHeld] = useState(false);
+    const [altHeld, setAltHeld] = useState(false);
     const [panning, setPanning] = useState<{
       startX: number;
       startY: number;
       origPanX: number;
       origPanY: number;
+    } | null>(null);
+    const [bgDragging, setBgDragging] = useState<{
+      mode: 'pan' | 'rotate';
+      startX: number;
+      startY: number;
+      origOffsetX: number;
+      origOffsetY: number;
+      origRotate: number;
     } | null>(null);
 
     // Live cursor position on stage (for brush radius circle)
@@ -83,9 +130,13 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
       setPanning(null);
     }, [imageName]);
 
-    // Track Spacebar for temporary hand-pan from any tool
+    // Track Spacebar for temporary hand-pan and Alt for BG rotate hint
     useEffect(() => {
       const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Alt') {
+          setAltHeld(true);
+          return;
+        }
         if (e.code !== 'Space') return;
         const tag = (e.target as HTMLElement)?.tagName;
         if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
@@ -93,9 +144,13 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
         setSpaceHeld(true);
       };
       const onKeyUp = (e: KeyboardEvent) => {
+        if (e.key === 'Alt') setAltHeld(false);
         if (e.code === 'Space') setSpaceHeld(false);
       };
-      const onBlur = () => setSpaceHeld(false);
+      const onBlur = () => {
+        setSpaceHeld(false);
+        setAltHeld(false);
+      };
       window.addEventListener('keydown', onKeyDown);
       window.addEventListener('keyup', onKeyUp);
       window.addEventListener('blur', onBlur);
@@ -323,6 +378,27 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
         return;
       }
 
+      // In bg-adjust mode: Scroll scales BG, Ctrl+Scroll fine-scales, Alt+Scroll rotates
+      if (tool === 'bg-adjust' && onBgTransformChange && !spaceHeld) {
+        const ck = state.chroma_key;
+        if (e.evt.altKey) {
+          const step = e.evt.ctrlKey ? 1 : 5;
+          const curRot = ck?.bg_rotate ?? 0;
+          const nextRot = wrapDegrees(curRot + (e.evt.deltaY < 0 ? -step : step));
+          onBgTransformChange({ bg_rotate: nextRot });
+          return;
+        }
+        const curScale = ck?.bg_scale ?? 1;
+        const factor = e.evt.ctrlKey ? 1.015 : 1.08;
+        const nextScale = clamp(
+          Math.round((e.evt.deltaY < 0 ? curScale * factor : curScale / factor) * 1000) / 1000,
+          0.1,
+          5,
+        );
+        onBgTransformChange({ bg_scale: nextScale });
+        return;
+      }
+
       const stage = e.target.getStage();
       const pointer = stage?.getPointerPosition() ?? undefined;
       const factor = e.evt.deltaY < 0 ? 1.15 : 1 / 1.15;
@@ -359,6 +435,20 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
         return;
       }
 
+      if (tool === 'bg-adjust' && onBgTransformChange && pos) {
+        const ck = state.chroma_key;
+        const isAlt = 'altKey' in e.evt && e.evt.altKey;
+        setBgDragging({
+          mode: isAlt ? 'rotate' : 'pan',
+          startX: pos.x,
+          startY: pos.y,
+          origOffsetX: ck?.bg_offset_x ?? 0,
+          origOffsetY: ck?.bg_offset_y ?? 0,
+          origRotate: ck?.bg_rotate ?? 0,
+        });
+        return;
+      }
+
       if (tool !== 'mask') return;
       const pt = getNormalizedPointer(stage);
       if (!pt) return;
@@ -382,6 +472,28 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
         return;
       }
 
+      if (bgDragging && pos && onBgTransformChange) {
+        const dx = pos.x - bgDragging.startX;
+        const dy = pos.y - bgDragging.startY;
+        if (bgDragging.mode === 'rotate') {
+          const nextRot = wrapDegrees(bgDragging.origRotate + dx * 0.4);
+          onBgTransformChange({ bg_rotate: nextRot });
+        } else {
+          const { dOffsetX, dOffsetY } = screenDeltaToBgOffsetDelta(
+            dx / scale,
+            dy / scale,
+            natW,
+            natH,
+            state,
+          );
+          onBgTransformChange({
+            bg_offset_x: Math.round(clamp(bgDragging.origOffsetX + dOffsetX, -1, 1) * 1000) / 1000,
+            bg_offset_y: Math.round(clamp(bgDragging.origOffsetY + dOffsetY, -1, 1) * 1000) / 1000,
+          });
+        }
+        return;
+      }
+
       if (!drawing || tool !== 'mask') return;
       const pt = getNormalizedPointer(stage);
       if (!pt) return;
@@ -397,6 +509,7 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
 
     const handlePointerUp = () => {
       if (panning) setPanning(null);
+      if (bgDragging) setBgDragging(null);
       if (drawing) setDrawing(false);
     };
 
@@ -407,15 +520,21 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
 
     const isPanCursor = panning !== null || tool === 'pan' || spaceHeld;
     const showBrushCircle = tool === 'mask' && !isPanCursor && cursorPos !== null && imgEl !== null;
-    const cursorClass = panning
+    const cursorClass = panning || bgDragging?.mode === 'pan'
       ? 'cursor-grabbing'
-      : isPanCursor
-        ? 'cursor-grab'
-        : tool === 'eyedropper'
-          ? 'cursor-crosshair'
-          : tool === 'mask'
-            ? 'cursor-none'
-            : 'cursor-default';
+      : bgDragging?.mode === 'rotate'
+        ? 'cursor-ew-resize'
+        : isPanCursor
+          ? 'cursor-grab'
+          : tool === 'bg-adjust'
+            ? altHeld
+              ? 'cursor-ew-resize'
+              : 'cursor-move'
+            : tool === 'eyedropper'
+              ? 'cursor-crosshair'
+              : tool === 'mask'
+                ? 'cursor-none'
+                : 'cursor-default';
 
     const zoomPct = Math.round(scale * 100);
     const brushScreenRadius = Math.max(2, (brushSize * scale) / 2);
@@ -750,6 +869,15 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
                 <span className="hidden md:inline text-zinc-700">|</span>
                 <span className="hidden md:inline text-zinc-400 shrink-0">
                   Brush: <strong className="text-red-300">{brushSize}px</strong> (Ctrl+Scroll)
+                </span>
+              </>
+            )}
+
+            {tool === 'bg-adjust' && (
+              <>
+                <span className="text-zinc-700">|</span>
+                <span className="text-emerald-400 font-medium shrink-0">
+                  Drag: Pan · Scroll: Scale · Ctrl: Fine · Alt: Rotate · Arrows: Nudge
                 </span>
               </>
             )}

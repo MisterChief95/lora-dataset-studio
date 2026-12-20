@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Eye,
+  Move,
   Pipette,
   RotateCcw,
   Sparkles,
@@ -23,6 +24,8 @@ interface ColorPanelProps {
   backgrounds: BackgroundItem[];
   eyedropperActive: boolean;
   onToggleEyedropper: () => void;
+  bgAdjustActive: boolean;
+  onToggleBgAdjust: () => void;
   showOriginalPreview: boolean;
   onToggleOriginalPreview: (show: boolean) => void;
   onChange: (patch: Partial<ImageEditState>) => void;
@@ -57,6 +60,7 @@ interface SliderRowProps {
   defaultValue: number;
   format?: (v: number) => string;
   accent?: string;
+  trackGradient?: string;
   onChange: (v: number) => void;
 }
 
@@ -69,6 +73,7 @@ function SliderRow({
   defaultValue,
   format,
   accent = 'accent-indigo-500',
+  trackGradient,
   onChange,
 }: SliderRowProps) {
   const modified = Math.abs(value - defaultValue) > 1e-4;
@@ -94,7 +99,8 @@ function SliderRow({
         step={step}
         value={value}
         onChange={(e) => onChange(parseFloat(e.target.value))}
-        className={`w-full ${accent}`}
+        style={trackGradient ? { background: trackGradient } : undefined}
+        className={trackGradient ? 'w-full slider-gradient' : `w-full ${accent}`}
       />
     </div>
   );
@@ -105,6 +111,8 @@ export function ColorPanel({
   backgrounds,
   eyedropperActive,
   onToggleEyedropper,
+  bgAdjustActive,
+  onToggleBgAdjust,
   showOriginalPreview,
   onToggleOriginalPreview,
   onChange,
@@ -132,6 +140,7 @@ export function ColorPanel({
     Math.abs(adj.contrast) > 1e-4 ||
     Math.abs(adj.gamma - 1) > 1e-4 ||
     Math.abs(adj.highlights) > 1e-4 ||
+    Math.abs(adj.midtones) > 1e-4 ||
     Math.abs(adj.shadows) > 1e-4 ||
     Math.abs(adj.saturation) > 1e-4 ||
     Math.abs(adj.temperature) > 1e-4 ||
@@ -341,6 +350,16 @@ export function ColorPanel({
           onChange={(v) => patchColor({ highlights: v })}
         />
         <SliderRow
+          label="Midtones"
+          value={activeCa.midtones ?? 0}
+          min={-1}
+          max={1}
+          step={0.02}
+          defaultValue={0}
+          format={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 100)}%`}
+          onChange={(v) => patchColor({ midtones: v })}
+        />
+        <SliderRow
           label="Shadows"
           value={activeCa.shadows}
           min={-1}
@@ -368,7 +387,7 @@ export function ColorPanel({
           step={0.02}
           defaultValue={0}
           format={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 100)}`}
-          accent="accent-amber-500"
+          trackGradient="linear-gradient(to right, #3b82f6, #a1a1aa, #f59e0b)"
           onChange={(v) => patchColor({ temperature: v })}
         />
         <SliderRow
@@ -379,7 +398,7 @@ export function ColorPanel({
           step={0.02}
           defaultValue={0}
           format={(v) => `${v >= 0 ? '+' : ''}${Math.round(v * 100)}`}
-          accent="accent-fuchsia-500"
+          trackGradient="linear-gradient(to right, #22c55e, #a1a1aa, #e879f9)"
           onChange={(v) => patchColor({ tint: v })}
         />
       </section>
@@ -646,6 +665,20 @@ export function ColorPanel({
                     ))}
                   </div>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={onToggleBgAdjust}
+                  className={`w-full flex items-center justify-center gap-1.5 py-1.5 rounded-md font-medium transition-colors ${
+                    bgAdjustActive
+                      ? 'bg-emerald-600 text-white'
+                      : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-200'
+                  }`}
+                  title="Drag to pan · Scroll to scale · Ctrl+Scroll for fine scale · Alt+Drag/Scroll to rotate · Arrow keys to nudge"
+                >
+                  <Move className="w-3.5 h-3.5" />
+                  {bgAdjustActive ? 'Adjusting BG on Canvas (Active)' : 'Adjust BG on Canvas'}
+                </button>
 
                 <SliderRow
                   label="BG Zoom"
