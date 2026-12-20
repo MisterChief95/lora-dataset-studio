@@ -557,6 +557,16 @@ def is_actually_exported(
     return expected_export_path(source_path, output_dir, state, rel_dir=rel_dir).resolve().is_file()
 
 
+def resolve_inpaint_path(output_dir: Path, inpainted_file: str | None) -> Path | None:
+    if not inpainted_file:
+        return None
+    inpaint_root = (output_dir / ".inpaint_cache").resolve()
+    candidate = (output_dir / inpainted_file).resolve()
+    if candidate.is_relative_to(inpaint_root) and candidate.is_file():
+        return candidate
+    return None
+
+
 def export_image(
     source_path: Path,
     output_dir: Path,
@@ -573,11 +583,7 @@ def export_image(
     )
     target_dir = out_img_path.parent
     target_dir.mkdir(parents=True, exist_ok=True)
-    base_path = source_path
-    if state.inpainted_file:
-        candidate = output_dir / state.inpainted_file
-        if candidate.is_file():
-            base_path = candidate
+    base_path = resolve_inpaint_path(output_dir, state.inpainted_file) or source_path
 
     img = load_oriented_image(base_path)
     processed = apply_edits(img, state, output_dir=output_dir)
