@@ -5,9 +5,11 @@ import type { AppSettings, UpscalerMode } from '../types';
 interface SettingsViewProps {
   settings: AppSettings;
   hasWorkspace: boolean;
+  orphanCount: number;
   onSave: (next: AppSettings) => Promise<void>;
   onStripBannedFromWorkspace: () => Promise<void>;
   onPurgeThumbCache: () => Promise<void>;
+  onPruneOrphans: () => Promise<void>;
 }
 
 function parseTagFile(text: string): string[] {
@@ -20,15 +22,18 @@ function parseTagFile(text: string): string[] {
 export function SettingsView({
   settings,
   hasWorkspace,
+  orphanCount,
   onSave,
   onStripBannedFromWorkspace,
   onPurgeThumbCache,
+  onPruneOrphans,
 }: SettingsViewProps) {
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [bannedText, setBannedText] = useState(settings.banned_tags.join('\n'));
   const [saving, setSaving] = useState(false);
   const [stripping, setStripping] = useState(false);
   const [purging, setPurging] = useState(false);
+  const [pruning, setPruning] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -172,29 +177,58 @@ export function SettingsView({
           </div>
 
           {hasWorkspace && (
-            <div className="pt-3 border-t border-zinc-800/80 flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div className="text-zinc-200 font-medium">Project Thumbnail Cache</div>
-                <div className="text-[11px] text-zinc-400">
-                  Clear cached preview JPEGs in <code className="text-zinc-300">output/.thumb_cache/</code>{' '}
-                  so all thumbnails regenerate fresh.
+            <div className="pt-3 border-t border-zinc-800/80 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-zinc-200 font-medium">Project Thumbnail Cache</div>
+                  <div className="text-[11px] text-zinc-400">
+                    Clear cached preview JPEGs in <code className="text-zinc-300">output/.thumb_cache/</code>{' '}
+                    so all thumbnails regenerate fresh.
+                  </div>
                 </div>
+                <button
+                  disabled={purging}
+                  onClick={async () => {
+                    setPurging(true);
+                    try {
+                      await onPurgeThumbCache();
+                    } finally {
+                      setPurging(false);
+                    }
+                  }}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-zinc-800 hover:bg-red-900/70 disabled:opacity-40 text-zinc-200 hover:text-red-200 font-medium transition-colors"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {purging ? 'Purging...' : 'Purge Thumbnail Cache'}
+                </button>
               </div>
-              <button
-                disabled={purging}
-                onClick={async () => {
-                  setPurging(true);
-                  try {
-                    await onPurgeThumbCache();
-                  } finally {
-                    setPurging(false);
-                  }
-                }}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-zinc-800 hover:bg-red-900/70 disabled:opacity-40 text-zinc-200 hover:text-red-200 font-medium transition-colors"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                {purging ? 'Purging...' : 'Purge Thumbnail Cache'}
-              </button>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-zinc-800/60">
+                <div>
+                  <div className="text-zinc-200 font-medium">
+                    Orphaned Project Data{orphanCount > 0 ? ` (${orphanCount} deleted)` : ''}
+                  </div>
+                  <div className="text-[11px] text-zinc-400">
+                    Remove manifest entries, inpaint caches, and exports for source images that were
+                    deleted outside the app.
+                  </div>
+                </div>
+                <button
+                  disabled={pruning}
+                  onClick={async () => {
+                    setPruning(true);
+                    try {
+                      await onPruneOrphans();
+                    } finally {
+                      setPruning(false);
+                    }
+                  }}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-zinc-800 hover:bg-amber-700/80 disabled:opacity-40 text-zinc-200 hover:text-white font-medium transition-colors"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {pruning ? 'Pruning...' : 'Prune Deleted Files'}
+                </button>
+              </div>
             </div>
           )}
         </section>

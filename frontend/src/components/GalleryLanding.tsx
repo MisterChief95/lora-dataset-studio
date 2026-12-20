@@ -54,6 +54,8 @@ interface GalleryLandingProps {
   onOpenProjectFile: (projectFile: string) => void;
   onRemoveRecentProject: (projectFile: string, deleteFiles: boolean) => void;
   onCloseProject: () => void;
+  orphanCount: number;
+  onPruneOrphans: () => Promise<void>;
 }
 
 function formatDate(iso: string): string {
@@ -94,10 +96,13 @@ export function GalleryLanding({
   onOpenProjectFile,
   onRemoveRecentProject,
   onCloseProject,
+  orphanCount,
+  onPruneOrphans,
 }: GalleryLandingProps) {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<StatusFilter>('all');
   const [folderFilter, setFolderFilter] = useState<string>('__all__');
+  const [pruningOrphans, setPruningOrphans] = useState(false);
 
   const folderOf = (name: string) =>
     name.includes('/') ? name.slice(0, name.lastIndexOf('/')) : '(root)';
@@ -604,6 +609,29 @@ export function GalleryLanding({
           </button>
         </div>
       </div>
+
+      {orphanCount > 0 && (
+        <div className="px-5 py-2 bg-amber-950/50 border-b border-amber-800/60 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
+          <span>
+            {orphanCount} deleted source {orphanCount === 1 ? 'file still has' : 'files still have'}{' '}
+            leftover project data (manifest, inpaint cache, or exports).
+          </span>
+          <button
+            disabled={pruningOrphans}
+            onClick={async () => {
+              setPruningOrphans(true);
+              try {
+                await onPruneOrphans();
+              } finally {
+                setPruningOrphans(false);
+              }
+            }}
+            className="px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white font-semibold text-[11px]"
+          >
+            {pruningOrphans ? 'Pruning...' : 'Prune Deleted Data'}
+          </button>
+        </div>
+      )}
 
       {/* Thumbnail Grid */}
       <div className="flex-1 overflow-y-auto p-5">
