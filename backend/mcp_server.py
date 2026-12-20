@@ -199,6 +199,8 @@ class HttpStudioBackend:
         p = Path(file_path).expanduser().resolve()
         if not p.is_file():
             raise RuntimeError(f"Background file not found: {p}")
+        if p.stat().st_size > 50 * 1024 * 1024:
+            raise RuntimeError("Background image exceeds the 50 MB upload limit.")
         data_b64 = base64.b64encode(p.read_bytes()).decode("ascii")
         return self._request(
             "POST",
