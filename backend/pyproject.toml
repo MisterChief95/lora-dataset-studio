@@ -27,7 +27,16 @@ dependencies = [
 dev = [
     "pytest>=8.3.0",
     "httpx>=0.28.0",
+    "ruff>=0.11.0",
 ]
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
 
 [[tool.uv.index]]
 name = "pytorch-cu132"

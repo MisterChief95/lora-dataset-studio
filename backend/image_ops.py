@@ -7,8 +7,8 @@ from io import BytesIO
 from pathlib import Path
 from typing import Literal
 
-from PIL import Image, ImageOps
 import numpy as np
+from PIL import Image, ImageFilter, ImageOps
 from pydantic import BaseModel, Field
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".jfif", ".webp", ".bmp", ".tif", ".tiff"}
@@ -19,6 +19,43 @@ class CropBox(BaseModel):
     y: float = Field(0.0, ge=0.0, le=1.0)
     width: float = Field(1.0, gt=0.0, le=1.0)
     height: float = Field(1.0, gt=0.0, le=1.0)
+
+
+class ChromaKeySettings(BaseModel):
+    enabled: bool = False
+    key_color: str = "#00ff00"
+    similarity: float = Field(0.28, ge=0.0, le=1.0)
+    smoothness: float = Field(0.10, ge=0.0, le=1.0)
+    despill: float = Field(0.5, ge=0.0, le=1.0)
+    bg_mode: Literal["transparent", "color", "image"] = "color"
+    bg_color: str = "#71717a"
+    bg_image: str | None = None
+    bg_blur: float = Field(0.0, ge=0.0, le=50.0)
+    bg_fit: Literal["cover", "contain", "stretch"] = "cover"
+
+
+class ColorAdjustments(BaseModel):
+    exposure: float = Field(0.0, ge=-2.0, le=2.0)
+    contrast: float = Field(0.0, ge=-1.0, le=1.0)
+    gamma: float = Field(1.0, ge=0.2, le=3.0)
+    saturation: float = Field(0.0, ge=-1.0, le=1.0)
+    temperature: float = Field(0.0, ge=-1.0, le=1.0)
+    tint: float = Field(0.0, ge=-1.0, le=1.0)
+    highlights: float = Field(0.0, ge=-1.0, le=1.0)
+    shadows: float = Field(0.0, ge=-1.0, le=1.0)
+    apply_to: Literal["all", "foreground"] = "all"
+
+    def is_identity(self) -> bool:
+        return (
+            abs(self.exposure) < 1e-4
+            and abs(self.contrast) < 1e-4
+            and abs(self.gamma - 1.0) < 1e-4
+            and abs(self.saturation) < 1e-4
+            and abs(self.temperature) < 1e-4
+            and abs(self.tint) < 1e-4
+            and abs(self.highlights) < 1e-4
+            and abs(self.shadows) < 1e-4
+        )
 
 
 class ImageEditState(BaseModel):
@@ -38,6 +75,8 @@ class ImageEditState(BaseModel):
     export_stem: str | None = None
     caption: str = ""
     inpainted_file: str | None = None
+    chroma_key: ChromaKeySettings = Field(default_factory=ChromaKeySettings)
+    color_adjust: ColorAdjustments = Field(default_factory=ColorAdjustments)
     exported: bool = False
     excluded: bool = False
 
@@ -117,12 +156,224 @@ def apply_orientation(img: Image.Image, state: ImageEditState) -> Image.Image:
     return out
 
 
+def _parse_hex_rgb(hex_color: str, fallback: tuple[int, int, int] = (0, 255, 0)) -> tuple[int, int, int]:
+    s = (hex_color or "").strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(c * 2 for c in s)
+    if len(s) != 6:
+        return fallback
+    try:
+        return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+    except ValueError:
+        return fallback
+
+
+def _fit_background_image(
+    bg_img: Image.Image,
+    target_w: int,
+    target_h: int,
+    fit: Literal["cover", "contain", "stretch"] = "cover",
+    fallback_color: tuple[int, int, int] = (24, 24, 27),
+) -> Image.Image:
+    bg = bg_img.convert("RGB")
+    if fit == "stretch":
+        return bg.resize((target_w, target_h), Image.Resampling.LANCZOS)
+    bw, bh = bg.size
+    if bw <= 0 or bh <= 0:
+        return Image.new("RGB", (target_w, target_h), fallback_color)
+    if fit == "cover":
+        scale = max(target_w / bw, target_h / bh)
+        nw = max(target_w, int(round(bw * scale)))
+        nh = max(target_h, int(round(bh * scale)))
+        resized = bg.resize((nw, nh), Image.Resampling.LANCZOS)
+        left = (nw - target_w) // 2
+        top = (nh - target_h) // 2
+        return resized.crop((left, top, left + target_w, top + target_h))
+    # contain
+    scale = min(target_w / bw, target_h / bh)
+    nw = max(1, int(round(bw * scale)))
+    nh = max(1, int(round(bh * scale)))
+    resized = bg.resize((nw, nh), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGB", (target_w, target_h), fallback_color)
+    canvas.paste(resized, ((target_w - nw) // 2, (target_h - nh) // 2))
+    return canvas
+
+
+def _apply_color_adjust_rgb_array(rgb: np.ndarray, adj: ColorAdjustments) -> np.ndarray:
+    """Apply relighting/recoloring adjustments to a float32 [0..1] RGB array."""
+    if adj.is_identity():
+        return rgb
+    out = rgb.astype(np.float32, copy=True)
+
+    # 1. Exposure (EV stops)
+    if abs(adj.exposure) > 1e-4:
+        out *= float(2.0 ** adj.exposure)
+
+    # 2. Shadows & Highlights (luma-weighted smooth lift/pull)
+    if abs(adj.shadows) > 1e-4 or abs(adj.highlights) > 1e-4:
+        luma = np.clip(0.2126 * out[..., 0] + 0.7152 * out[..., 1] + 0.0722 * out[..., 2], 0.0, 1.0)
+        if abs(adj.shadows) > 1e-4:
+            shadow_w = (1.0 - luma) ** 2
+            out += (adj.shadows * 0.35) * shadow_w[..., None]
+        if abs(adj.highlights) > 1e-4:
+            high_w = luma ** 2
+            out += (adj.highlights * 0.35) * high_w[..., None]
+
+    # 3. Contrast around midpoint 0.5
+    if abs(adj.contrast) > 1e-4:
+        out = (out - 0.5) * (1.0 + adj.contrast) + 0.5
+
+    # 4. Gamma
+    if abs(adj.gamma - 1.0) > 1e-4:
+        out = np.power(np.clip(out, 0.0, 1.0), 1.0 / max(adj.gamma, 0.05))
+
+    # 5. Temperature (warm/cool) & Tint (magenta/green)
+    if abs(adj.temperature) > 1e-4 or abs(adj.tint) > 1e-4:
+        r_gain = 1.0 + adj.temperature * 0.25 + adj.tint * 0.12
+        g_gain = 1.0 - adj.tint * 0.20
+        b_gain = 1.0 - adj.temperature * 0.25 + adj.tint * 0.12
+        out[..., 0] *= r_gain
+        out[..., 1] *= g_gain
+        out[..., 2] *= b_gain
+
+    # 6. Saturation
+    if abs(adj.saturation) > 1e-4:
+        luma = (0.2126 * out[..., 0] + 0.7152 * out[..., 1] + 0.0722 * out[..., 2])[..., None]
+        out = luma + (out - luma) * (1.0 + adj.saturation)
+
+    return np.clip(out, 0.0, 1.0)
+
+
+def apply_color_adjustments(img: Image.Image, adj: ColorAdjustments) -> Image.Image:
+    if adj.is_identity():
+        return img
+    has_alpha = img.mode == "RGBA"
+    arr = np.asarray(img.convert("RGBA" if has_alpha else "RGB"), dtype=np.float32) / 255.0
+    rgb = _apply_color_adjust_rgb_array(arr[..., :3], adj)
+    if has_alpha:
+        out = np.concatenate([rgb, arr[..., 3:4]], axis=2)
+        return Image.fromarray(np.round(out * 255.0).astype(np.uint8), mode="RGBA")
+    return Image.fromarray(np.round(rgb * 255.0).astype(np.uint8), mode="RGB")
+
+
+def apply_chroma_key(
+    img: Image.Image,
+    ck: ChromaKeySettings,
+    output_dir: Path | None = None,
+    fg_color_adj: ColorAdjustments | None = None,
+) -> Image.Image:
+    if not ck.enabled:
+        return img
+
+    rgba = np.asarray(img.convert("RGBA"), dtype=np.float32) / 255.0
+    r, g, b, src_a = rgba[..., 0], rgba[..., 1], rgba[..., 2], rgba[..., 3]
+    kr, kg, kb = [c / 255.0 for c in _parse_hex_rgb(ck.key_color, (0, 255, 0))]
+
+    key_sat = max(kr, kg, kb) - min(kr, kg, kb)
+    if key_sat >= 0.15:
+        # Chroma-space (CbCr) distance handles uneven screen lighting cleanly
+        y = 0.299 * r + 0.587 * g + 0.114 * b
+        cb = -0.168736 * r - 0.331264 * g + 0.5 * b
+        cr = 0.5 * r - 0.418688 * g - 0.081312 * b
+        ky = 0.299 * kr + 0.587 * kg + 0.114 * kb
+        kcb = -0.168736 * kr - 0.331264 * kg + 0.5 * kb
+        kcr = 0.5 * kr - 0.418688 * kg - 0.081312 * kb
+        chroma_dist = np.sqrt((cb - kcb) ** 2 + (cr - kcr) ** 2) / 0.70710678
+        dist = chroma_dist + 0.08 * np.abs(y - ky)
+    else:
+        # Achromatic (white / grey / black) solid backdrop keying
+        dist = np.sqrt((r - kr) ** 2 + (g - kg) ** 2 + (b - kb) ** 2) / 1.7320508
+
+    smooth = max(ck.smoothness, 1e-4)
+    key_alpha = np.clip((dist - ck.similarity) / smooth, 0.0, 1.0)
+    alpha = src_a * key_alpha
+
+    fg_rgb = rgba[..., :3].copy()
+
+    # Despill edges/foreground against key color cast
+    if ck.despill > 1e-4 and key_sat >= 0.15:
+        d = float(ck.despill)
+        if kg >= kr and kg >= kb:
+            # Green screen despill
+            limit = np.maximum(fg_rgb[..., 0], fg_rgb[..., 2])
+            spill = np.maximum(0.0, fg_rgb[..., 1] - limit)
+            fg_rgb[..., 1] -= spill * d
+        elif kb >= kr and kb >= kg:
+            # Blue screen despill
+            limit = np.maximum(fg_rgb[..., 0], fg_rgb[..., 1])
+            spill = np.maximum(0.0, fg_rgb[..., 2] - limit)
+            fg_rgb[..., 2] -= spill * d
+        else:
+            # Red / magenta screen despill
+            if kb > kg * 1.15 and kr > kg * 1.15:
+                # Magenta
+                fg_rgb[..., 0] -= np.maximum(0.0, fg_rgb[..., 0] - fg_rgb[..., 1]) * (d * 0.5)
+                fg_rgb[..., 2] -= np.maximum(0.0, fg_rgb[..., 2] - fg_rgb[..., 1]) * (d * 0.5)
+            else:
+                limit = np.maximum(fg_rgb[..., 1], fg_rgb[..., 2])
+                spill = np.maximum(0.0, fg_rgb[..., 0] - limit)
+                fg_rgb[..., 0] -= spill * d
+        fg_rgb = np.clip(fg_rgb, 0.0, 1.0)
+
+    # Relight foreground before compositing if requested
+    if fg_color_adj is not None and not fg_color_adj.is_identity():
+        fg_rgb = _apply_color_adjust_rgb_array(fg_rgb, fg_color_adj)
+
+    if ck.bg_mode == "transparent":
+        out_rgba = np.concatenate([fg_rgb, alpha[..., None]], axis=2)
+        return Image.fromarray(np.round(out_rgba * 255.0).astype(np.uint8), mode="RGBA")
+
+    h, w = fg_rgb.shape[:2]
+    bg_rgb_tuple = _parse_hex_rgb(ck.bg_color, (113, 113, 122))
+    bg_arr: np.ndarray | None = None
+
+    if ck.bg_mode == "image" and ck.bg_image and output_dir is not None:
+        bg_root = (output_dir / ".bg_cache").resolve()
+        bg_path = (output_dir / ck.bg_image).resolve()
+        if bg_path.is_relative_to(bg_root) and bg_path.is_file():
+            try:
+                bg_pil = load_oriented_image(bg_path)
+                bg_pil = _fit_background_image(bg_pil, w, h, fit=ck.bg_fit, fallback_color=bg_rgb_tuple)
+                if ck.bg_blur > 0.1:
+                    bg_pil = bg_pil.filter(ImageFilter.GaussianBlur(radius=float(ck.bg_blur)))
+                bg_arr = np.asarray(bg_pil, dtype=np.float32) / 255.0
+            except Exception:
+                bg_arr = None
+
+    if bg_arr is None:
+        bg_arr = np.empty((h, w, 3), dtype=np.float32)
+        bg_arr[..., 0] = bg_rgb_tuple[0] / 255.0
+        bg_arr[..., 1] = bg_rgb_tuple[1] / 255.0
+        bg_arr[..., 2] = bg_rgb_tuple[2] / 255.0
+
+    comp = fg_rgb * alpha[..., None] + bg_arr * (1.0 - alpha[..., None])
+    return Image.fromarray(np.round(np.clip(comp, 0.0, 1.0) * 255.0).astype(np.uint8), mode="RGB")
+
+
+def apply_visual_effects(
+    img: Image.Image,
+    state: ImageEditState,
+    output_dir: Path | None = None,
+) -> Image.Image:
+    out = img
+    if state.chroma_key.enabled:
+        fg_adj = state.color_adjust if state.color_adjust.apply_to == "foreground" else None
+        out = apply_chroma_key(out, state.chroma_key, output_dir=output_dir, fg_color_adj=fg_adj)
+        if state.color_adjust.apply_to == "all" and not state.color_adjust.is_identity():
+            out = apply_color_adjustments(out, state.color_adjust)
+    elif not state.color_adjust.is_identity():
+        out = apply_color_adjustments(out, state.color_adjust)
+    return out
+
+
 def apply_edits(
     img: Image.Image,
     state: ImageEditState,
     allow_ai_upscale: bool = True,
+    output_dir: Path | None = None,
 ) -> Image.Image:
-    out = apply_orientation(img, state)
+    out = apply_visual_effects(img, state, output_dir=output_dir)
+    out = apply_orientation(out, state)
     eff_w, eff_h = out.size
 
     if state.crop is not None:
@@ -154,9 +405,11 @@ def render_thumbnail_bytes(
     max_size: int = 320,
     state: ImageEditState | None = None,
     quality: int = 82,
+    output_dir: Path | None = None,
 ) -> bytes:
     img = load_oriented_image(path)
     if state is not None:
+        img = apply_visual_effects(img, state, output_dir=output_dir)
         img = apply_orientation(img, state)
         if state.crop is not None:
             eff_w, eff_h = img.size
@@ -208,7 +461,7 @@ def export_image(
             base_path = candidate
 
     img = load_oriented_image(base_path)
-    processed = apply_edits(img, state)
+    processed = apply_edits(img, state, output_dir=output_dir)
 
     stem = (
         sanitize_export_stem(override_stem)

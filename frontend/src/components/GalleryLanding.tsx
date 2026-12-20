@@ -52,7 +52,7 @@ interface GalleryLandingProps {
   onCreateOrOpenProject: (workspaceDir: string, outputDir?: string, projectName?: string) => void;
   onOpenRecentProject: (project: ProjectRecord) => void;
   onOpenProjectFile: (projectFile: string) => void;
-  onRemoveRecentProject: (projectFile: string) => void;
+  onRemoveRecentProject: (projectFile: string, deleteFiles: boolean) => void;
   onCloseProject: () => void;
 }
 
@@ -123,6 +123,36 @@ export function GalleryLanding({
   const [newWsDir, setNewWsDir] = useState('');
   const [newOutDir, setNewOutDir] = useState('');
   const [projFileInput, setProjFileInput] = useState('');
+  const [pendingRemove, setPendingRemove] = useState<ProjectRecord | null>(null);
+  const [deleteProjectFiles, setDeleteProjectFiles] = useState(false);
+  const [picking, setPicking] = useState(false);
+
+  const handleBrowseFolder = async (
+    target: 'source' | 'output',
+    title: string,
+    initialDir: string,
+  ) => {
+    setPicking(true);
+    try {
+      const res = await api.pickFolder(title, initialDir || undefined);
+      if (res.path) {
+        if (target === 'source') setNewWsDir(res.path);
+        else setNewOutDir(res.path);
+      }
+    } finally {
+      setPicking(false);
+    }
+  };
+
+  const handleBrowseProjectFile = async () => {
+    setPicking(true);
+    try {
+      const res = await api.pickProjectFile('Select project.loraproj.json', projFileInput || undefined);
+      if (res.path) setProjFileInput(res.path);
+    } finally {
+      setPicking(false);
+    }
+  };
 
   const counts = useMemo(() => {
     let tagged = 0;
@@ -209,8 +239,11 @@ export function GalleryLanding({
                     className="group relative rounded-xl border border-zinc-800 bg-zinc-900/70 hover:border-indigo-500/70 p-3.5 transition-all flex flex-col justify-between gap-2.5"
                   >
                     <button
-                      onClick={() => onRemoveRecentProject(proj.project_file)}
-                      title="Remove from recent list (keeps all files on disk)"
+                      onClick={() => {
+                        setDeleteProjectFiles(false);
+                        setPendingRemove(proj);
+                      }}
+                      title="Remove project"
                       className="absolute top-2.5 right-2.5 p-1 rounded text-zinc-600 hover:text-zinc-200 hover:bg-zinc-800"
                     >
                       <X className="w-3.5 h-3.5" />
@@ -283,20 +316,42 @@ export function GalleryLanding({
                 placeholder="Project name (optional, defaults to folder name)"
                 className="w-full bg-zinc-950 border border-zinc-800 rounded-md px-2.5 py-1.5 text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-indigo-500"
               />
-              <input
-                type="text"
-                value={newWsDir}
-                onChange={(e) => setNewWsDir(e.target.value)}
-                placeholder="Source images folder (e.g. G:\datasets\character)"
-                className="w-full bg-zinc-950 border border-zinc-700 rounded-md px-2.5 py-1.5 text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-indigo-500"
-              />
-              <input
-                type="text"
-                value={newOutDir}
-                onChange={(e) => setNewOutDir(e.target.value)}
-                placeholder="Output folder (optional, default: <source>/output)"
-                className="w-full bg-zinc-950 border border-zinc-800 rounded-md px-2.5 py-1.5 text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-indigo-500"
-              />
+              <div className="flex gap-1.5">
+                <input
+                  type="text"
+                  value={newWsDir}
+                  onChange={(e) => setNewWsDir(e.target.value)}
+                  placeholder="Source images folder (e.g. G:\datasets\character)"
+                  className="flex-1 min-w-0 bg-zinc-950 border border-zinc-700 rounded-md px-2.5 py-1.5 text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-indigo-500"
+                />
+                <button
+                  type="button"
+                  disabled={picking}
+                  onClick={() => handleBrowseFolder('source', 'Select Source Images Folder', newWsDir)}
+                  className="px-2.5 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200 font-medium shrink-0"
+                  title="Browse for source images folder"
+                >
+                  Browse...
+                </button>
+              </div>
+              <div className="flex gap-1.5">
+                <input
+                  type="text"
+                  value={newOutDir}
+                  onChange={(e) => setNewOutDir(e.target.value)}
+                  placeholder="Output folder (optional, default: <source>/output)"
+                  className="flex-1 min-w-0 bg-zinc-950 border border-zinc-800 rounded-md px-2.5 py-1.5 text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-indigo-500"
+                />
+                <button
+                  type="button"
+                  disabled={picking}
+                  onClick={() => handleBrowseFolder('output', 'Select Output Folder', newOutDir || newWsDir)}
+                  className="px-2.5 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200 font-medium shrink-0"
+                  title="Browse for output folder"
+                >
+                  Browse...
+                </button>
+              </div>
               <button
                 type="submit"
                 disabled={opening || !newWsDir.trim()}
@@ -324,13 +379,24 @@ export function GalleryLanding({
                   <code className="text-zinc-300">project.loraproj.json</code> in its output folder.
                   Paste its path here to resume prior work.
                 </p>
-                <input
-                  type="text"
-                  value={projFileInput}
-                  onChange={(e) => setProjFileInput(e.target.value)}
-                  placeholder="Path to project.loraproj.json"
-                  className="w-full bg-zinc-950 border border-zinc-700 rounded-md px-2.5 py-1.5 text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-indigo-500"
-                />
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={projFileInput}
+                    onChange={(e) => setProjFileInput(e.target.value)}
+                    placeholder="Path to project.loraproj.json"
+                    className="flex-1 min-w-0 bg-zinc-950 border border-zinc-700 rounded-md px-2.5 py-1.5 text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-indigo-500"
+                  />
+                  <button
+                    type="button"
+                    disabled={picking}
+                    onClick={handleBrowseProjectFile}
+                    className="px-2.5 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200 font-medium shrink-0"
+                    title="Browse for project.loraproj.json"
+                  >
+                    Browse...
+                  </button>
+                </div>
               </div>
               <button
                 type="submit"
@@ -343,6 +409,81 @@ export function GalleryLanding({
             </form>
           </div>
         </div>
+
+        {/* Remove Project Confirmation Modal */}
+        {pendingRemove && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+            onClick={() => setPendingRemove(null)}
+          >
+            <div
+              className="w-full max-w-md rounded-xl border border-zinc-700 bg-zinc-900 p-5 shadow-2xl space-y-4 text-xs"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="space-y-1">
+                <h3 className="text-sm font-semibold text-zinc-100">
+                  Remove &ldquo;{pendingRemove.name}&rdquo;?
+                </h3>
+                <p className="text-zinc-400 leading-relaxed">
+                  This removes the project from your recent projects list.
+                </p>
+              </div>
+
+              <label className="flex items-start gap-2.5 p-3 rounded-lg border border-zinc-800 bg-zinc-950/70 cursor-pointer hover:border-zinc-700">
+                <input
+                  type="checkbox"
+                  checked={deleteProjectFiles}
+                  onChange={(e) => setDeleteProjectFiles(e.target.checked)}
+                  className="mt-0.5 accent-red-500"
+                />
+                <div className="space-y-1">
+                  <span className="font-medium text-zinc-200 block">
+                    Also delete app-specific project files
+                  </span>
+                  <span className="text-[11px] text-zinc-400 block leading-relaxed">
+                    Removes <code className="text-zinc-300">project.loraproj.json</code>,{' '}
+                    <code className="text-zinc-300">.studio_manifest.json</code>,{' '}
+                    <code className="text-zinc-300">.thumb_cache/</code>,{' '}
+                    <code className="text-zinc-300">.inpaint_cache/</code>, and{' '}
+                    <code className="text-zinc-300">.bg_cache/</code> from{' '}
+                    <span className="font-mono text-zinc-300 break-all">{pendingRemove.output_dir}</span>.
+                  </span>
+                </div>
+              </label>
+
+              <p className="text-[11px] text-zinc-500">
+                Source images and exported images/captions are never deleted.
+              </p>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setPendingRemove(null)}
+                  className="px-3 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-200 font-medium"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = pendingRemove.project_file;
+                    const shouldDelete = deleteProjectFiles;
+                    setPendingRemove(null);
+                    setDeleteProjectFiles(false);
+                    onRemoveRecentProject(target, shouldDelete);
+                  }}
+                  className={`px-3 py-1.5 rounded-md text-white font-semibold ${
+                    deleteProjectFiles
+                      ? 'bg-red-600 hover:bg-red-500'
+                      : 'bg-indigo-600 hover:bg-indigo-500'
+                  }`}
+                >
+                  {deleteProjectFiles ? 'Remove & Delete Files' : 'Remove Project'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     );
   }

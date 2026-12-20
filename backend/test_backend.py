@@ -106,8 +106,8 @@ def test_health_endpoint():
 
 
 def test_spandrel_upscale_only_when_smaller(monkeypatch):
-    from image_ops import apply_edits
     import upscaler
+    from image_ops import apply_edits
 
     calls = []
 
@@ -589,7 +589,7 @@ def test_ai_rest_endpoints_and_tag_merge(tmp_path: Path, monkeypatch):
 
 def test_mcp_streamable_http_and_stdio_adapter(tmp_path: Path, monkeypatch):
     import json as _json
-    import httpx
+
     import settings_store
     from mcp_server import HttpStudioBackend
 
@@ -765,6 +765,169 @@ def test_non_destructive_export_rename_and_auto_number(tmp_path: Path, monkeypat
     assert (src_dir / "output" / "test_01.txt").read_text(encoding="utf-8") == "1girl, hero"
     assert (src_dir / "output" / "test_02.png").is_file()
     assert (src_dir / "output" / "test_02.txt").read_text(encoding="utf-8") == "1boy, sidekick"
+
+
+def test_chroma_key_color_adjust_and_background_upload(tmp_path: Path, monkeypatch):
+    import settings_store
+    from image_ops import ChromaKeySettings, ColorAdjustments, apply_visual_effects
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "dataset"
+    src_dir.mkdir()
+
+    # Create a green-screen image with a red square subject in the center
+    gs = Image.new("RGB", (200, 200), (0, 255, 0))
+    for x in range(70, 130):
+        for y in range(70, 130):
+            gs.putpixel((x, y), (200, 40, 40))
+    gs_path = src_dir / "greenscreen.png"
+    gs.save(gs_path, format="PNG")
+
+    res = client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)})
+    assert res.status_code == 200
+
+    # Upload a blue background image
+    bg_img = Image.new("RGB", (300, 200), (20, 60, 220))
+    buf = io.BytesIO()
+    bg_img.save(buf, format="PNG")
+    bg_b64 = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+    up = client.post("/api/backgrounds/upload", json={"filename": "sky.png", "data_base64": bg_b64})
+    assert up.status_code == 200
+    bg_rel = up.json()["path"]
+    assert bg_rel.startswith(".bg_cache/")
+
+    listed = client.get("/api/backgrounds")
+    assert listed.status_code == 200
+    assert any(b["path"] == bg_rel for b in listed.json()["backgrounds"])
+
+    # Apply chroma-key with uploaded background + foreground-only exposure boost
+    state = ImageEditState(
+        chroma_key=ChromaKeySettings(
+            enabled=True,
+            key_color="#00ff00",
+            similarity=0.25,
+            smoothness=0.1,
+            despill=0.5,
+            bg_mode="image",
+            bg_image=bg_rel,
+            bg_blur=2.0,
+        ),
+        color_adjust=ColorAdjustments(
+            exposure=0.5,
+            contrast=0.1,
+            gamma=1.1,
+            apply_to="foreground",
+        ),
+        target_mp=None,
+    )
+    assert client.put("/api/state/greenscreen.png", json=state.model_dump()).status_code == 200
+
+    # Verify visual effects directly: corner should now be blue (bg), center still reddish (fg)
+    processed = apply_visual_effects(gs, state, output_dir=src_dir / "output")
+    cr, cg, cb = processed.getpixel((5, 5))
+    assert cb > 180 and cg < 100
+    sr, sg, sb = processed.getpixel((100, 100))
+    assert sr > 200 and sg < 100
+
+    # Verify preview endpoint with apply_effects=true vs false
+    prev_eff = client.get("/api/image/greenscreen.png?apply_effects=true")
+    assert prev_eff.status_code == 200
+    prev_raw = client.get("/api/image/greenscreen.png?apply_effects=false")
+    assert prev_raw.status_code == 200
+    assert prev_eff.content != prev_raw.content
+
+    # Verify path traversal outside .bg_cache is ignored and falls back to bg_color
+    outside_bg = src_dir / "secret.png"
+    Image.new("RGB", (200, 200), (255, 255, 0)).save(outside_bg, format="PNG")
+    traversal_state = state.model_copy(
+        update={
+            "chroma_key": state.chroma_key.model_copy(
+                update={"bg_image": "../secret.png", "bg_color": "#102030"}
+            )
+        }
+    )
+    trav_processed = apply_visual_effects(gs, traversal_state, output_dir=src_dir / "output")
+    tr, tg, tb = trav_processed.getpixel((5, 5))
+    assert (tr, tg, tb) == (0x10, 0x20, 0x30)
+
+    # Delete background
+    del_res = client.delete(f"/api/backgrounds/file/{bg_rel}")
+    assert del_res.status_code == 200
+
+
+def test_remove_project_optional_file_cleanup(tmp_path: Path, monkeypatch):
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "dataset"
+    src_dir.mkdir()
+    src_img = src_dir / "hero.png"
+    _make_image(src_img, (256, 256))
+
+    opened = client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)})
+    assert opened.status_code == 200
+    proj_file = opened.json()["project_file"]
+    out_dir = Path(opened.json()["output_dir"])
+
+    # Create manifest, caches, and an exported image/caption
+    assert client.put("/api/state/hero.png", json=ImageEditState(caption="test").model_dump()).status_code == 200
+    assert client.post("/api/export/hero.png").status_code == 200
+    (out_dir / ".thumb_cache").mkdir(exist_ok=True)
+    (out_dir / ".thumb_cache" / "abc.jpg").write_bytes(b"thumb")
+    (out_dir / ".inpaint_cache").mkdir(exist_ok=True)
+    (out_dir / ".bg_cache").mkdir(exist_ok=True)
+
+    # 1. delete_files=False keeps app files
+    r1 = client.post("/api/projects/remove", json={"project_file": proj_file, "delete_files": False})
+    assert r1.status_code == 200
+    assert r1.json()["deleted_files"] == []
+    assert Path(proj_file).is_file()
+    assert (out_dir / ".studio_manifest.json").is_file()
+
+    # Re-add project and remove with delete_files=True
+    opened2 = client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)})
+    assert opened2.status_code == 200
+    r2 = client.post("/api/projects/remove", json={"project_file": proj_file, "delete_files": True})
+    assert r2.status_code == 200
+    assert len(r2.json()["deleted_files"]) >= 4
+
+    # App-specific files/caches are gone
+    assert not (out_dir / "project.loraproj.json").exists()
+    assert not (out_dir / ".studio_manifest.json").exists()
+    assert not (out_dir / ".thumb_cache").exists()
+    assert not (out_dir / ".inpaint_cache").exists()
+    assert not (out_dir / ".bg_cache").exists()
+
+    # Source image & exported image/caption remain untouched
+    assert src_img.is_file()
+    assert (out_dir / "hero.png").is_file()
+    assert (out_dir / "hero.txt").is_file()
+
+
+def test_dialog_picker_endpoints(monkeypatch):
+    import main
+
+    calls = []
+
+    def fake_dialog(kind, title, initial_dir):
+        calls.append((kind, title, initial_dir))
+        return "G:/AI/datasets/sample" if kind == "folder" else "G:/AI/datasets/sample/output/project.loraproj.json"
+
+    monkeypatch.setattr(main, "_open_native_dialog", fake_dialog)
+
+    r_folder = client.post("/api/dialog/pick-folder", json={"title": "Pick Dataset", "initial_dir": "G:/AI"})
+    assert r_folder.status_code == 200
+    assert r_folder.json()["path"] == "G:/AI/datasets/sample"
+
+    r_file = client.post("/api/dialog/pick-file", json={"title": "Pick Project"})
+    assert r_file.status_code == 200
+    assert r_file.json()["path"].endswith("project.loraproj.json")
+
+    assert calls[0] == ("folder", "Pick Dataset", "G:/AI")
+    assert calls[1] == ("file", "Pick Project", None)
+
+
 
 
 

@@ -1,5 +1,6 @@
 import type {
   AppSettings,
+  BackgroundItem,
   BulkTagAction,
   BulkTransformRequest,
   CaptionRequest,
@@ -55,11 +56,25 @@ export const api = {
       body: JSON.stringify({ project_file }),
     }),
 
-  removeRecentProject: (project_file: string) =>
-    request<{ projects: ProjectRecord[] }>('/api/projects/remove', {
+  removeRecentProject: (project_file: string, delete_files = false) =>
+    request<{ projects: ProjectRecord[]; deleted_files: string[] }>('/api/projects/remove', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ project_file }),
+      body: JSON.stringify({ project_file, delete_files }),
+    }),
+
+  pickFolder: (title?: string, initial_dir?: string) =>
+    request<{ path: string | null }>('/api/dialog/pick-folder', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: title || null, initial_dir: initial_dir || null }),
+    }),
+
+  pickProjectFile: (title?: string, initial_dir?: string) =>
+    request<{ path: string | null }>('/api/dialog/pick-file', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: title || null, initial_dir: initial_dir || null }),
     }),
 
   saveProjectPreferences: (prefs: {
@@ -85,11 +100,27 @@ export const api = {
   purgeThumbCache: () =>
     request<{ purged_count: number }>('/api/project/thumb-cache', { method: 'DELETE' }),
 
-  imageUrl: (name: string, cacheKey = 0, useInpaint = true) =>
-    `/api/image/${encodeRelPath(name)}?use_inpaint=${useInpaint}&v=${cacheKey}`,
+  imageUrl: (name: string, cacheKey = 0, useInpaint = true, applyEffects = true) =>
+    `/api/image/${encodeRelPath(name)}?use_inpaint=${useInpaint}&apply_effects=${applyEffects}&v=${cacheKey}`,
 
   thumbnailUrl: (name: string, cacheKey = 0) =>
     `/api/thumbnail/${encodeRelPath(name)}?v=${cacheKey}`,
+
+  listBackgrounds: () => request<{ backgrounds: BackgroundItem[] }>('/api/backgrounds'),
+
+  uploadBackground: (filename: string, data_base64: string) =>
+    request<BackgroundItem>('/api/backgrounds/upload', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename, data_base64 }),
+    }),
+
+  backgroundUrl: (rel: string) => `/api/backgrounds/file/${encodeRelPath(rel)}`,
+
+  deleteBackground: (rel: string) =>
+    request<{ deleted: string }>(`/api/backgrounds/file/${encodeRelPath(rel)}`, {
+      method: 'DELETE',
+    }),
 
   saveState: (name: string, state: ImageEditState) =>
     request<{ name: string; state: ImageEditState }>(`/api/state/${encodeRelPath(name)}`, {

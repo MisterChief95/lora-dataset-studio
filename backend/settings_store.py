@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
+import shutil
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -222,7 +223,7 @@ def write_and_record_project(
         workspace_dir=str(workspace_dir.resolve()),
         output_dir=str(output_dir.resolve()),
         project_file=str(proj_path),
-        last_opened=datetime.now(timezone.utc).isoformat(),
+        last_opened=datetime.now(UTC).isoformat(),
         image_count=image_count,
         caption_config=existing_cfg if caption_config is None else caption_config,
         thumb_size=existing_thumb if thumb_size is None else thumb_size,
@@ -244,12 +245,53 @@ def write_and_record_project(
     return record
 
 
-def remove_recent_project(project_file: str) -> list[ProjectRecord]:
+def remove_recent_project(
+    project_file: str,
+    *,
+    delete_files: bool = False,
+) -> tuple[list[ProjectRecord], list[str]]:
     settings = load_settings()
     key = project_file.lower()
+    removed = [p for p in settings.recent_projects if p.project_file.lower() == key]
     settings.recent_projects = [
         p for p in settings.recent_projects if p.project_file.lower() != key
     ]
     save_settings(settings)
-    return settings.recent_projects
+
+    deleted_files: list[str] = []
+    if delete_files:
+        # Determine output directory from the matching recent record or project_file path
+        candidate_out_dirs: list[Path] = []
+        proj_path = Path(project_file).expanduser()
+        if removed:
+            for rec in removed:
+                candidate_out_dirs.append(Path(rec.output_dir).expanduser())
+        elif proj_path.name.lower().endswith(".loraproj.json"):
+            candidate_out_dirs.append(proj_path.parent)
+
+        seen_dirs: set[Path] = set()
+        for raw_dir in candidate_out_dirs:
+            out_dir = raw_dir.resolve()
+            if out_dir in seen_dirs or not out_dir.is_dir():
+                continue
+            seen_dirs.add(out_dir)
+
+            # Remove only app-specific metadata & cache entries inside output_dir
+            for fname in ("project.loraproj.json", ".studio_manifest.json"):
+                target = out_dir / fname
+                if target.is_file():
+                    target.unlink()
+                    deleted_files.append(str(target))
+            for dname in (".thumb_cache", ".inpaint_cache", ".bg_cache"):
+                target = out_dir / dname
+                if target.is_dir():
+                    shutil.rmtree(target, ignore_errors=True)
+                    deleted_files.append(str(target))
+
+        # Also remove exact project_file if it lives outside the recorded output_dir
+        if proj_path.is_file() and proj_path.name.lower().endswith(".loraproj.json"):
+            proj_path.unlink()
+            deleted_files.append(str(proj_path.resolve()))
+
+    return settings.recent_projects, deleted_files
 
