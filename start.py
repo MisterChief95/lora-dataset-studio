@@ -21,6 +21,8 @@ def main() -> int:
         "run",
         "--project",
         str(BACKEND),
+        "python",
+        "-m",
         "uvicorn",
         "main:app",
         "--app-dir",
