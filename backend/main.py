@@ -518,7 +518,11 @@ def _thumb_cache_key(rel: str, target: Path, state: ImageEditState | None) -> st
         sig = f"{rel}|{mtime}"
     else:
         crop_s = state.crop.model_dump_json() if state.crop else ""
-        ck_s = state.chroma_key.model_dump_json() if state.chroma_key.enabled else ""
+        ck_s = (
+            state.chroma_key.model_dump_json()
+            if (state.chroma_key.enabled or state.chroma_key.bg_enabled)
+            else ""
+        )
         ca_s = "" if state.color_adjust.is_identity() else state.color_adjust.model_dump_json()
         sig = (
             f"{rel}|{mtime}|{state.rotate90}|{state.straighten:.3f}|"

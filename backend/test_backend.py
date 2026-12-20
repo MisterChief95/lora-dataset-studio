@@ -851,6 +851,69 @@ def test_chroma_key_color_adjust_and_background_upload(tmp_path: Path, monkeypat
     tr, tg, tb = trav_processed.getpixel((5, 5))
     assert (tr, tg, tb) == (0x10, 0x20, 0x30)
 
+    # Verify background zoom/pan/rotation fills exposed edges with bg_color
+    xform_state = state.model_copy(
+        update={
+            "chroma_key": state.chroma_key.model_copy(
+                update={
+                    "bg_color": "#112233",
+                    "bg_scale": 0.5,
+                    "bg_offset_x": 0.25,
+                    "bg_rotate": 45.0,
+                    "bg_blur": 0.0,
+                }
+            )
+        }
+    )
+    xform_processed = apply_visual_effects(gs, xform_state, output_dir=src_dir / "output")
+    # Far left corner is exposed by panning right and zooming out
+    assert xform_processed.getpixel((5, 5)) == (0x11, 0x22, 0x33)
+
+    # Verify independent bg_color_adjust affects only the background, not the subject
+    bg_relit_state = state.model_copy(
+        update={
+            "chroma_key": state.chroma_key.model_copy(
+                update={
+                    "bg_blur": 0.0,
+                    "bg_color_adjust": ColorAdjustments(exposure=1.5),
+                }
+            )
+        }
+    )
+    relit_processed = apply_visual_effects(gs, bg_relit_state, output_dir=src_dir / "output")
+    assert relit_processed.getpixel((100, 100)) == processed.getpixel((100, 100))
+    # Background blue/red channels should be brighter than before
+    assert sum(relit_processed.getpixel((5, 5))) > sum(processed.getpixel((5, 5)))
+
+    # Verify already-transparent RGBA image can swap background with chroma_key disabled
+    rgba = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    for x in range(20, 44):
+        for y in range(20, 44):
+            # Intentionally green subject to prove chroma-key did NOT run
+            rgba.putpixel((x, y), (0, 255, 0, 255))
+    bg_only_state = ImageEditState(
+        chroma_key=ChromaKeySettings(
+            enabled=False,
+            key_color="#00ff00",
+            bg_enabled=True,
+            bg_mode="color",
+            bg_color="#123456",
+        ),
+        target_mp=None,
+    )
+    bg_only_out = apply_visual_effects(rgba, bg_only_state)
+    assert bg_only_out.getpixel((2, 2)) == (0x12, 0x34, 0x56)
+    assert bg_only_out.getpixel((32, 32)) == (0, 255, 0)
+
+    # Verify legacy manifest {"enabled": True} backfills bg_enabled=True
+    legacy_ck = ChromaKeySettings.model_validate({"enabled": True, "bg_mode": "color"})
+    assert legacy_ck.bg_enabled is True
+    # Verify explicit bg_enabled=False with enabled=True outputs transparent RGBA
+    key_only_ck = ChromaKeySettings(enabled=True, bg_enabled=False, bg_mode="color")
+    key_only_out = apply_visual_effects(gs, ImageEditState(chroma_key=key_only_ck, target_mp=None))
+    assert key_only_out.mode == "RGBA"
+    assert key_only_out.getpixel((5, 5))[3] == 0
+
     # Delete background
     del_res = client.delete(f"/api/backgrounds/file/{bg_rel}")
     assert del_res.status_code == 200

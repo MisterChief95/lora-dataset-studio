@@ -14,11 +14,17 @@ export interface ChromaKeySettings {
   similarity: number;
   smoothness: number;
   despill: number;
+  bg_enabled?: boolean;
   bg_mode: 'transparent' | 'color' | 'image';
   bg_color: string;
   bg_image: string | null;
   bg_blur: number;
   bg_fit: 'cover' | 'contain' | 'stretch';
+  bg_scale?: number;
+  bg_offset_x?: number;
+  bg_offset_y?: number;
+  bg_rotate?: number;
+  bg_color_adjust?: ColorAdjustments;
 }
 
 export interface ColorAdjustments {
@@ -38,19 +44,6 @@ export interface BackgroundItem {
   name: string;
 }
 
-export const DEFAULT_CHROMA_KEY: ChromaKeySettings = {
-  enabled: false,
-  key_color: '#00ff00',
-  similarity: 0.28,
-  smoothness: 0.1,
-  despill: 0.5,
-  bg_mode: 'color',
-  bg_color: '#71717a',
-  bg_image: null,
-  bg_blur: 0,
-  bg_fit: 'cover',
-};
-
 export const DEFAULT_COLOR_ADJUST: ColorAdjustments = {
   exposure: 0,
   contrast: 0,
@@ -61,6 +54,25 @@ export const DEFAULT_COLOR_ADJUST: ColorAdjustments = {
   highlights: 0,
   shadows: 0,
   apply_to: 'all',
+};
+
+export const DEFAULT_CHROMA_KEY: ChromaKeySettings = {
+  enabled: false,
+  key_color: '#00ff00',
+  similarity: 0.28,
+  smoothness: 0.1,
+  despill: 0.5,
+  bg_enabled: false,
+  bg_mode: 'color',
+  bg_color: '#71717a',
+  bg_image: null,
+  bg_blur: 0,
+  bg_fit: 'cover',
+  bg_scale: 1,
+  bg_offset_x: 0,
+  bg_offset_y: 0,
+  bg_rotate: 0,
+  bg_color_adjust: { ...DEFAULT_COLOR_ADJUST },
 };
 
 export interface ImageEditState {
