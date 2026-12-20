@@ -5,9 +5,11 @@ import {
   Cpu,
   Crop,
   FolderOpen,
+  Hand,
   Image as ImageIcon,
   LayoutGrid,
   Paintbrush,
+  Palette,
   Settings,
   SlidersHorizontal,
   Sparkles,
@@ -18,6 +20,7 @@ import { api } from './api';
 import { BulkTagsView } from './components/BulkTagsView';
 import { BulkTransformView } from './components/BulkTransformView';
 import { CaptionPanel } from './components/CaptionPanel';
+import { ColorPanel } from './components/ColorPanel';
 import { EditorCanvas, type EditorCanvasHandle } from './components/EditorCanvas';
 import { GalleryLanding } from './components/GalleryLanding';
 import { GallerySidebar } from './components/GallerySidebar';
@@ -26,9 +29,11 @@ import { InpaintPanel } from './components/InpaintPanel';
 import { SettingsView } from './components/SettingsView';
 import { TransformPanel } from './components/TransformPanel';
 import {
+  DEFAULT_CHROMA_KEY,
   DEFAULT_EDIT_STATE,
   type AppSettings,
   type AppView,
+  type BackgroundItem,
   type BulkTagAction,
   type BulkTransformRequest,
   type CaptionRequest,
@@ -88,6 +93,8 @@ export default function App() {
   const [tool, setTool] = useState<EditorTool>('crop');
   const [aspectRatio, setAspectRatio] = useState<number | null>(null);
   const [undoStack, setUndoStack] = useState<Record<string, ImageEditState[]>>({});
+  const [backgrounds, setBackgrounds] = useState<BackgroundItem[]>([]);
+  const [showOriginalPreview, setShowOriginalPreview] = useState(false);
 
   // Inpaint state
   const canvasRef = useRef<EditorCanvasHandle>(null);
@@ -218,9 +225,11 @@ export default function App() {
   );
   const selectedImage = selectedIndex >= 0 ? images[selectedIndex] : null;
 
-  // Clear mask strokes when switching images
+  // Clear mask strokes and original preview toggle when switching images
   useEffect(() => {
     setStrokes([]);
+    setShowOriginalPreview(false);
+    if (tool === 'eyedropper') setTool('crop');
   }, [selectedName]);
 
   // Sync canvas tool with active tab
@@ -228,7 +237,17 @@ export default function App() {
     setRightTab(tab);
     if (tab === 'inpaint') setTool('mask');
     else if (tab === 'transform') setTool('crop');
+    else if (tool === 'mask' || tool === 'eyedropper') setTool('pan');
   };
+
+  const refreshBackgrounds = useCallback(async () => {
+    try {
+      const res = await api.listBackgrounds();
+      setBackgrounds(res.backgrounds);
+    } catch {
+      // ignore if no workspace open
+    }
+  }, []);
 
   const applyOpenedWorkspace = (data: WorkspaceInfo) => {
     setProjectName(data.project_name);
@@ -246,6 +265,7 @@ export default function App() {
     setUndoStack({});
     setStrokes([]);
     refreshProjects();
+    refreshBackgrounds();
     showStatus(`Loaded "${data.project_name}" (${data.images.length} images) → ${data.output_dir}`);
   };
 
@@ -281,10 +301,15 @@ export default function App() {
     }
   };
 
-  const handleRemoveRecentProject = async (projFile: string) => {
+  const handleRemoveRecentProject = async (projFile: string, deleteFiles = false) => {
     try {
-      await api.removeRecentProject(projFile);
+      const res = await api.removeRecentProject(projFile, deleteFiles);
       refreshProjects();
+      if (deleteFiles && res.deleted_files?.length) {
+        showStatus(`Removed project and deleted ${res.deleted_files.length} app-specific item(s)`);
+      } else {
+        showStatus('Removed project from recent list');
+      }
     } catch (err) {
       showError(err);
     }
@@ -350,7 +375,9 @@ export default function App() {
         'rotate90' in patch ||
         'straighten' in patch ||
         'flip_h' in patch ||
-        'flip_v' in patch;
+        'flip_v' in patch ||
+        'chroma_key' in patch ||
+        'color_adjust' in patch;
 
       if (pushUndo) {
         setUndoStack((u) => ({
@@ -389,6 +416,64 @@ export default function App() {
       inpainted_file: selectedImage.state.inpainted_file,
     });
     showStatus(`Reset transform edits for ${selectedImage.name}`);
+  };
+
+  const handleUploadBackground = async (file: File) => {
+    if (!selectedImage) return;
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(new Error('Failed to read background file'));
+        reader.readAsDataURL(file);
+      });
+      const uploaded = await api.uploadBackground(file.name, dataUrl);
+      await refreshBackgrounds();
+      const prevCk = { ...DEFAULT_CHROMA_KEY, ...(selectedImage.state.chroma_key ?? {}) };
+      updateSelectedState({
+        chroma_key: {
+          ...prevCk,
+          enabled: true,
+          bg_mode: 'image',
+          bg_image: uploaded.path,
+        },
+      });
+      showStatus(`Uploaded background: ${uploaded.name}`);
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handleDeleteBackground = async (path: string) => {
+    try {
+      await api.deleteBackground(path);
+      await refreshBackgrounds();
+      if (selectedImage?.state.chroma_key?.bg_image === path) {
+        updateSelectedState({
+          chroma_key: {
+            ...DEFAULT_CHROMA_KEY,
+            ...selectedImage.state.chroma_key,
+            bg_image: null,
+          },
+        });
+      }
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handlePickColor = (hex: string) => {
+    if (!selectedImage) return;
+    const prevCk = { ...DEFAULT_CHROMA_KEY, ...(selectedImage.state.chroma_key ?? {}) };
+    updateSelectedState({
+      chroma_key: {
+        ...prevCk,
+        enabled: true,
+        key_color: hex,
+      },
+    });
+    setTool('pan');
+    showStatus(`Sampled key color: ${hex.toUpperCase()}`);
   };
 
   const navigate = useCallback(
@@ -1044,6 +1129,17 @@ export default function App() {
                 <Crop className="w-3.5 h-3.5" /> Crop
               </button>
               <button
+                onClick={() => setTool('pan')}
+                title="Pan canvas (or hold Space / Middle-Click from any tool)"
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium ${
+                  tool === 'pan'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800'
+                }`}
+              >
+                <Hand className="w-3.5 h-3.5" /> Pan
+              </button>
+              <button
                 onClick={() => {
                   setTool('mask');
                   setRightTab('inpaint');
@@ -1098,15 +1194,29 @@ export default function App() {
           {selectedImage ? (
             <EditorCanvas
               ref={canvasRef}
-              imageUrl={api.imageUrl(selectedImage.name, cacheKeys[selectedImage.name] ?? 0)}
+              imageName={selectedImage.name}
+              imageUrl={api.imageUrl(
+                selectedImage.name,
+                cacheKeys[selectedImage.name] ?? 0,
+                true,
+                !showOriginalPreview,
+              )}
+              rawImageUrl={api.imageUrl(
+                selectedImage.name,
+                cacheKeys[selectedImage.name] ?? 0,
+                true,
+                false,
+              )}
               state={selectedImage.state}
               tool={tool}
               aspectRatio={aspectRatio}
               brushSize={brushSize}
+              onBrushSizeChange={setBrushSize}
               eraser={eraser}
               strokes={strokes}
               onStrokesChange={setStrokes}
               onCropChange={(crop) => updateSelectedState({ crop })}
+              onPickColor={handlePickColor}
             />
           ) : (
             <div className="flex-1 flex flex-col items-center justify-center text-zinc-500 gap-3 p-6 text-center">
@@ -1125,10 +1235,11 @@ export default function App() {
 
         {/* Right Inspector */}
         <aside className="w-80 shrink-0 border-l border-zinc-800 bg-zinc-900/70 flex flex-col h-full">
-          <div className="grid grid-cols-3 border-b border-zinc-800 shrink-0">
+          <div className="grid grid-cols-4 border-b border-zinc-800 shrink-0">
             {(
               [
                 { id: 'transform', label: 'Transform', icon: SlidersHorizontal },
+                { id: 'color', label: 'Color', icon: Palette },
                 { id: 'inpaint', label: 'Inpaint', icon: Paintbrush },
                 { id: 'caption', label: 'Caption', icon: Sparkles },
               ] as const
@@ -1136,7 +1247,7 @@ export default function App() {
               <button
                 key={id}
                 onClick={() => selectTab(id)}
-                className={`flex items-center justify-center gap-1.5 py-2.5 text-xs font-medium border-b-2 transition-colors ${
+                className={`flex items-center justify-center gap-1 py-2.5 text-[11px] font-medium border-b-2 transition-colors ${
                   rightTab === id
                     ? 'border-indigo-500 text-indigo-300 bg-zinc-900'
                     : 'border-transparent text-zinc-400 hover:text-zinc-200'
@@ -1170,6 +1281,18 @@ export default function App() {
                 exportPrefix={exportPrefix}
                 onExportRenameChange={updateExportRename}
                 exporting={exporting}
+              />
+            ) : rightTab === 'color' ? (
+              <ColorPanel
+                state={selectedImage.state}
+                backgrounds={backgrounds}
+                eyedropperActive={tool === 'eyedropper'}
+                onToggleEyedropper={() => setTool(tool === 'eyedropper' ? 'pan' : 'eyedropper')}
+                showOriginalPreview={showOriginalPreview}
+                onToggleOriginalPreview={setShowOriginalPreview}
+                onChange={(patch) => updateSelectedState(patch)}
+                onUploadBackground={handleUploadBackground}
+                onDeleteBackground={handleDeleteBackground}
               />
             ) : rightTab === 'inpaint' ? (
               <InpaintPanel

@@ -1,0 +1,108 @@
+# AGENTS.md — LoRA Dataset Studio
+
+Local-first, **non-destructive** image pre-processing, relighting/chroma-keying, inpainting, upscaling, and auto-captioning studio for LoRA training datasets.
+
+- **Repo root:** `G:\AI\dataset-processor`
+- **Backend:** FastAPI + PyTorch (CUDA) + Pillow + NumPy + OpenCV/LaMa/SDXL + Spandrel + MCP (`backend/`, Python 3.13+, managed with `uv`)
+- **Frontend:** React 19 + TypeScript 5.7 + Vite 6 + Tailwind CSS v4 + Konva (`react-konva`) + `lucide-react` (`frontend/`, managed with `pnpm`)
+- **License:** Apache 2.0
+
+---
+
+## Core Design Principles
+
+1. **Source images are never modified.** Every edit, caption, inpaint result, background upload, thumbnail cache, project metadata, and export lives inside `output_dir` (default: `<workspace_dir>/output`).
+2. **Edit state lives in JSON (`output_dir/.studio_manifest.json`).** Pydantic model `ImageEditState` in `backend/image_ops.py` is the single source of truth; TypeScript mirror is `ImageEditState` in `frontend/src/types.ts`. Keep both in sync whenever adding/changing fields.
+3. **Deterministic image processing order:**
+   1. Load oriented base image (source or `output_dir/<inpainted_file>`).
+   2. `apply_visual_effects()` — chroma-key & despill; if `color_adjust.apply_to == "foreground"`, relight the keyed subject *before* compositing onto the replacement background; if `"all"`, apply color adjustments *after* compositing.
+   3. `apply_orientation()` — `rotate90` (0/90/180/270) → `flip_h` / `flip_v` → `straighten` (`-45°` to `+45°`).
+   4. `crop` — normalized `[0..1]` `CropBox` in post-orientation space.
+   5. `target_mp` + `round_to` resize (optional Spandrel AI upscale *only* when target dimensions exceed cropped dimensions, then Lanczos).
+4. **Thumbnail & preview parity:** Thumbnails (`_thumb_cache_key` in `main.py`) and previews (`/api/image/{name}?apply_effects=true`) must include `chroma_key` and `color_adjust` state so the UI reflects edits immediately. Use `apply_effects=false` when sampling raw source pixels with the eyedropper or toggling **Show Original**.
+5. **Safe path handling:** Always resolve candidate paths and verify `.is_relative_to(...)` before reading, serving, or deleting files (for workspace images, `.bg_cache/`, and project cleanup).
+6. **Lazy model loading + explicit VRAM unload:** AI models (captioners, LaMa, SDXL, Spandrel) load lazily on first use and unload via `POST /api/models/unload`.
+
+---
+
+## Repository Map
+
+### Backend (`backend/`)
+| File | Responsibility |
+| :--- | :--- |
+| `main.py` | FastAPI app, `WorkspaceSession`, REST & WebSocket endpoints, MCP Streamable HTTP mount (`/mcp`), native `tkinter` folder/file dialogs, thumbnail caching (`.thumb_cache/`), background upload/serve/delete (`.bg_cache/`). |
+| `image_ops.py` | `CropBox`, `ChromaKeySettings`, `ColorAdjustments`, `ImageEditState`, `apply_visual_effects`, `apply_chroma_key`, `apply_color_adjustments`, `apply_orientation`, `apply_edits`, `render_thumbnail_bytes`, `export_image`, manifest load/save, solid-border detection. |
+| `settings_store.py` | Global `~/.lora-dataset-studio-settings.json` (`AppSettings`), `ProjectRecord`, `recent_projects`, banned tag filtering/normalization, `write_and_record_project`, `remove_recent_project(..., delete_files=False)`. |
+| `inpaint.py` | Mask decoding (post-orientation natural resolution), OpenCV Telea/NS, LaMa ONNX, SDXL inpainting. |
+| `captioner.py` | Booru taggers (PixAI v1.0/v0.9, WD14 v3 ONNX, JoyTag) and VLMs (Florence-2, JoyCaption Alpha 2, BLIP-2), caption merging. |
+| `upscaler.py` | Spandrel tiled GPU upscaler (`4x-UltraSharp`, `4x-NMKD-Siax`, `RealESRGAN x4plus`, custom `.pth`/`.safetensors`). |
+| `mcp_server.py` | FastMCP server exposing dataset inspection & safe tag-editing tools (runs both in-process at `/mcp` and as a stdio bridge). |
+| `test_backend.py` | Pytest suite covering megapixel math, edit/inpaint/export, Spandrel gating, captioning, bulk transforms, auto-rename/export WS, chroma-key/relighting/backgrounds, optional project file cleanup, and native dialog picker endpoints. |
+
+### Frontend (`frontend/src/`)
+| File | Responsibility |
+| :--- | :--- |
+| `types.ts` | TS interfaces & defaults (`DEFAULT_EDIT_STATE`, `DEFAULT_CHROMA_KEY`, `DEFAULT_COLOR_ADJUST`, `EditorTool`, `RightTab`, etc.). |
+| `api.ts` | Fetch wrapper for all REST endpoints (`imageUrl`, `thumbnailUrl`, `listBackgrounds`, `uploadBackground`, `pickFolder`, `pickProjectFile`, `removeRecentProject`, etc.). |
+| `App.tsx` | Top-level workspace state, debounced state/preferences persistence, WebSocket batch progress + cancel, view routing (`gallery`, `editor`, `bulk-transform`, `bulk-tags`, `settings`), editor toolbar (`Crop`, `Pan`, `Mask Brush`) and right inspector tabs (`Transform`, `Color`, `Inpaint`, `Caption`). |
+| `components/EditorCanvas.tsx` | Konva canvas with zoom-to-cursor (scroll wheel), pan (`Pan` tool, `Space+Drag`, middle-click drag), bottom HUD (`-`/`%`/`+`, `Fit`, `50%`, `100%`, `200%`), rule-of-thirds crop transformer, eyedropper color sampling against raw image, mask brush with `Ctrl+Scroll` resize and live zoom-scaled radius circle cursor. |
+| `components/ColorPanel.tsx` | Relighting & color sliders (`Exposure`, `Contrast`, `Gamma`, `Highlights`, `Shadows`, `Saturation`, `Temperature`, `Tint`), `Foreground Only` vs `Whole Image` scope, **Show Original** toggle, and chroma-key controls (`key_color`, presets, eyedropper, `similarity`, `smoothness`, `despill`, `bg_mode` = `color` \| `image` \| `transparent`, BG upload gallery, `bg_fit`, `bg_blur`). |
+| `components/TransformPanel.tsx` | Rotate/flip/straighten, aspect-locked crop presets + custom `W:H`, megapixel target + snap multiple, upscaler options, export format/stem, undo/reset/exclude/export actions. |
+| `components/InpaintPanel.tsx` | Mask brush/eraser controls, removal pipeline selector (OpenCV Telea/NS, LaMa, SDXL), apply/revert. |
+| `components/CaptionPanel.tsx` | Single/batch captioning config & editor. |
+| `components/GalleryLanding.tsx` | Projects Home (recent projects, remove-project confirmation modal with optional app-file cleanup, native `Browse...` folder/file pickers, `.loraproj.json` loader) and active workspace Gallery grid. |
+| `components/BulkTransformView.tsx` | Multi-select batch rotate/flip/straighten/border-trim/auto-trim/MP/upscaler/format. |
+| `components/BulkTagsView.tsx` | Tag frequency table, filtering, add prefix/suffix, remove, find/replace, strip banned. |
+| `components/SettingsView.tsx` | Banned tags, default transform/export settings, thumbnail fit, UI font scale, cache purge. |
+
+---
+
+## Project Output Directory Layout
+
+Created inside `output_dir` (never in the source directory root):
+- `project.loraproj.json` — Project metadata & persisted UI preferences
+- `.studio_manifest.json` — Map of `<rel_path> -> ImageEditState`
+- `.thumb_cache/` — Content-hashed JPEG thumbnails
+- `.inpaint_cache/` — Non-destructive inpainted PNGs
+- `.bg_cache/` — Uploaded reusable chroma-key replacement backgrounds
+- Exported images (`.png` / `.jpg` / `.webp`) + sidecar `.txt` captions mirroring source subfolders
+
+When removing a project with `delete_files=True`, only the 5 app-specific entries above (`project.loraproj.json`, `.studio_manifest.json`, `.thumb_cache/`, `.inpaint_cache/`, `.bg_cache/`) are deleted. Source images and exported images/captions are never deleted.
+
+---
+
+## Key Endpoints (Non-Exhaustive)
+
+- **Workspace & Projects:** `POST /api/workspace/open`, `POST /api/workspace/rescan`, `PUT /api/project/preferences`, `GET /api/projects`, `POST /api/projects/open-file`, `POST /api/projects/remove` (`{ project_file, delete_files }`), `DELETE /api/project/thumb-cache`
+- **Native Dialogs:** `POST /api/dialog/pick-folder`, `POST /api/dialog/pick-file` (`tkinter.filedialog` via worker thread; required because browser pickers cannot expose absolute OS paths)
+- **Images & Backgrounds:** `GET /api/image/{name}?use_inpaint=true&apply_effects=true`, `GET /api/thumbnail/{name}`, `GET /api/backgrounds`, `POST /api/backgrounds/upload`, `GET /api/backgrounds/file/{rel}`, `DELETE /api/backgrounds/file/{rel}`
+- **State, Export & Inpaint:** `PUT /api/state/{name}`, `POST /api/export/{name}`, `POST /api/export-all`, `WS /api/ws/export-all`, `POST /api/inpaint/{name}`, `DELETE /api/inpaint/{name}`, `POST /api/transforms/bulk`
+- **Captioning & Tags:** `POST /api/caption/{name}`, `POST /api/caption-batch`, `WS /api/ws/caption-batch`, `PATCH /api/caption/{name}`, `POST /api/captions/find-replace`, `POST /api/captions/bulk-edit`, `POST /api/captions/merge-tags`, `GET /api/tags/summary`
+- **System / AI:** `GET /api/health`, `GET /api/settings`, `PUT /api/settings`, `POST /api/models/unload`, `/mcp` (Streamable HTTP MCP server)
+
+---
+
+## Build, Run & Test Commands
+
+```powershell
+# Backend tests (use venv directly or uv)
+backend\.venv\Scripts\pytest.exe backend\test_backend.py -q
+# or: uv run --project backend pytest backend/test_backend.py -v
+
+# Frontend type-check + production build
+pnpm --dir frontend run build
+
+# Dev mode (FastAPI :8000 + Vite :5173)
+python start.py   # or start.bat / ./start.sh
+
+# Single-process local server (:8000)
+run.bat
+# or: uv run --project backend uvicorn main:app --app-dir backend --host 127.0.0.1 --port 8000
+```
+
+### Gotchas for Future Agents
+- **No browser-only path picking:** `<input webkitdirectory>` and `showDirectoryPicker()` hide absolute paths; keep using `/api/dialog/pick-folder` and `/api/dialog/pick-file` for filesystem paths.
+- **Chroma-key on hair / translucent clothing:** `apply_chroma_key` uses YCbCr chroma distance + despill for saturated keys and RGB distance for neutral keys. Always apply `color_adjust` on the foreground *before* compositing when `apply_to == "foreground"`.
+- **Keep `EditorCanvas` zoom/pan independent of `state` edits:** Only reset zoom/pan on `imageName` change, never when tweaking sliders or drawing masks.
+- **After MCP/REST tag edits while the UI is open:** Users must click **Rescan** in the Gallery to refresh in-memory frontend state.
+- **Verify changes:** Run both `pytest` and `pnpm --dir frontend run build` after any backend/frontend change.

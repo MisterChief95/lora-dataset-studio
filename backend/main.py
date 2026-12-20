@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import io
 import json
 import re
 import shutil
-from contextlib import asynccontextmanager
 from collections import Counter
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -25,6 +26,7 @@ from image_ops import (
     ImageEditState,
     apply_edits,
     apply_orientation,
+    apply_visual_effects,
     detect_solid_border_crop,
     export_image,
     format_auto_export_stem,
@@ -37,6 +39,7 @@ from image_ops import (
     save_manifest,
 )
 from inpaint import InpaintMethod, inpaint_service
+from mcp_server import build_mcp_server
 from settings_store import (
     AppSettings,
     ProjectRecord,
@@ -50,7 +53,6 @@ from settings_store import (
     save_settings,
     write_and_record_project,
 )
-from mcp_server import build_mcp_server
 from upscaler import upscale_service
 
 _active_mcp_app: Any = None
@@ -139,6 +141,12 @@ class OpenProjectFileRequest(BaseModel):
 
 class RemoveProjectRequest(BaseModel):
     project_file: str
+    delete_files: bool = False
+
+
+class DialogPickRequest(BaseModel):
+    title: str | None = None
+    initial_dir: str | None = None
 
 
 class ProjectPreferencesRequest(BaseModel):
@@ -159,6 +167,11 @@ class InpaintRequest(BaseModel):
     method: InpaintMethod = "opencv_telea"
     radius: int = Field(5, ge=1, le=50)
     prompt: str = ""
+
+
+class BackgroundUploadRequest(BaseModel):
+    filename: str = "background.png"
+    data_base64: str
 
 
 class BatchCaptionRequest(CaptionConfig):
@@ -415,14 +428,80 @@ def open_project_file(req: OpenProjectFileRequest) -> dict[str, Any]:
 
 @app.post("/api/projects/remove")
 def delete_recent_project(req: RemoveProjectRequest) -> dict[str, Any]:
-    remaining = remove_recent_project(req.project_file)
-    return {"projects": [p.model_dump() for p in remaining]}
+    remaining, deleted_files = remove_recent_project(
+        req.project_file,
+        delete_files=req.delete_files,
+    )
+    return {
+        "projects": [p.model_dump() for p in remaining],
+        "deleted_files": deleted_files,
+    }
+
+
+def _open_native_dialog(kind: Literal["folder", "file"], title: str, initial_dir: str | None) -> str | None:
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    root.update()
+    try:
+        kwargs: dict[str, Any] = {"parent": root, "title": title}
+        if initial_dir:
+            cand = Path(initial_dir).expanduser()
+            if cand.is_dir():
+                kwargs["initialdir"] = str(cand)
+            elif cand.parent.is_dir():
+                kwargs["initialdir"] = str(cand.parent)
+        if kind == "folder":
+            chosen = filedialog.askdirectory(**kwargs)
+        else:
+            kwargs["filetypes"] = [("LoRA Studio Project", "*.loraproj.json"), ("JSON files", "*.json"), ("All files", "*.*")]
+            chosen = filedialog.askopenfilename(**kwargs)
+    finally:
+        root.destroy()
+
+    if not chosen:
+        return None
+    return str(Path(chosen).resolve())
+
+
+@app.post("/api/dialog/pick-folder")
+async def pick_folder(req: DialogPickRequest | None = None) -> dict[str, Any]:
+    title = (req.title if req and req.title else "Select Folder")
+    initial_dir = req.initial_dir if req else None
+    try:
+        chosen = await anyio.to_thread.run_sync(_open_native_dialog, "folder", title, initial_dir)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to open folder picker: {exc}") from exc
+    return {"path": chosen}
+
+
+@app.post("/api/dialog/pick-file")
+async def pick_file(req: DialogPickRequest | None = None) -> dict[str, Any]:
+    title = (req.title if req and req.title else "Select Project File")
+    initial_dir = req.initial_dir if req else None
+    try:
+        chosen = await anyio.to_thread.run_sync(_open_native_dialog, "file", title, initial_dir)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to open file picker: {exc}") from exc
+    return {"path": chosen}
 
 
 @app.get("/api/image/{name:path}")
-def get_image(name: str, use_inpaint: bool = Query(True)) -> Response:
+def get_image(
+    name: str,
+    use_inpaint: bool = Query(True),
+    apply_effects: bool = Query(True),
+) -> Response:
     target = session.active_image_path(name, use_inpaint=use_inpaint)
+    _, out_dir = session.require()
     img = load_oriented_image(target)
+    if apply_effects:
+        state = session.states.get(name)
+        if state is not None:
+            img = apply_visual_effects(img, state, output_dir=out_dir)
     buf = io.BytesIO()
     if img.mode == "RGBA":
         img.save(buf, format="PNG")
@@ -439,9 +518,11 @@ def _thumb_cache_key(rel: str, target: Path, state: ImageEditState | None) -> st
         sig = f"{rel}|{mtime}"
     else:
         crop_s = state.crop.model_dump_json() if state.crop else ""
+        ck_s = state.chroma_key.model_dump_json() if state.chroma_key.enabled else ""
+        ca_s = "" if state.color_adjust.is_identity() else state.color_adjust.model_dump_json()
         sig = (
             f"{rel}|{mtime}|{state.rotate90}|{state.straighten:.3f}|"
-            f"{int(state.flip_h)}|{int(state.flip_v)}|{crop_s}|{state.inpainted_file or ''}"
+            f"{int(state.flip_h)}|{int(state.flip_v)}|{crop_s}|{state.inpainted_file or ''}|{ck_s}|{ca_s}"
         )
     return hashlib.sha1(sig.encode("utf-8")).hexdigest()[:20]
 
@@ -461,13 +542,82 @@ def get_thumbnail(name: str) -> Response:
             headers={"Cache-Control": "no-store"},
         )
 
-    data = render_thumbnail_bytes(target, state=state)
+    data = render_thumbnail_bytes(target, state=state, output_dir=out_dir)
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
         cache_file.write_bytes(data)
     except Exception:
         pass
     return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+# --- Chroma-Key Replacement Backgrounds ---
+@app.get("/api/backgrounds")
+def list_backgrounds() -> dict[str, Any]:
+    _, out_dir = session.require()
+    bg_dir = out_dir / ".bg_cache"
+    if not bg_dir.is_dir():
+        return {"backgrounds": []}
+    items = []
+    for p in sorted(bg_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+        if p.is_file():
+            items.append(
+                {
+                    "path": p.relative_to(out_dir).as_posix(),
+                    "name": p.name,
+                }
+            )
+    return {"backgrounds": items}
+
+
+@app.post("/api/backgrounds/upload")
+def upload_background(req: BackgroundUploadRequest) -> dict[str, Any]:
+    _, out_dir = session.require()
+    raw_b64 = req.data_base64.split(",", 1)[-1].strip()
+    try:
+        raw_bytes = base64.b64decode(raw_b64)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid base64 image data: {exc}") from exc
+
+    from PIL import Image as PILImage
+
+    try:
+        with PILImage.open(io.BytesIO(raw_bytes)) as im:
+            im.load()
+            rgb = im.convert("RGB")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Unsupported background image: {exc}") from exc
+
+    bg_dir = out_dir / ".bg_cache"
+    bg_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha1(raw_bytes).hexdigest()[:10]
+    safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", Path(req.filename).stem).strip("._") or "bg"
+    filename = f"{safe_stem}_{digest}.jpg"
+    dest = bg_dir / filename
+    rgb.save(dest, format="JPEG", quality=93)
+    rel = dest.relative_to(out_dir).as_posix()
+    return {"path": rel, "name": filename}
+
+
+@app.get("/api/backgrounds/file/{rel:path}")
+def get_background_file(rel: str) -> Response:
+    _, out_dir = session.require()
+    bg_root = (out_dir / ".bg_cache").resolve()
+    target = (out_dir / rel).resolve()
+    if not target.is_relative_to(bg_root) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Background not found")
+    return Response(content=target.read_bytes(), media_type="image/jpeg", headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.delete("/api/backgrounds/file/{rel:path}")
+def delete_background_file(rel: str) -> dict[str, Any]:
+    _, out_dir = session.require()
+    bg_root = (out_dir / ".bg_cache").resolve()
+    target = (out_dir / rel).resolve()
+    if not target.is_relative_to(bg_root) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Background not found")
+    target.unlink()
+    return {"deleted": rel}
 
 
 @app.delete("/api/project/thumb-cache")
@@ -713,10 +863,11 @@ def clear_inpaint(name: str) -> dict[str, Any]:
 @app.post("/api/caption/{name:path}")
 def caption_single(name: str, cfg: CaptionConfig) -> dict[str, Any]:
     target = session.active_image_path(name, use_inpaint=True)
+    _, out_dir = session.require()
     state = session.states.get(name, ImageEditState())
     img = load_oriented_image(target)
     if cfg.use_edited:
-        img = apply_edits(img, state, allow_ai_upscale=False)
+        img = apply_edits(img, state, allow_ai_upscale=False, output_dir=out_dir)
 
     result = caption_service.generate(img, cfg)
     app_settings = load_settings()
@@ -758,7 +909,7 @@ def caption_batch(req: BatchCaptionRequest) -> dict[str, Any]:
             target = session.active_image_path(rel, use_inpaint=True)
             img = load_oriented_image(target)
             if req.use_edited:
-                img = apply_edits(img, state, allow_ai_upscale=False)
+                img = apply_edits(img, state, allow_ai_upscale=False, output_dir=out_dir)
             result = caption_service.generate(img, req)
             if banned_keys:
                 result["caption"] = filter_tags_from_caption(
@@ -832,7 +983,7 @@ async def caption_batch_ws(websocket: WebSocket) -> None:
         target = session.active_image_path(rel, use_inpaint=True)
         img = load_oriented_image(target)
         if req.use_edited:
-            img = apply_edits(img, state, allow_ai_upscale=False)
+            img = apply_edits(img, state, allow_ai_upscale=False, output_dir=out_dir)
         result = caption_service.generate(img, req)
         if banned_keys:
             result["caption"] = filter_tags_from_caption(

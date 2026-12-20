@@ -1,6 +1,7 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { Group, Image as KonvaImage, Layer, Line, Rect, Stage, Transformer } from 'react-konva';
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { Circle, Group, Image as KonvaImage, Layer, Line, Rect, Stage, Transformer } from 'react-konva';
 import type Konva from 'konva';
+import { Maximize2, Minus, Plus } from 'lucide-react';
 import type { CropBox, EditorTool, ImageEditState, MaskStroke } from '../types';
 
 export interface EditorCanvasHandle {
@@ -8,40 +9,102 @@ export interface EditorCanvasHandle {
 }
 
 interface EditorCanvasProps {
+  imageName: string;
   imageUrl: string;
+  rawImageUrl?: string;
   state: ImageEditState;
   tool: EditorTool;
   aspectRatio: number | null;
   brushSize: number; // in natural pixels
+  onBrushSizeChange?: (size: number) => void;
   eraser: boolean;
   strokes: MaskStroke[];
   onStrokesChange: (strokes: MaskStroke[]) => void;
   onCropChange: (crop: CropBox) => void;
+  onPickColor?: (hex: string) => void;
+}
+
+const MIN_ZOOM = 0.05;
+const MAX_ZOOM = 16;
+
+function rgbToHex(r: number, g: number, b: number): string {
+  const toHex = (n: number) => Math.max(0, Math.min(255, n)).toString(16).padStart(2, '0');
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
 
 export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
   function EditorCanvas(
     {
+      imageName,
       imageUrl,
+      rawImageUrl,
       state,
       tool,
       aspectRatio,
       brushSize,
+      onBrushSizeChange,
       eraser,
       strokes,
       onStrokesChange,
       onCropChange,
+      onPickColor,
     },
     ref,
   ) {
     const containerRef = useRef<HTMLDivElement>(null);
     const [stageSize, setStageSize] = useState({ width: 800, height: 600 });
     const [imgEl, setImgEl] = useState<HTMLImageElement | null>(null);
+    const [rawImgEl, setRawImgEl] = useState<HTMLImageElement | null>(null);
     const [drawing, setDrawing] = useState(false);
     const [liveCropPx, setLiveCropPx] = useState<{ w: number; h: number } | null>(null);
 
+    // Zoom & pan state
+    const [zoomMode, setZoomMode] = useState<'fit' | 'custom'>('fit');
+    const [customScale, setCustomScale] = useState(1);
+    const [pan, setPan] = useState({ x: 0, y: 0 });
+    const [spaceHeld, setSpaceHeld] = useState(false);
+    const [panning, setPanning] = useState<{
+      startX: number;
+      startY: number;
+      origPanX: number;
+      origPanY: number;
+    } | null>(null);
+
+    // Live cursor position on stage (for brush radius circle)
+    const [cursorPos, setCursorPos] = useState<{ x: number; y: number } | null>(null);
+
     const cropRectRef = useRef<Konva.Rect>(null);
     const transformerRef = useRef<Konva.Transformer>(null);
+
+    // Reset zoom & pan when switching to a different image
+    useEffect(() => {
+      setZoomMode('fit');
+      setPan({ x: 0, y: 0 });
+      setPanning(null);
+    }, [imageName]);
+
+    // Track Spacebar for temporary hand-pan from any tool
+    useEffect(() => {
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.code !== 'Space') return;
+        const tag = (e.target as HTMLElement)?.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        e.preventDefault();
+        setSpaceHeld(true);
+      };
+      const onKeyUp = (e: KeyboardEvent) => {
+        if (e.code === 'Space') setSpaceHeld(false);
+      };
+      const onBlur = () => setSpaceHeld(false);
+      window.addEventListener('keydown', onKeyDown);
+      window.addEventListener('keyup', onKeyUp);
+      window.addEventListener('blur', onBlur);
+      return () => {
+        window.removeEventListener('keydown', onKeyDown);
+        window.removeEventListener('keyup', onKeyUp);
+        window.removeEventListener('blur', onBlur);
+      };
+    }, []);
 
     // Track container resize
     useEffect(() => {
@@ -73,6 +136,24 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
       };
     }, [imageUrl]);
 
+    // Lazily load raw un-effected image when eyedropper is active so we sample the true source pixel
+    useEffect(() => {
+      if (tool !== 'eyedropper' || !rawImageUrl) {
+        setRawImgEl(null);
+        return;
+      }
+      let cancelled = false;
+      const img = new window.Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        if (!cancelled) setRawImgEl(img);
+      };
+      img.src = rawImageUrl;
+      return () => {
+        cancelled = true;
+      };
+    }, [tool, rawImageUrl]);
+
     const natW = imgEl?.naturalWidth ?? 1;
     const natH = imgEl?.naturalHeight ?? 1;
     const swapped = state.rotate90 === 90 || state.rotate90 === 270;
@@ -80,28 +161,63 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
     const effH = swapped ? natW : natH;
 
     // Fit effective image into stage with padding
-    const pad = 28;
+    const pad = 32;
     const availW = Math.max(100, stageSize.width - pad * 2);
     const availH = Math.max(100, stageSize.height - pad * 2);
-    const scale = Math.min(availW / effW, availH / effH);
+    const fitScale = Math.min(availW / effW, availH / effH);
+    const scale = zoomMode === 'fit' ? fitScale : customScale;
     const dispW = effW * scale;
     const dispH = effH * scale;
-    const offsetX = (stageSize.width - dispW) / 2;
-    const offsetY = (stageSize.height - dispH) / 2;
+    const offsetX = (stageSize.width - dispW) / 2 + pan.x;
+    const offsetY = (stageSize.height - dispH) / 2 + pan.y;
+
+    const zoomToFit = useCallback(() => {
+      setZoomMode('fit');
+      setPan({ x: 0, y: 0 });
+    }, []);
+
+    const zoomToScale = useCallback(
+      (targetScale: number, anchor?: { x: number; y: number }) => {
+        const clamped = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, targetScale));
+        const ax = anchor?.x ?? stageSize.width / 2;
+        const ay = anchor?.y ?? stageSize.height / 2;
+
+        // Keep the image point under (ax, ay) stationary
+        const curDispW = effW * scale;
+        const curDispH = effH * scale;
+        const curOffX = (stageSize.width - curDispW) / 2 + pan.x;
+        const curOffY = (stageSize.height - curDispH) / 2 + pan.y;
+        const imgX = (ax - curOffX) / scale;
+        const imgY = (ay - curOffY) / scale;
+
+        const nextDispW = effW * clamped;
+        const nextDispH = effH * clamped;
+        const nextOffX = ax - imgX * clamped;
+        const nextOffY = ay - imgY * clamped;
+
+        setZoomMode('custom');
+        setCustomScale(clamped);
+        setPan({
+          x: nextOffX - (stageSize.width - nextDispW) / 2,
+          y: nextOffY - (stageSize.height - nextDispH) / 2,
+        });
+      },
+      [effW, effH, scale, pan.x, pan.y, stageSize.width, stageSize.height],
+    );
 
     // Attach Konva Transformer to crop rect when crop tool is active
     useEffect(() => {
       const tr = transformerRef.current;
       const rect = cropRectRef.current;
       if (!tr) return;
-      if (tool === 'crop' && rect) {
+      if (tool === 'crop' && rect && !spaceHeld) {
         tr.nodes([rect]);
         tr.getLayer()?.batchDraw();
       } else {
         tr.nodes([]);
         tr.getLayer()?.batchDraw();
       }
-    }, [tool, state.crop, imgEl, aspectRatio]);
+    }, [tool, state.crop, imgEl, aspectRatio, spaceHeld, scale, pan.x, pan.y]);
 
     // Export binary white-on-black mask PNG at exact natural post-orientation resolution (effW x effH)
     useImperativeHandle(
@@ -163,7 +279,6 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
       });
     };
 
-    // Mask drawing pointer handlers (normalized to [0..1] in post-orientation space)
     const getNormalizedPointer = (stage: Konva.Stage | null) => {
       const pos = stage?.getPointerPosition();
       if (!pos) return null;
@@ -173,9 +288,79 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
       return { nx, ny };
     };
 
+    const sampleColorAtNormalized = (nx: number, ny: number): string | null => {
+      if (rawImageUrl && !rawImgEl) return null;
+      const source = rawImgEl ?? imgEl;
+      if (!source) return null;
+      const canvas = document.createElement('canvas');
+      canvas.width = effW;
+      canvas.height = effH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+
+      ctx.save();
+      ctx.translate(effW / 2, effH / 2);
+      ctx.scale(state.flip_h ? -1 : 1, state.flip_v ? -1 : 1);
+      ctx.rotate(((state.straighten + state.rotate90) * Math.PI) / 180);
+      ctx.drawImage(source, -natW / 2, -natH / 2, natW, natH);
+      ctx.restore();
+
+      const px = Math.max(0, Math.min(effW - 1, Math.floor(nx * effW)));
+      const py = Math.max(0, Math.min(effH - 1, Math.floor(ny * effH)));
+      const data = ctx.getImageData(px, py, 1, 1).data;
+      return rgbToHex(data[0], data[1], data[2]);
+    };
+
+    const handleWheel = (e: Konva.KonvaEventObject<WheelEvent>) => {
+      e.evt.preventDefault();
+      if (!imgEl) return;
+
+      // Ctrl + Scroll adjusts brush size when in mask mode
+      if (e.evt.ctrlKey && tool === 'mask' && onBrushSizeChange) {
+        const delta = Math.max(2, Math.round(brushSize * 0.12));
+        const next = e.evt.deltaY < 0 ? brushSize + delta : brushSize - delta;
+        onBrushSizeChange(Math.max(6, Math.min(250, next)));
+        return;
+      }
+
+      const stage = e.target.getStage();
+      const pointer = stage?.getPointerPosition() ?? undefined;
+      const factor = e.evt.deltaY < 0 ? 1.15 : 1 / 1.15;
+      zoomToScale(scale * factor, pointer);
+    };
+
     const handlePointerDown = (e: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => {
+      const stage = e.target.getStage();
+      const pos = stage?.getPointerPosition();
+      const isMouse = 'button' in e.evt;
+      const mouseBtn = isMouse ? (e.evt as MouseEvent).button : 0;
+
+      // Middle-click, Space+drag, or Pan tool initiates canvas panning
+      if (mouseBtn === 1 || ((tool === 'pan' || spaceHeld) && mouseBtn === 0)) {
+        if (pos) {
+          if (isMouse) e.evt.preventDefault();
+          setPanning({
+            startX: pos.x,
+            startY: pos.y,
+            origPanX: pan.x,
+            origPanY: pan.y,
+          });
+        }
+        return;
+      }
+
+      if (mouseBtn !== 0) return;
+
+      if (tool === 'eyedropper' && onPickColor) {
+        const pt = getNormalizedPointer(stage);
+        if (!pt) return;
+        const hex = sampleColorAtNormalized(pt.nx, pt.ny);
+        if (hex) onPickColor(hex);
+        return;
+      }
+
       if (tool !== 'mask') return;
-      const pt = getNormalizedPointer(e.target.getStage());
+      const pt = getNormalizedPointer(stage);
       if (!pt) return;
       setDrawing(true);
       onStrokesChange([
@@ -185,8 +370,20 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
     };
 
     const handlePointerMove = (e: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => {
+      const stage = e.target.getStage();
+      const pos = stage?.getPointerPosition();
+      if (pos) setCursorPos({ x: pos.x, y: pos.y });
+
+      if (panning && pos) {
+        setPan({
+          x: panning.origPanX + (pos.x - panning.startX),
+          y: panning.origPanY + (pos.y - panning.startY),
+        });
+        return;
+      }
+
       if (!drawing || tool !== 'mask') return;
-      const pt = getNormalizedPointer(e.target.getStage());
+      const pt = getNormalizedPointer(stage);
       if (!pt) return;
       const next = [...strokes];
       const last = next[next.length - 1];
@@ -199,24 +396,43 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
     };
 
     const handlePointerUp = () => {
+      if (panning) setPanning(null);
       if (drawing) setDrawing(false);
     };
+
+    const handlePointerLeave = () => {
+      setCursorPos(null);
+      handlePointerUp();
+    };
+
+    const isPanCursor = panning !== null || tool === 'pan' || spaceHeld;
+    const showBrushCircle = tool === 'mask' && !isPanCursor && cursorPos !== null && imgEl !== null;
+    const cursorClass = panning
+      ? 'cursor-grabbing'
+      : isPanCursor
+        ? 'cursor-grab'
+        : tool === 'eyedropper'
+          ? 'cursor-crosshair'
+          : tool === 'mask'
+            ? 'cursor-none'
+            : 'cursor-default';
+
+    const zoomPct = Math.round(scale * 100);
+    const brushScreenRadius = Math.max(2, (brushSize * scale) / 2);
 
     return (
       <div
         ref={containerRef}
-        className={`flex-1 h-full bg-zinc-950 relative overflow-hidden select-none ${
-          tool === 'mask' ? 'cursor-crosshair' : 'cursor-default'
-        }`}
+        className={`flex-1 h-full bg-zinc-950 relative overflow-hidden select-none ${cursorClass}`}
       >
-        {/* Subtle checkerboard backdrop */}
         <Stage
           width={stageSize.width}
           height={stageSize.height}
+          onWheel={handleWheel}
           onMouseDown={handlePointerDown}
           onMouseMove={handlePointerMove}
           onMouseUp={handlePointerUp}
-          onMouseLeave={handlePointerUp}
+          onMouseLeave={handlePointerLeave}
           onTouchStart={handlePointerDown}
           onTouchMove={handlePointerMove}
           onTouchEnd={handlePointerUp}
@@ -351,8 +567,8 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
                   height={cropDisp.height}
                   stroke={tool === 'crop' ? '#818cf8' : 'rgba(129, 140, 248, 0.5)'}
                   strokeWidth={1.5}
-                  draggable={tool === 'crop'}
-                  listening={tool === 'crop'}
+                  draggable={tool === 'crop' && !spaceHeld}
+                  listening={tool === 'crop' && !spaceHeld}
                   dragBoundFunc={(pos) => {
                     const localX = pos.x - offsetX;
                     const localY = pos.y - offsetY;
@@ -401,14 +617,12 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
                       const dH = Math.abs(newBox.height - oldBox.height);
 
                       if (dH > 0.5 && dW < 0.5) {
-                        // Top or bottom edge handle: scale width symmetrically around horizontal center
                         const targetW = newBox.height * aspectRatio;
                         if (targetW < minSize || targetW > dispW + 1) return oldBox;
                         const cx = oldBox.x + oldBox.width / 2;
                         box.width = targetW;
                         box.x = Math.max(offsetX, Math.min(maxX - targetW, cx - targetW / 2));
                       } else if (dW > 0.5 && dH < 0.5) {
-                        // Left or right edge handle: scale height symmetrically around vertical center
                         const targetH = newBox.width / aspectRatio;
                         if (targetH < minSize || targetH > dispH + 1) return oldBox;
                         const cy = oldBox.y + oldBox.height / 2;
@@ -432,18 +646,38 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
               </Group>
             </Layer>
           )}
+
+          {/* Brush radius cursor preview layer */}
+          {showBrushCircle && cursorPos && (
+            <Layer listening={false}>
+              <Group x={cursorPos.x} y={cursorPos.y}>
+                <Circle
+                  radius={brushScreenRadius}
+                  stroke="rgba(0, 0, 0, 0.8)"
+                  strokeWidth={2.5}
+                />
+                <Circle
+                  radius={brushScreenRadius}
+                  stroke={eraser ? '#818cf8' : '#f87171'}
+                  strokeWidth={1.5}
+                  dash={eraser ? [4, 3] : undefined}
+                />
+                <Circle radius={1.5} fill="#ffffff" stroke="rgba(0,0,0,0.8)" strokeWidth={0.75} />
+              </Group>
+            </Layer>
+          )}
         </Stage>
 
-        {/* Bottom HUD */}
+        {/* Bottom HUD & Zoom Controls */}
         {imgEl && (
-          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full bg-zinc-900/85 border border-zinc-800 text-[11px] text-zinc-400 flex items-center gap-3 pointer-events-none">
-            <span>
-              Natural: <strong className="text-zinc-200">{effW}×{effH}</strong>
+          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 px-2.5 py-1 rounded-full bg-zinc-900/90 border border-zinc-800 text-[11px] text-zinc-400 flex items-center gap-2.5 shadow-lg backdrop-blur-sm max-w-[95%]">
+            <span className="hidden sm:inline shrink-0">
+              <strong className="text-zinc-200">{effW}×{effH}</strong>
             </span>
             {(liveCropPx || state.crop) && (
               <>
-                <span>·</span>
-                <span>
+                <span className="hidden sm:inline text-zinc-600">·</span>
+                <span className="shrink-0">
                   Crop:{' '}
                   <strong className="text-indigo-300">
                     {liveCropPx
@@ -456,14 +690,85 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
                 </span>
               </>
             )}
-            <span>·</span>
-            <span>
-              Zoom: <strong className="text-zinc-200">{Math.round(scale * 100)}%</strong>
-            </span>
+
+            <span className="text-zinc-700">|</span>
+
+            {/* Zoom Controls */}
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => zoomToScale(scale / 1.25)}
+                className="p-0.5 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white"
+                title="Zoom Out"
+              >
+                <Minus className="w-3.5 h-3.5" />
+              </button>
+              <span className="font-mono text-zinc-200 w-10 text-center">{zoomPct}%</span>
+              <button
+                type="button"
+                onClick={() => zoomToScale(scale * 1.25)}
+                className="p-0.5 rounded hover:bg-zinc-800 text-zinc-300 hover:text-white"
+                title="Zoom In"
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={zoomToFit}
+                className={`px-1.5 py-0.5 rounded text-[10px] font-medium flex items-center gap-0.5 transition-colors ${
+                  zoomMode === 'fit'
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-300'
+                }`}
+                title="Zoom to Fit"
+              >
+                <Maximize2 className="w-2.5 h-2.5" /> Fit
+              </button>
+              {[0.5, 1, 2].map((preset) => {
+                const active = zoomMode === 'custom' && Math.abs(scale - preset) < 0.02;
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => zoomToScale(preset)}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                      active
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-300'
+                    }`}
+                    title={`Zoom to ${preset * 100}%`}
+                  >
+                    {preset * 100}%
+                  </button>
+                );
+              })}
+            </div>
+
+            {tool === 'mask' && (
+              <>
+                <span className="hidden md:inline text-zinc-700">|</span>
+                <span className="hidden md:inline text-zinc-400 shrink-0">
+                  Brush: <strong className="text-red-300">{brushSize}px</strong> (Ctrl+Scroll)
+                </span>
+              </>
+            )}
+
+            {tool === 'eyedropper' && (
+              <>
+                <span className="text-zinc-700">|</span>
+                <span className="text-emerald-400 font-medium shrink-0">
+                  Click image to sample key color
+                </span>
+              </>
+            )}
+
             {state.inpainted_file && (
               <>
-                <span>·</span>
-                <span className="text-violet-400 font-medium">Inpaint active</span>
+                <span className="hidden lg:inline text-zinc-700">|</span>
+                <span className="hidden lg:inline text-violet-400 font-medium shrink-0">
+                  Inpaint active
+                </span>
               </>
             )}
           </div>

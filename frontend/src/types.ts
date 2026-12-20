@@ -8,6 +8,61 @@ export interface CropBox {
 export type UpscalerMode = 'lanczos' | 'spandrel';
 export type UpscalePreset = '4x-ultrasharp' | '4x-nmkd-siax' | 'realesrgan-x4plus' | 'custom';
 
+export interface ChromaKeySettings {
+  enabled: boolean;
+  key_color: string;
+  similarity: number;
+  smoothness: number;
+  despill: number;
+  bg_mode: 'transparent' | 'color' | 'image';
+  bg_color: string;
+  bg_image: string | null;
+  bg_blur: number;
+  bg_fit: 'cover' | 'contain' | 'stretch';
+}
+
+export interface ColorAdjustments {
+  exposure: number;
+  contrast: number;
+  gamma: number;
+  saturation: number;
+  temperature: number;
+  tint: number;
+  highlights: number;
+  shadows: number;
+  apply_to: 'all' | 'foreground';
+}
+
+export interface BackgroundItem {
+  path: string;
+  name: string;
+}
+
+export const DEFAULT_CHROMA_KEY: ChromaKeySettings = {
+  enabled: false,
+  key_color: '#00ff00',
+  similarity: 0.28,
+  smoothness: 0.1,
+  despill: 0.5,
+  bg_mode: 'color',
+  bg_color: '#71717a',
+  bg_image: null,
+  bg_blur: 0,
+  bg_fit: 'cover',
+};
+
+export const DEFAULT_COLOR_ADJUST: ColorAdjustments = {
+  exposure: 0,
+  contrast: 0,
+  gamma: 1,
+  saturation: 0,
+  temperature: 0,
+  tint: 0,
+  highlights: 0,
+  shadows: 0,
+  apply_to: 'all',
+};
+
 export interface ImageEditState {
   crop: CropBox | null;
   rotate90: 0 | 90 | 180 | 270;
@@ -23,6 +78,8 @@ export interface ImageEditState {
   export_stem?: string | null;
   caption: string;
   inpainted_file: string | null;
+  chroma_key?: ChromaKeySettings;
+  color_adjust?: ColorAdjustments;
   exported: boolean;
   excluded: boolean;
 }
@@ -65,8 +122,8 @@ export interface HealthInfo {
   loaded_models: string[];
 }
 
-export type EditorTool = 'crop' | 'mask' | 'pan';
-export type RightTab = 'transform' | 'inpaint' | 'caption';
+export type EditorTool = 'crop' | 'mask' | 'pan' | 'eyedropper';
+export type RightTab = 'transform' | 'color' | 'inpaint' | 'caption';
 export type AppView = 'gallery' | 'editor' | 'bulk-transform' | 'bulk-tags' | 'settings';
 
 export type BulkTagAction = 'add_prefix' | 'add_suffix' | 'remove_tags' | 'strip_banned';
@@ -164,6 +221,8 @@ export const DEFAULT_EDIT_STATE: ImageEditState = {
   export_stem: null,
   caption: '',
   inpainted_file: null,
+  chroma_key: { ...DEFAULT_CHROMA_KEY },
+  color_adjust: { ...DEFAULT_COLOR_ADJUST },
   exported: false,
   excluded: false,
 };

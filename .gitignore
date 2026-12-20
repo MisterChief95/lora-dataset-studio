@@ -16,6 +16,7 @@ htmlcov/
 node_modules/
 frontend/dist/
 frontend/dist-ssr/
+*.tsbuildinfo
 *.local
 .vite/
 npm-debug.log*

@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 import gc
 import io
-from pathlib import Path
 from typing import Literal
 
 import cv2
