@@ -75,7 +75,7 @@ Connect an AI assistant (Antigravity, Claude Code, Claude Desktop, Cursor, VS Co
    pnpm --dir frontend install
    pnpm --dir frontend build
    ```
-   *(On Windows, you can also run `build.bat` after `pnpm --dir frontend install`.)*
+   *(On Windows, `run.bat` automatically builds or rebuilds the UI when `frontend/dist` is missing, the git commit changes, or `frontend/` has uncommitted edits. Use `run.bat --build-only` to only build.)*
 
 ---
 
