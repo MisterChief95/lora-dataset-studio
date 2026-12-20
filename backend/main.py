@@ -17,7 +17,7 @@ from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnec
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from starlette.routing import Route
 
 from captioner import CaptionConfig, caption_service, merge_caption
@@ -232,6 +232,39 @@ class PatchVisualEffectsRequest(BaseModel):
 
 class BulkVisualEffectsRequest(PatchVisualEffectsRequest):
     names: list[str] | None = None
+
+
+class CropBoxInput(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    x: float = Field(..., ge=0.0, le=1.0)
+    y: float = Field(..., ge=0.0, le=1.0)
+    width: float = Field(..., gt=0.0, le=1.0)
+    height: float = Field(..., gt=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _check_bounds(self) -> CropBoxInput:
+        if self.x + self.width > 1.0 + 1e-6:
+            raise ValueError(f"Crop exceeds image width: x ({self.x}) + width ({self.width}) > 1.0")
+        if self.y + self.height > 1.0 + 1e-6:
+            raise ValueError(f"Crop exceeds image height: y ({self.y}) + height ({self.height}) > 1.0")
+        return self
+
+
+class PatchTransformRequest(BaseModel):
+    crop: CropBoxInput | None = None
+    clear_crop: bool = False
+    rotate90: Literal[0, 90, 180, 270] | None = None
+    straighten: float | None = Field(None, ge=-45.0, le=45.0)
+    flip_h: bool | None = None
+    flip_v: bool | None = None
+    reset_transform: bool = False
+
+    @model_validator(mode="after")
+    def _check_crop_conflict(self) -> PatchTransformRequest:
+        if self.clear_crop and self.crop is not None:
+            raise ValueError("Cannot specify both clear_crop=True and crop.")
+        return self
 
 
 class BorderTrimSpec(BaseModel):
@@ -1309,6 +1342,8 @@ def _image_summary_dict(
         "flip_v": state.flip_v,
     }
     if include_effects:
+        summary["crop"] = state.crop.model_dump() if state.crop is not None else None
+        summary["straighten"] = state.straighten
         summary["chroma_key"] = state.chroma_key.model_dump()
         summary["color_adjust"] = state.color_adjust.model_dump()
     return summary
@@ -1597,6 +1632,47 @@ def bulk_update_visual_effects(req: BulkVisualEffectsRequest) -> dict[str, Any]:
     return {"updated_count": updated, "updated_images": updated_names}
 
 
+@app.patch("/api/transform/{name:path}")
+def patch_transform(name: str, req: PatchTransformRequest) -> dict[str, Any]:
+    session.resolve_source(name)
+    state = session.states.get(name, ImageEditState())
+    orig = (state.crop, state.rotate90, state.straighten, state.flip_h, state.flip_v)
+
+    if req.reset_transform:
+        state.crop = None
+        state.rotate90 = 0
+        state.straighten = 0.0
+        state.flip_h = False
+        state.flip_v = False
+
+    if req.rotate90 is not None:
+        state.rotate90 = req.rotate90
+    if req.straighten is not None:
+        state.straighten = req.straighten
+    if req.flip_h is not None:
+        state.flip_h = req.flip_h
+    if req.flip_v is not None:
+        state.flip_v = req.flip_v
+    if req.clear_crop:
+        state.crop = None
+    elif req.crop is not None:
+        state.crop = CropBox(**req.crop.model_dump())
+
+    if (state.crop, state.rotate90, state.straighten, state.flip_h, state.flip_v) != orig:
+        state.exported = False
+
+    session.states[name] = state
+    session.persist()
+    return {
+        "name": name,
+        "crop": state.crop.model_dump() if state.crop is not None else None,
+        "rotate90": state.rotate90,
+        "straighten": state.straighten,
+        "flip_h": state.flip_h,
+        "flip_v": state.flip_v,
+    }
+
+
 class _InProcessStudioBackend:
     """In-process adapter so mounted /mcp shares FastAPI's live WorkspaceSession."""
 
@@ -1723,6 +1799,32 @@ class _InProcessStudioBackend:
                 reset_bg_color=reset_bg_color,
             )
         )
+
+    def patch_transform(
+        self,
+        name: str,
+        *,
+        crop: dict[str, float] | None = None,
+        clear_crop: bool = False,
+        rotate90: Literal[0, 90, 180, 270] | None = None,
+        straighten: float | None = None,
+        flip_h: bool | None = None,
+        flip_v: bool | None = None,
+        reset_transform: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            req = PatchTransformRequest(
+                crop=crop,
+                clear_crop=clear_crop,
+                rotate90=rotate90,
+                straighten=straighten,
+                flip_h=flip_h,
+                flip_v=flip_v,
+                reset_transform=reset_transform,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid transform parameters: {exc}") from exc
+        return patch_transform(name, req)
 
     def export_images(
         self,
