@@ -1016,6 +1016,98 @@ def test_dialog_picker_endpoints(monkeypatch):
     assert calls[1] == ("file", "Pick Project", None)
 
 
+def test_security_hardening(tmp_path: Path, monkeypatch):
+    import main
+    import settings_store
+    from image_ops import ChromaKeySettings
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+
+    parent_dir = tmp_path / "root"
+    src_dir = parent_dir / "dataset"
+    src_dir.mkdir(parents=True)
+    _make_image(src_dir / "hero.png", (120, 120), color=(200, 30, 30))
+
+    # 1. Ancestor output_dir is rejected
+    bad_out = client.post(
+        "/api/workspace/open",
+        json={"workspace_dir": str(src_dir), "output_dir": str(parent_dir)},
+    )
+    assert bad_out.status_code == 400
+
+    # Open workspace normally
+    assert client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)}).status_code == 200
+
+    # 2. CORS blocks external origins and allows local origins
+    evil = client.get("/api/health", headers={"Origin": "https://evil.example"})
+    assert evil.status_code == 200
+    assert "access-control-allow-origin" not in evil.headers
+
+    local = client.get("/api/health", headers={"Origin": "http://127.0.0.1:8000"})
+    assert local.status_code == 200
+    assert local.headers.get("access-control-allow-origin") == "http://127.0.0.1:8000"
+
+    # 3. inpainted_file path traversal cannot read or delete outside .inpaint_cache
+    canary = tmp_path / "canary.png"
+    _make_image(canary, (120, 120), color=(0, 0, 255))
+    rel_escape = "../../canary.png"
+    put_res = client.put(
+        "/api/state/hero.png",
+        json=ImageEditState(inpainted_file=rel_escape, target_mp=None).model_dump(),
+    )
+    assert put_res.status_code == 200
+
+    # Serving /api/image ignores escaped inpainted_file and serves the red source image
+    img_res = client.get("/api/image/hero.png?apply_effects=false")
+    assert img_res.status_code == 200
+    served = Image.open(io.BytesIO(img_res.content)).convert("RGB")
+    sr, _, sb = served.getpixel((60, 60))
+    assert sr > 150 and sb < 80
+
+    # Exporting ignores escaped inpainted_file
+    exp_res = client.post("/api/export/hero.png")
+    assert exp_res.status_code == 200
+    exported_img = Image.open(exp_res.json()["output_image"]).convert("RGB")
+    er, _, eb = exported_img.getpixel((60, 60))
+    assert er > 150 and eb < 80
+
+    # DELETE /api/inpaint clears state without deleting canary outside .inpaint_cache
+    del_res = client.delete("/api/inpaint/hero.png")
+    assert del_res.status_code == 200
+    assert del_res.json()["state"]["inpainted_file"] is None
+    assert canary.is_file()
+
+    # 4. Upload payload limits return 413
+    monkeypatch.setattr(main, "_MAX_UPLOAD_BYTES", 32)
+    oversized = base64.b64encode(b"x" * 64).decode("ascii")
+    bg_413 = client.post("/api/backgrounds/upload", json={"filename": "big.png", "data_base64": oversized})
+    assert bg_413.status_code == 413
+    inp_413 = client.post("/api/inpaint/hero.png", json={"mask_png_base64": oversized})
+    assert inp_413.status_code == 413
+
+    # 5. /api/preview renders custom replacement backgrounds (output_dir wired)
+    monkeypatch.setattr(main, "_MAX_UPLOAD_BYTES", 50 * 1024 * 1024)
+    gs = Image.new("RGB", (120, 120), (0, 255, 0))
+    gs.save(src_dir / "hero.png", format="PNG")
+    bg_buf = io.BytesIO()
+    Image.new("RGB", (120, 120), (20, 40, 230)).save(bg_buf, format="PNG")
+    bg_b64 = base64.b64encode(bg_buf.getvalue()).decode("ascii")
+    bg_rel = client.post("/api/backgrounds/upload", json={"filename": "blue.png", "data_base64": bg_b64}).json()["path"]
+    assert client.put(
+        "/api/state/hero.png",
+        json=ImageEditState(
+            chroma_key=ChromaKeySettings(enabled=True, bg_enabled=True, bg_mode="image", bg_image=bg_rel),
+            target_mp=None,
+        ).model_dump(),
+    ).status_code == 200
+    prev = client.get("/api/preview/hero.png?max_size=128")
+    assert prev.status_code == 200
+    prev_img = Image.open(io.BytesIO(prev.content)).convert("RGB")
+    pr, pg, pb = prev_img.getpixel((60, 60))
+    assert pb > 180 and pg < 80
+
+
+
 
 
 

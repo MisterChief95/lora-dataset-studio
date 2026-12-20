@@ -38,6 +38,7 @@ from image_ops import (
     load_manifest,
     load_oriented_image,
     render_thumbnail_bytes,
+    resolve_inpaint_path,
     save_manifest,
 )
 from inpaint import InpaintMethod, inpaint_service
@@ -76,10 +77,18 @@ async def _lifespan(_app: FastAPI):
 
 app = FastAPI(title="LoRA Dataset Studio API", lifespan=_lifespan)
 
+_ALLOWED_ORIGINS = [
+    "http://127.0.0.1:8000",
+    "http://localhost:8000",
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+]
+_MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MiB
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_ALLOWED_ORIGINS,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -118,8 +127,8 @@ class WorkspaceSession:
         _, out_dir = self.require()
         state = self.states.get(name)
         if use_inpaint and state and state.inpainted_file:
-            candidate = out_dir / state.inpainted_file
-            if candidate.is_file():
+            candidate = resolve_inpaint_path(out_dir, state.inpainted_file)
+            if candidate is not None:
                 return candidate
         return source
 
@@ -278,10 +287,10 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=f"Directory does not exist: {ws}")
 
     out = Path(req.output_dir).expanduser().resolve() if req.output_dir and req.output_dir.strip() else (ws / "output")
-    if out == ws:
+    if out == ws or ws.is_relative_to(out):
         raise HTTPException(
             status_code=400,
-            detail="Output directory must be different from the source workspace directory to keep originals safe.",
+            detail="Output directory cannot be the same as or an ancestor of the source workspace directory.",
         )
 
     session.workspace_dir = ws
@@ -593,10 +602,14 @@ def list_backgrounds() -> dict[str, Any]:
 def upload_background(req: BackgroundUploadRequest) -> dict[str, Any]:
     _, out_dir = session.require()
     raw_b64 = req.data_base64.split(",", 1)[-1].strip()
+    if len(raw_b64) > (_MAX_UPLOAD_BYTES * 4) // 3 + 4:
+        raise HTTPException(status_code=413, detail="Background image exceeds the 50 MB upload limit.")
     try:
         raw_bytes = base64.b64decode(raw_b64)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid base64 image data: {exc}") from exc
+    if len(raw_bytes) > _MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Background image exceeds the 50 MB upload limit.")
 
     from PIL import Image as PILImage
 
@@ -842,6 +855,9 @@ def run_inpaint(name: str, req: InpaintRequest) -> dict[str, Any]:
 
     base_path = session.active_image_path(name, use_inpaint=True)
     base_img = load_oriented_image(base_path)
+    raw_b64 = req.mask_png_base64.split(",", 1)[-1].strip()
+    if len(raw_b64) > (_MAX_UPLOAD_BYTES * 4) // 3 + 4:
+        raise HTTPException(status_code=413, detail="Mask payload exceeds the 50 MB upload limit.")
     mask = inpaint_service.decode_mask(req.mask_png_base64, base_img.size, state)
 
     result = inpaint_service.run(
@@ -872,8 +888,8 @@ def clear_inpaint(name: str) -> dict[str, Any]:
     _, out_dir = session.require()
     state = session.states.get(name, ImageEditState())
     if state.inpainted_file:
-        cached = out_dir / state.inpainted_file
-        if cached.is_file():
+        cached = resolve_inpaint_path(out_dir, state.inpainted_file)
+        if cached is not None:
             cached.unlink()
         state.inpainted_file = None
         state.exported = False
@@ -1332,8 +1348,9 @@ def get_preview(
     quality: int = Query(85, ge=50, le=95),
 ) -> Response:
     target = session.active_image_path(name, use_inpaint=True)
+    _, out_dir = session.require()
     state = session.states.get(name)
-    data = render_thumbnail_bytes(target, max_size=max_size, state=state, quality=quality)
+    data = render_thumbnail_bytes(target, max_size=max_size, state=state, quality=quality, output_dir=out_dir)
     return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
@@ -1498,8 +1515,9 @@ class _InProcessStudioBackend:
     def get_image_info_and_preview(self, name: str, max_size: int = 1024) -> tuple[dict[str, Any], bytes]:
         meta = get_image_info(name)
         target = session.active_image_path(name, use_inpaint=True)
+        _, out_dir = session.require()
         state = session.states.get(name)
-        jpeg_bytes = render_thumbnail_bytes(target, max_size=max_size, state=state, quality=85)
+        jpeg_bytes = render_thumbnail_bytes(target, max_size=max_size, state=state, quality=85, output_dir=out_dir)
         return meta, jpeg_bytes
 
     def patch_caption(

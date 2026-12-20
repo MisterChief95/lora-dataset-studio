@@ -51,9 +51,14 @@ class InpaintService:
         mask_png_base64: str,
         target_size: tuple[int, int],
         state: ImageEditState,
+        max_bytes: int = 50 * 1024 * 1024,
     ) -> Image.Image:
-        b64 = mask_png_base64.split(",", 1)[1] if "," in mask_png_base64 else mask_png_base64
+        b64 = (mask_png_base64.split(",", 1)[1] if "," in mask_png_base64 else mask_png_base64).strip()
+        if len(b64) > (max_bytes * 4) // 3 + 4:
+            raise ValueError("Mask payload exceeds maximum allowed size.")
         raw = base64.b64decode(b64)
+        if len(raw) > max_bytes:
+            raise ValueError("Mask payload exceeds maximum allowed size.")
         mask = Image.open(io.BytesIO(raw)).convert("L")
 
         # Undo frontend display orientation so mask aligns with native base image pixels
