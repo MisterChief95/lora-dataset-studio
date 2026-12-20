@@ -22,6 +22,8 @@ from starlette.routing import Route
 
 from captioner import CaptionConfig, caption_service, merge_caption
 from image_ops import (
+    ChromaKeySettings,
+    ColorAdjustments,
     CropBox,
     ImageEditState,
     apply_edits,
@@ -216,6 +218,19 @@ class MergeTagsRequest(BaseModel):
     mapping: dict[str, str] = Field(default_factory=dict)
     source_tags: list[str] = Field(default_factory=list)
     target_tag: str = ""
+    names: list[str] | None = None
+
+
+class PatchVisualEffectsRequest(BaseModel):
+    color_adjust: dict[str, Any] | None = None
+    chroma_key: dict[str, Any] | None = None
+    bg_color_adjust: dict[str, Any] | None = None
+    reset_color: bool = False
+    reset_chroma_key: bool = False
+    reset_bg_color: bool = False
+
+
+class BulkVisualEffectsRequest(PatchVisualEffectsRequest):
     names: list[str] | None = None
 
 
@@ -598,16 +613,7 @@ def list_backgrounds() -> dict[str, Any]:
     return {"backgrounds": items}
 
 
-@app.post("/api/backgrounds/upload")
-def upload_background(req: BackgroundUploadRequest) -> dict[str, Any]:
-    _, out_dir = session.require()
-    raw_b64 = req.data_base64.split(",", 1)[-1].strip()
-    if len(raw_b64) > (_MAX_UPLOAD_BYTES * 4) // 3 + 4:
-        raise HTTPException(status_code=413, detail="Background image exceeds the 50 MB upload limit.")
-    try:
-        raw_bytes = base64.b64decode(raw_b64)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid base64 image data: {exc}") from exc
+def _save_background_bytes(out_dir: Path, raw_bytes: bytes, filename: str) -> dict[str, str]:
     if len(raw_bytes) > _MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="Background image exceeds the 50 MB upload limit.")
 
@@ -623,12 +629,25 @@ def upload_background(req: BackgroundUploadRequest) -> dict[str, Any]:
     bg_dir = out_dir / ".bg_cache"
     bg_dir.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha1(raw_bytes).hexdigest()[:10]
-    safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", Path(req.filename).stem).strip("._") or "bg"
-    filename = f"{safe_stem}_{digest}.jpg"
-    dest = bg_dir / filename
+    safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", Path(filename).stem).strip("._") or "bg"
+    saved_name = f"{safe_stem}_{digest}.jpg"
+    dest = bg_dir / saved_name
     rgb.save(dest, format="JPEG", quality=93)
     rel = dest.relative_to(out_dir).as_posix()
-    return {"path": rel, "name": filename}
+    return {"path": rel, "name": saved_name}
+
+
+@app.post("/api/backgrounds/upload")
+def upload_background(req: BackgroundUploadRequest) -> dict[str, Any]:
+    _, out_dir = session.require()
+    raw_b64 = req.data_base64.split(",", 1)[-1].strip()
+    if len(raw_b64) > (_MAX_UPLOAD_BYTES * 4) // 3 + 4:
+        raise HTTPException(status_code=413, detail="Background image exceeds the 50 MB upload limit.")
+    try:
+        raw_bytes = base64.b64decode(raw_b64)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid base64 image data: {exc}") from exc
+    return _save_background_bytes(out_dir, raw_bytes, req.filename)
 
 
 @app.get("/api/backgrounds/file/{rel:path}")
@@ -1260,10 +1279,16 @@ def _caption_tags(caption: str) -> list[str]:
     ]
 
 
-def _image_summary_dict(name: str, path: Path, state: ImageEditState) -> dict[str, Any]:
+def _image_summary_dict(
+    name: str,
+    path: Path,
+    state: ImageEditState,
+    *,
+    include_effects: bool = False,
+) -> dict[str, Any]:
     w, h = get_image_size(path)
     subfolder = name.rsplit("/", 1)[0] if "/" in name else ""
-    return {
+    summary: dict[str, Any] = {
         "name": name,
         "subfolder": subfolder,
         "width": w,
@@ -1272,13 +1297,21 @@ def _image_summary_dict(name: str, path: Path, state: ImageEditState) -> dict[st
         "tags": _caption_tags(state.caption),
         "excluded": state.excluded,
         "exported": state.exported,
+        "exported_file": state.exported_file,
         "export_stem": state.export_stem,
         "has_crop": state.crop is not None,
         "has_inpaint": bool(state.inpainted_file),
+        "has_chroma_key": state.chroma_key.enabled,
+        "has_bg_replacement": state.chroma_key.bg_enabled,
+        "has_color_adjust": not state.color_adjust.is_identity(),
         "rotate90": state.rotate90,
         "flip_h": state.flip_h,
         "flip_v": state.flip_v,
     }
+    if include_effects:
+        summary["chroma_key"] = state.chroma_key.model_dump()
+        summary["color_adjust"] = state.color_adjust.model_dump()
+    return summary
 
 
 @app.get("/api/workspace")
@@ -1338,7 +1371,7 @@ def get_workspace(
 def get_image_info(name: str) -> dict[str, Any]:
     source = session.resolve_source(name)
     state = session.states.get(name, ImageEditState())
-    return _image_summary_dict(name, source, state)
+    return _image_summary_dict(name, source, state, include_effects=True)
 
 
 @app.get("/api/preview/{name:path}")
@@ -1346,11 +1379,19 @@ def get_preview(
     name: str,
     max_size: int = Query(1024, ge=128, le=2048),
     quality: int = Query(85, ge=50, le=95),
+    apply_effects: bool = Query(True),
 ) -> Response:
     target = session.active_image_path(name, use_inpaint=True)
     _, out_dir = session.require()
     state = session.states.get(name)
-    data = render_thumbnail_bytes(target, max_size=max_size, state=state, quality=quality, output_dir=out_dir)
+    data = render_thumbnail_bytes(
+        target,
+        max_size=max_size,
+        state=state,
+        quality=quality,
+        output_dir=out_dir,
+        apply_effects=apply_effects,
+    )
     return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
@@ -1463,6 +1504,99 @@ def merge_tags(req: MergeTagsRequest) -> dict[str, Any]:
     return {"updated_count": updated, "captions": captions}
 
 
+def _apply_visual_effects_patch(
+    state: ImageEditState,
+    req: PatchVisualEffectsRequest,
+    out_dir: Path,
+) -> bool:
+    orig_color = state.color_adjust.model_dump()
+    orig_ck = state.chroma_key.model_dump()
+
+    color_data = ColorAdjustments().model_dump() if req.reset_color else dict(orig_color)
+    if req.color_adjust:
+        color_data.update({k: v for k, v in req.color_adjust.items() if v is not None})
+
+    ck_data = ChromaKeySettings().model_dump() if req.reset_chroma_key else dict(orig_ck)
+    bg_color_data = (
+        ColorAdjustments().model_dump()
+        if (req.reset_chroma_key or req.reset_bg_color)
+        else dict(ck_data.get("bg_color_adjust") or {})
+    )
+    if req.chroma_key:
+        for k, v in req.chroma_key.items():
+            if k == "bg_color_adjust" and isinstance(v, dict):
+                bg_color_data.update({bk: bv for bk, bv in v.items() if bv is not None})
+            elif v is not None or k == "bg_image":
+                ck_data[k] = v
+    if req.bg_color_adjust:
+        bg_color_data.update({k: v for k, v in req.bg_color_adjust.items() if v is not None})
+    ck_data["bg_color_adjust"] = bg_color_data
+
+    try:
+        new_color = ColorAdjustments.model_validate(color_data)
+        new_ck = ChromaKeySettings.model_validate(ck_data)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid visual effects parameters: {exc}") from exc
+
+    if new_ck.bg_image:
+        bg_root = (out_dir / ".bg_cache").resolve()
+        bg_target = (out_dir / new_ck.bg_image).resolve()
+        if not bg_target.is_relative_to(bg_root) or not bg_target.is_file():
+            raise HTTPException(
+                status_code=400,
+                detail=f"Background image not found in .bg_cache: {new_ck.bg_image}",
+            )
+
+    changed = new_color.model_dump() != orig_color or new_ck.model_dump() != orig_ck
+    state.color_adjust = new_color
+    state.chroma_key = new_ck
+    if changed:
+        state.exported = False
+    return changed
+
+
+@app.patch("/api/effects/{name:path}")
+def patch_visual_effects(name: str, req: PatchVisualEffectsRequest) -> dict[str, Any]:
+    session.resolve_source(name)
+    _, out_dir = session.require()
+    state = session.states.get(name, ImageEditState())
+    _apply_visual_effects_patch(state, req, out_dir)
+    session.states[name] = state
+    session.persist()
+    return {
+        "name": name,
+        "color_adjust": state.color_adjust.model_dump(),
+        "chroma_key": state.chroma_key.model_dump(),
+    }
+
+
+@app.post("/api/effects/bulk")
+def bulk_update_visual_effects(req: BulkVisualEffectsRequest) -> dict[str, Any]:
+    ws, out_dir = session.require()
+    ws_root = ws.resolve()
+    paths = list_images(ws, exclude_dir=out_dir)
+    allowed = set(req.names) if req.names else None
+    updated = 0
+    updated_names: list[str] = []
+
+    for path in paths:
+        rel = path.relative_to(ws_root).as_posix()
+        if allowed is not None and rel not in allowed:
+            continue
+        state = session.states.get(rel, ImageEditState())
+        if allowed is None and state.excluded:
+            continue
+        changed = _apply_visual_effects_patch(state, req, out_dir)
+        session.states[rel] = state
+        if changed:
+            updated += 1
+            updated_names.append(rel)
+
+    if updated > 0:
+        session.persist()
+    return {"updated_count": updated, "updated_images": updated_names}
+
+
 class _InProcessStudioBackend:
     """In-process adapter so mounted /mcp shares FastAPI's live WorkspaceSession."""
 
@@ -1512,13 +1646,98 @@ class _InProcessStudioBackend:
             include_images=include_images,
         )
 
-    def get_image_info_and_preview(self, name: str, max_size: int = 1024) -> tuple[dict[str, Any], bytes]:
+    def get_image_info_and_preview(
+        self,
+        name: str,
+        max_size: int = 1024,
+        apply_effects: bool = True,
+    ) -> tuple[dict[str, Any], bytes]:
         meta = get_image_info(name)
         target = session.active_image_path(name, use_inpaint=True)
         _, out_dir = session.require()
         state = session.states.get(name)
-        jpeg_bytes = render_thumbnail_bytes(target, max_size=max_size, state=state, quality=85, output_dir=out_dir)
+        jpeg_bytes = render_thumbnail_bytes(
+            target,
+            max_size=max_size,
+            state=state,
+            quality=85,
+            output_dir=out_dir,
+            apply_effects=apply_effects,
+        )
         return meta, jpeg_bytes
+
+    def list_backgrounds(self) -> dict[str, Any]:
+        return list_backgrounds()
+
+    def add_background_from_file(self, file_path: str) -> dict[str, Any]:
+        _, out_dir = session.require()
+        p = Path(file_path).expanduser().resolve()
+        if not p.is_file():
+            raise HTTPException(status_code=404, detail=f"Background file not found: {p}")
+        if p.stat().st_size > _MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Background image exceeds the 50 MB upload limit.")
+        return _save_background_bytes(out_dir, p.read_bytes(), p.name)
+
+    def patch_visual_effects(
+        self,
+        name: str,
+        *,
+        color_adjust: dict[str, Any] | None = None,
+        chroma_key: dict[str, Any] | None = None,
+        bg_color_adjust: dict[str, Any] | None = None,
+        reset_color: bool = False,
+        reset_chroma_key: bool = False,
+        reset_bg_color: bool = False,
+    ) -> dict[str, Any]:
+        return patch_visual_effects(
+            name,
+            PatchVisualEffectsRequest(
+                color_adjust=color_adjust,
+                chroma_key=chroma_key,
+                bg_color_adjust=bg_color_adjust,
+                reset_color=reset_color,
+                reset_chroma_key=reset_chroma_key,
+                reset_bg_color=reset_bg_color,
+            ),
+        )
+
+    def bulk_update_visual_effects(
+        self,
+        *,
+        names: list[str] | None = None,
+        color_adjust: dict[str, Any] | None = None,
+        chroma_key: dict[str, Any] | None = None,
+        bg_color_adjust: dict[str, Any] | None = None,
+        reset_color: bool = False,
+        reset_chroma_key: bool = False,
+        reset_bg_color: bool = False,
+    ) -> dict[str, Any]:
+        return bulk_update_visual_effects(
+            BulkVisualEffectsRequest(
+                names=names,
+                color_adjust=color_adjust,
+                chroma_key=chroma_key,
+                bg_color_adjust=bg_color_adjust,
+                reset_color=reset_color,
+                reset_chroma_key=reset_chroma_key,
+                reset_bg_color=reset_bg_color,
+            )
+        )
+
+    def export_images(
+        self,
+        *,
+        names: list[str] | None = None,
+        auto_rename: bool = False,
+        rename_prefix: str = "",
+    ) -> dict[str, Any]:
+        return export_all(
+            BatchExportRequest(
+                names=names,
+                auto_rename=auto_rename,
+                rename_prefix=rename_prefix,
+            )
+        )
 
     def patch_caption(
         self,

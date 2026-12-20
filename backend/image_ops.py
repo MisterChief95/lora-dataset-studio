@@ -481,10 +481,12 @@ def render_thumbnail_bytes(
     state: ImageEditState | None = None,
     quality: int = 82,
     output_dir: Path | None = None,
+    apply_effects: bool = True,
 ) -> bytes:
     img = load_oriented_image(path)
     if state is not None:
-        img = apply_visual_effects(img, state, output_dir=output_dir)
+        if apply_effects:
+            img = apply_visual_effects(img, state, output_dir=output_dir)
         img = apply_orientation(img, state)
         if state.crop is not None:
             eff_w, eff_h = img.size
