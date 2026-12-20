@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+from pathlib import Path
 from typing import Any, Literal, Protocol
 from urllib.parse import quote
 
@@ -32,7 +33,43 @@ class StudioBackend(Protocol):
         limit: int = 200,
         include_images: bool = True,
     ) -> dict[str, Any]: ...
-    def get_image_info_and_preview(self, name: str, max_size: int = 1024) -> tuple[dict[str, Any], bytes]: ...
+    def get_image_info_and_preview(
+        self,
+        name: str,
+        max_size: int = 1024,
+        apply_effects: bool = True,
+    ) -> tuple[dict[str, Any], bytes]: ...
+    def list_backgrounds(self) -> dict[str, Any]: ...
+    def add_background_from_file(self, file_path: str) -> dict[str, Any]: ...
+    def patch_visual_effects(
+        self,
+        name: str,
+        *,
+        color_adjust: dict[str, Any] | None = None,
+        chroma_key: dict[str, Any] | None = None,
+        bg_color_adjust: dict[str, Any] | None = None,
+        reset_color: bool = False,
+        reset_chroma_key: bool = False,
+        reset_bg_color: bool = False,
+    ) -> dict[str, Any]: ...
+    def bulk_update_visual_effects(
+        self,
+        *,
+        names: list[str] | None = None,
+        color_adjust: dict[str, Any] | None = None,
+        chroma_key: dict[str, Any] | None = None,
+        bg_color_adjust: dict[str, Any] | None = None,
+        reset_color: bool = False,
+        reset_chroma_key: bool = False,
+        reset_bg_color: bool = False,
+    ) -> dict[str, Any]: ...
+    def export_images(
+        self,
+        *,
+        names: list[str] | None = None,
+        auto_rename: bool = False,
+        rename_prefix: str = "",
+    ) -> dict[str, Any]: ...
     def patch_caption(
         self,
         name: str,
@@ -140,11 +177,91 @@ class HttpStudioBackend:
             },
         ).json()
 
-    def get_image_info_and_preview(self, name: str, max_size: int = 1024) -> tuple[dict[str, Any], bytes]:
+    def get_image_info_and_preview(
+        self,
+        name: str,
+        max_size: int = 1024,
+        apply_effects: bool = True,
+    ) -> tuple[dict[str, Any], bytes]:
         encoded = _encode_rel_path(name)
         meta = self._request("GET", f"/api/image-info/{encoded}").json()
-        img_bytes = self._request("GET", f"/api/preview/{encoded}", params={"max_size": max_size}).content
+        img_bytes = self._request(
+            "GET",
+            f"/api/preview/{encoded}",
+            params={"max_size": max_size, "apply_effects": apply_effects},
+        ).content
         return meta, img_bytes
+
+    def list_backgrounds(self) -> dict[str, Any]:
+        return self._request("GET", "/api/backgrounds").json()
+
+    def add_background_from_file(self, file_path: str) -> dict[str, Any]:
+        p = Path(file_path).expanduser().resolve()
+        if not p.is_file():
+            raise RuntimeError(f"Background file not found: {p}")
+        data_b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+        return self._request(
+            "POST",
+            "/api/backgrounds/upload",
+            json={"filename": p.name, "data_base64": data_b64},
+        ).json()
+
+    def patch_visual_effects(
+        self,
+        name: str,
+        *,
+        color_adjust: dict[str, Any] | None = None,
+        chroma_key: dict[str, Any] | None = None,
+        bg_color_adjust: dict[str, Any] | None = None,
+        reset_color: bool = False,
+        reset_chroma_key: bool = False,
+        reset_bg_color: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "color_adjust": color_adjust,
+            "chroma_key": chroma_key,
+            "bg_color_adjust": bg_color_adjust,
+            "reset_color": reset_color,
+            "reset_chroma_key": reset_chroma_key,
+            "reset_bg_color": reset_bg_color,
+        }
+        return self._request("PATCH", f"/api/effects/{_encode_rel_path(name)}", json=payload).json()
+
+    def bulk_update_visual_effects(
+        self,
+        *,
+        names: list[str] | None = None,
+        color_adjust: dict[str, Any] | None = None,
+        chroma_key: dict[str, Any] | None = None,
+        bg_color_adjust: dict[str, Any] | None = None,
+        reset_color: bool = False,
+        reset_chroma_key: bool = False,
+        reset_bg_color: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "names": names,
+            "color_adjust": color_adjust,
+            "chroma_key": chroma_key,
+            "bg_color_adjust": bg_color_adjust,
+            "reset_color": reset_color,
+            "reset_chroma_key": reset_chroma_key,
+            "reset_bg_color": reset_bg_color,
+        }
+        return self._request("POST", "/api/effects/bulk", json=payload).json()
+
+    def export_images(
+        self,
+        *,
+        names: list[str] | None = None,
+        auto_rename: bool = False,
+        rename_prefix: str = "",
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "names": names,
+            "auto_rename": auto_rename,
+            "rename_prefix": rename_prefix,
+        }
+        return self._request("POST", "/api/export-all", json=payload).json()
 
     def patch_caption(
         self,
@@ -190,9 +307,10 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
         name="lora-dataset-studio",
         title="LoRA Dataset Studio",
         instructions=(
-            "Inspect LoRA training dataset images visually alongside their captions/tags, "
-            "audit tag consistency across the dataset, and safely edit, merge, or remove tags "
-            "without modifying source images or image crop/inpaint edits."
+            "Inspect LoRA training dataset images visually alongside their captions/tags and visual effect settings, "
+            "audit tag consistency across the dataset, safely edit/merge/remove tags, adjust non-destructive "
+            "relighting/color grading, chroma-keying, and background replacement (solid color, transparent, or "
+            "reusable background images), and export processed images to output/export/ without modifying source files."
         ),
     )
 
@@ -241,10 +359,21 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
         )
 
     @mcp.tool()
-    def inspect_image(name: str, max_size: int = 1024) -> list[TextContent | ImageContent]:
-        """View the edited image (crop, rotation, and inpaints applied) alongside its current caption and metadata."""
+    def inspect_image(
+        name: str,
+        max_size: int = 1024,
+        apply_effects: bool = True,
+    ) -> list[TextContent | ImageContent]:
+        """View an image alongside its caption, metadata, and current color/chroma-key settings.
+
+        Set apply_effects=False to view the raw un-keyed/un-graded image for comparison.
+        """
         clamped = max(128, min(2048, max_size))
-        meta, jpeg_bytes = backend.get_image_info_and_preview(name, max_size=clamped)
+        meta, jpeg_bytes = backend.get_image_info_and_preview(
+            name,
+            max_size=clamped,
+            apply_effects=apply_effects,
+        )
         return [
             TextContent(type="text", text=json.dumps(meta, indent=2)),
             ImageContent(
@@ -253,6 +382,85 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
                 mimeType="image/jpeg",
             ),
         ]
+
+    @mcp.tool()
+    def list_backgrounds() -> dict[str, Any]:
+        """List reusable replacement background images stored in the project's .bg_cache/ folder."""
+        return backend.list_backgrounds()
+
+    @mcp.tool()
+    def add_background_from_file(file_path: str) -> dict[str, Any]:
+        """Import a local image file into the project's .bg_cache/ library and return its bg_image path."""
+        return backend.add_background_from_file(file_path)
+
+    @mcp.tool()
+    def update_visual_effects(
+        name: str,
+        color_adjust: dict[str, Any] | None = None,
+        chroma_key: dict[str, Any] | None = None,
+        bg_color_adjust: dict[str, Any] | None = None,
+        reset_color: bool = False,
+        reset_chroma_key: bool = False,
+        reset_bg_color: bool = False,
+    ) -> dict[str, Any]:
+        """Non-destructively update relighting/color grading, chroma-keying, and background replacement for one image.
+
+        Preserves caption, crop, orientation, and inpaint edits. Pass partial dicts for fields to change:
+        - color_adjust: exposure (-2..2), contrast/saturation/temperature/tint/highlights/midtones/shadows (-1..1),
+          gamma (0.2..3.0), apply_to ('all' | 'foreground').
+        - chroma_key: enabled (bool), key_color ('#rrggbb'), similarity/smoothness/despill (0..1),
+          bg_enabled (bool), bg_mode ('color' | 'image' | 'transparent'), bg_color ('#rrggbb'),
+          bg_image ('.bg_cache/...' from list_backgrounds/add_background_from_file, or null),
+          bg_blur (0..50), bg_fit ('cover' | 'contain' | 'stretch'), bg_scale (0.1..5.0),
+          bg_offset_x/bg_offset_y (-1..1), bg_rotate (-180..180).
+        - bg_color_adjust: independent color grading dict applied only to the replacement background image.
+        """
+        return backend.patch_visual_effects(
+            name,
+            color_adjust=color_adjust,
+            chroma_key=chroma_key,
+            bg_color_adjust=bg_color_adjust,
+            reset_color=reset_color,
+            reset_chroma_key=reset_chroma_key,
+            reset_bg_color=reset_bg_color,
+        )
+
+    @mcp.tool()
+    def bulk_update_visual_effects(
+        names: list[str] | None = None,
+        color_adjust: dict[str, Any] | None = None,
+        chroma_key: dict[str, Any] | None = None,
+        bg_color_adjust: dict[str, Any] | None = None,
+        reset_color: bool = False,
+        reset_chroma_key: bool = False,
+        reset_bg_color: bool = False,
+    ) -> dict[str, Any]:
+        """Apply relighting/color grading, chroma-key, or background replacement settings across active images (or specific names).
+
+        Uses the same partial-dict schema as update_visual_effects without touching captions, crops, or inpaints.
+        """
+        return backend.bulk_update_visual_effects(
+            names=names,
+            color_adjust=color_adjust,
+            chroma_key=chroma_key,
+            bg_color_adjust=bg_color_adjust,
+            reset_color=reset_color,
+            reset_chroma_key=reset_chroma_key,
+            reset_bg_color=reset_bg_color,
+        )
+
+    @mcp.tool()
+    def export_images(
+        names: list[str] | None = None,
+        auto_rename: bool = False,
+        rename_prefix: str = "",
+    ) -> dict[str, Any]:
+        """Export active images (or specific names) and their sidecar .txt captions into output/export/."""
+        return backend.export_images(
+            names=names,
+            auto_rename=auto_rename,
+            rename_prefix=rename_prefix,
+        )
 
     @mcp.tool()
     def update_image_caption(

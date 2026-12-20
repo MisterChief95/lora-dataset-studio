@@ -1107,6 +1107,217 @@ def test_security_hardening(tmp_path: Path, monkeypatch):
     assert pb > 180 and pg < 80
 
 
+def test_mcp_visual_effects_backgrounds_and_export(tmp_path: Path, monkeypatch):
+    import json as _json
+
+    import settings_store
+    from mcp_server import HttpStudioBackend
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "mcp_fx_ds"
+    src_dir.mkdir()
+    # Green-screen image with red center subject + a second active image + an excluded image
+    gs = Image.new("RGB", (200, 200), (0, 255, 0))
+    for x in range(70, 130):
+        for y in range(70, 130):
+            gs.putpixel((x, y), (200, 40, 40))
+    gs.save(src_dir / "hero.png", format="PNG")
+    _make_image(src_dir / "second.png", (200, 200), color=(0, 255, 0))
+    _make_image(src_dir / "skip.png", (200, 200), color=(0, 255, 0))
+
+    bg_src = tmp_path / "studio_blue.png"
+    Image.new("RGB", (200, 200), (20, 50, 230)).save(bg_src, format="PNG")
+
+    mcp_headers = {
+        "Accept": "application/json, text/event-stream",
+        "Host": "127.0.0.1:8000",
+    }
+
+    with TestClient(app) as tc:
+        r_list = tc.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            headers=mcp_headers,
+        )
+        assert r_list.status_code == 200
+        tool_names = {t["name"] for t in r_list.json()["result"]["tools"]}
+        assert {
+            "list_backgrounds",
+            "add_background_from_file",
+            "update_visual_effects",
+            "bulk_update_visual_effects",
+            "export_images",
+        }.issubset(tool_names)
+
+        # Open workspace and seed caption/rotation + excluded flag
+        assert tc.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "open_workspace", "arguments": {"workspace_dir": str(src_dir)}},
+            },
+            headers=mcp_headers,
+        ).status_code == 200
+
+        assert tc.put(
+            "/api/state/hero.png",
+            json=ImageEditState(rotate90=90, caption="1girl, studio", target_mp=None).model_dump(),
+        ).status_code == 200
+        assert tc.put(
+            "/api/state/skip.png",
+            json=ImageEditState(excluded=True, target_mp=None).model_dump(),
+        ).status_code == 200
+
+        # Import a background file via MCP and list backgrounds
+        r_add_bg = tc.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "add_background_from_file", "arguments": {"file_path": str(bg_src)}},
+            },
+            headers=mcp_headers,
+        )
+        assert r_add_bg.status_code == 200
+        bg_info = _json.loads(r_add_bg.json()["result"]["content"][0]["text"])
+        bg_rel = bg_info["path"]
+        assert bg_rel.startswith(".bg_cache/")
+
+        r_bgs = tc.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "list_backgrounds", "arguments": {}}},
+            headers=mcp_headers,
+        )
+        assert any(b["path"] == bg_rel for b in _json.loads(r_bgs.json()["result"]["content"][0]["text"])["backgrounds"])
+
+        # Update visual effects (chroma key + image BG + relighting + bg_color_adjust)
+        r_fx = tc.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "update_visual_effects",
+                    "arguments": {
+                        "name": "hero.png",
+                        "color_adjust": {"exposure": 0.4, "midtones": 0.2, "apply_to": "foreground"},
+                        "chroma_key": {
+                            "enabled": True,
+                            "key_color": "#00ff00",
+                            "bg_enabled": True,
+                            "bg_mode": "image",
+                            "bg_image": bg_rel,
+                            "bg_scale": 1.2,
+                            "bg_blur": 1.5,
+                        },
+                        "bg_color_adjust": {"temperature": -0.1},
+                    },
+                },
+            },
+            headers=mcp_headers,
+        )
+        assert r_fx.status_code == 200
+        assert r_fx.json()["result"]["isError"] is False
+
+        # Inspect with apply_effects=True -> corner is blue, metadata has full effects & untouched caption/rotate90
+        r_insp_eff = tc.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "inspect_image", "arguments": {"name": "hero.png", "max_size": 200, "apply_effects": True}},
+            },
+            headers=mcp_headers,
+        )
+        blocks_eff = r_insp_eff.json()["result"]["content"]
+        meta_eff = _json.loads(blocks_eff[0]["text"])
+        assert meta_eff["caption"] == "1girl, studio"
+        assert meta_eff["rotate90"] == 90
+        assert meta_eff["has_chroma_key"] is True
+        assert meta_eff["has_bg_replacement"] is True
+        assert meta_eff["has_color_adjust"] is True
+        assert meta_eff["chroma_key"]["bg_image"] == bg_rel
+        assert meta_eff["chroma_key"]["bg_color_adjust"]["temperature"] == -0.1
+        assert meta_eff["color_adjust"]["midtones"] == 0.2
+        img_eff = Image.open(io.BytesIO(base64.b64decode(blocks_eff[1]["data"]))).convert("RGB")
+        er, eg, eb = img_eff.getpixel((10, 10))
+        assert eb > 160 and eg < 100
+
+        # Inspect with apply_effects=False -> corner is original green
+        r_insp_raw = tc.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": "inspect_image", "arguments": {"name": "hero.png", "max_size": 200, "apply_effects": False}},
+            },
+            headers=mcp_headers,
+        )
+        blocks_raw = r_insp_raw.json()["result"]["content"]
+        img_raw = Image.open(io.BytesIO(base64.b64decode(blocks_raw[1]["data"]))).convert("RGB")
+        rr, rg, rb = img_raw.getpixel((10, 10))
+        assert rg > 180 and rb < 80
+
+        # Bulk update visual effects applies to active images only (not excluded skip.png)
+        r_bulk = tc.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "bulk_update_visual_effects",
+                    "arguments": {"chroma_key": {"enabled": True, "bg_enabled": True, "bg_mode": "color", "bg_color": "#ffffff"}},
+                },
+            },
+            headers=mcp_headers,
+        )
+        bulk_data = _json.loads(r_bulk.json()["result"]["content"][0]["text"])
+        assert bulk_data["updated_count"] == 2
+        assert "skip.png" not in bulk_data["updated_images"]
+
+        # Export via MCP
+        r_exp = tc.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {"name": "export_images", "arguments": {"names": ["hero.png"]}},
+            },
+            headers=mcp_headers,
+        )
+        exp_data = _json.loads(r_exp.json()["result"]["content"][0]["text"])
+        assert exp_data["exported_count"] == 1
+        assert (src_dir / "output" / "export" / "hero.png").is_file()
+
+        # REST validation guards: path traversal in bg_image -> 400; out-of-range exposure -> 422
+        bad_bg = tc.patch("/api/effects/hero.png", json={"chroma_key": {"bg_image": "../../studio_blue.png"}})
+        assert bad_bg.status_code == 400
+        bad_val = tc.patch("/api/effects/hero.png", json={"color_adjust": {"exposure": 99.0}})
+        assert bad_val.status_code == 422
+
+        # Stdio HttpStudioBackend bridge round-trip
+        bridge = HttpStudioBackend(base_url="http://testserver")
+        monkeypatch.setattr(bridge, "_request", lambda method, path, **kw: tc.request(method, path, **kw))
+        assert len(bridge.list_backgrounds()["backgrounds"]) >= 1
+        added = bridge.add_background_from_file(str(bg_src))
+        assert added["path"].startswith(".bg_cache/")
+        patched = bridge.patch_visual_effects("second.png", color_adjust={"temperature": 0.25})
+        assert patched["color_adjust"]["temperature"] == 0.25
+        bulk_res = bridge.bulk_update_visual_effects(names=["second.png"], reset_color=True)
+        assert bulk_res["updated_count"] == 1
+        exp_res = bridge.export_images(names=["second.png"])
+        assert exp_res["exported_count"] == 1
+
+
+
 
 
 
