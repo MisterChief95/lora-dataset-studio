@@ -927,6 +927,18 @@ def test_chroma_key_color_adjust_and_background_upload(tmp_path: Path, monkeypat
     assert key_only_out.mode == "RGBA"
     assert key_only_out.getpixel((5, 5))[3] == 0
 
+    # Verify midtones adjustment lifts mid-gray strongly while leaving black/white anchored
+    ramp = Image.new("RGB", (3, 1))
+    ramp.putpixel((0, 0), (0, 0, 0))
+    ramp.putpixel((1, 0), (128, 128, 128))
+    ramp.putpixel((2, 0), (255, 255, 255))
+    mid_out = apply_visual_effects(
+        ramp, ImageEditState(color_adjust=ColorAdjustments(midtones=0.5), target_mp=None)
+    )
+    assert mid_out.getpixel((0, 0)) == (0, 0, 0)
+    assert mid_out.getpixel((2, 0)) == (255, 255, 255)
+    assert mid_out.getpixel((1, 0))[0] > 165
+
     # Delete background
     del_res = client.delete(f"/api/backgrounds/file/{bg_rel}")
     assert del_res.status_code == 200

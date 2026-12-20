@@ -8,6 +8,7 @@ import {
   Hand,
   Image as ImageIcon,
   LayoutGrid,
+  Move,
   Paintbrush,
   Palette,
   Settings,
@@ -21,7 +22,11 @@ import { BulkTagsView } from './components/BulkTagsView';
 import { BulkTransformView } from './components/BulkTransformView';
 import { CaptionPanel } from './components/CaptionPanel';
 import { ColorPanel } from './components/ColorPanel';
-import { EditorCanvas, type EditorCanvasHandle } from './components/EditorCanvas';
+import {
+  EditorCanvas,
+  screenDeltaToBgOffsetDelta,
+  type EditorCanvasHandle,
+} from './components/EditorCanvas';
 import { GalleryLanding } from './components/GalleryLanding';
 import { GallerySidebar } from './components/GallerySidebar';
 import { InlineExportName } from './components/InlineExportName';
@@ -37,6 +42,7 @@ import {
   type BulkTagAction,
   type BulkTransformRequest,
   type CaptionRequest,
+  type ChromaKeySettings,
   type EditorTool,
   type HealthInfo,
   type ImageEditState,
@@ -224,20 +230,29 @@ export default function App() {
     [images, selectedName],
   );
   const selectedImage = selectedIndex >= 0 ? images[selectedIndex] : null;
+  const bgImageActive = Boolean(
+    selectedImage?.state.chroma_key?.bg_enabled &&
+      selectedImage.state.chroma_key.bg_mode === 'image',
+  );
 
   // Clear mask strokes and original preview toggle when switching images
   useEffect(() => {
     setStrokes([]);
     setShowOriginalPreview(false);
-    if (tool === 'eyedropper') setTool('crop');
+    if (tool === 'eyedropper' || tool === 'bg-adjust') setTool('crop');
   }, [selectedName]);
+
+  // Fall back from bg-adjust if the active image no longer has a replacement background image
+  useEffect(() => {
+    if (tool === 'bg-adjust' && !bgImageActive) setTool('pan');
+  }, [tool, bgImageActive]);
 
   // Sync canvas tool with active tab
   const selectTab = (tab: RightTab) => {
     setRightTab(tab);
     if (tab === 'inpaint') setTool('mask');
     else if (tab === 'transform') setTool('crop');
-    else if (tool === 'mask' || tool === 'eyedropper') setTool('pan');
+    else if (tool === 'mask' || tool === 'eyedropper' || tool === 'bg-adjust') setTool('pan');
   };
 
   const refreshBackgrounds = useCallback(async () => {
@@ -485,18 +500,65 @@ export default function App() {
     [images, selectedIndex],
   );
 
-  // Global keyboard shortcuts (ArrowLeft / ArrowRight when in Editor view and not typing in an input)
+  const handleBgTransformChange = useCallback(
+    (
+      patch: Partial<
+        Pick<ChromaKeySettings, 'bg_scale' | 'bg_offset_x' | 'bg_offset_y' | 'bg_rotate'>
+      >,
+    ) => {
+      if (!selectedImage) return;
+      const prevCk = { ...DEFAULT_CHROMA_KEY, ...(selectedImage.state.chroma_key ?? {}) };
+      updateSelectedState({ chroma_key: { ...prevCk, ...patch } }, false);
+    },
+    [selectedImage, updateSelectedState],
+  );
+
+  // Global keyboard shortcuts (arrows navigate images, or nudge BG when bg-adjust is active)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (view !== 'editor') return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (
+        tool === 'bg-adjust' &&
+        bgImageActive &&
+        selectedImage &&
+        (e.key === 'ArrowLeft' ||
+          e.key === 'ArrowRight' ||
+          e.key === 'ArrowUp' ||
+          e.key === 'ArrowDown')
+      ) {
+        e.preventDefault();
+        const stepFrac = e.ctrlKey ? 0.001 : e.shiftKey ? 0.02 : 0.005;
+        const swapped =
+          selectedImage.state.rotate90 === 90 || selectedImage.state.rotate90 === 270;
+        const effW = swapped ? selectedImage.height : selectedImage.width;
+        const effH = swapped ? selectedImage.width : selectedImage.height;
+        const sx = e.key === 'ArrowLeft' ? -stepFrac * effW : e.key === 'ArrowRight' ? stepFrac * effW : 0;
+        const sy = e.key === 'ArrowUp' ? -stepFrac * effH : e.key === 'ArrowDown' ? stepFrac * effH : 0;
+        const { dOffsetX, dOffsetY } = screenDeltaToBgOffsetDelta(
+          sx,
+          sy,
+          selectedImage.width,
+          selectedImage.height,
+          selectedImage.state,
+        );
+        const prevCk = { ...DEFAULT_CHROMA_KEY, ...(selectedImage.state.chroma_key ?? {}) };
+        const clamp = (v: number) => Math.round(Math.max(-1, Math.min(1, v)) * 1000) / 1000;
+        handleBgTransformChange({
+          bg_offset_x: clamp((prevCk.bg_offset_x ?? 0) + dOffsetX),
+          bg_offset_y: clamp((prevCk.bg_offset_y ?? 0) + dOffsetY),
+        });
+        return;
+      }
+
       if (e.key === 'ArrowLeft') navigate(-1);
       else if (e.key === 'ArrowRight') navigate(1);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [navigate, view]);
+  }, [navigate, view, tool, bgImageActive, selectedImage, handleBgTransformChange]);
 
   const handleExportSingle = async () => {
     if (!selectedImage) return;
@@ -842,26 +904,6 @@ export default function App() {
     }
   };
 
-  const handleCopyTransformsToAll = async () => {
-    if (!selectedImage) return;
-    const s = selectedImage.state;
-    await handleBulkTransform({
-      set_rotate90: s.rotate90,
-      flip_h: s.flip_h,
-      flip_v: s.flip_v,
-      straighten: s.straighten,
-      clear_crop: s.crop === null,
-      copy_crop: s.crop,
-      apply_target_mp: true,
-      target_mp: s.target_mp,
-      round_to: s.round_to,
-      upscaler: s.upscaler,
-      upscale_preset: s.upscale_preset,
-      upscale_model_path: s.upscale_model_path,
-      output_format: s.output_format,
-    });
-  };
-
   const handleSaveSettings = async (next: AppSettings) => {
     try {
       const saved = await api.saveSettings(next);
@@ -1152,6 +1194,22 @@ export default function App() {
               >
                 <Paintbrush className="w-3.5 h-3.5" /> Mask Brush
               </button>
+              {bgImageActive && (
+                <button
+                  onClick={() => {
+                    setTool(tool === 'bg-adjust' ? 'pan' : 'bg-adjust');
+                    setRightTab('color');
+                  }}
+                  title="Adjust background placement on canvas (Drag: pan, Scroll: scale, Ctrl: fine, Alt: rotate, Arrows: nudge)"
+                  className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium ${
+                    tool === 'bg-adjust'
+                      ? 'bg-emerald-600 text-white'
+                      : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800'
+                  }`}
+                >
+                  <Move className="w-3.5 h-3.5" /> Move BG
+                </button>
+              )}
             </div>
 
             {selectedImage && (
@@ -1217,6 +1275,7 @@ export default function App() {
               onStrokesChange={setStrokes}
               onCropChange={(crop) => updateSelectedState({ crop })}
               onPickColor={handlePickColor}
+              onBgTransformChange={handleBgTransformChange}
             />
           ) : (
             <div className="flex-1 flex flex-col items-center justify-center text-zinc-500 gap-3 p-6 text-center">
@@ -1274,7 +1333,6 @@ export default function App() {
                 onUndo={handleUndo}
                 canUndo={(undoStack[selectedImage.name]?.length ?? 0) > 0}
                 onReset={handleResetEdits}
-                onCopyToAll={handleCopyTransformsToAll}
                 onExportSingle={handleExportSingle}
                 onExportAll={handleExportAll}
                 exportAutoRename={exportAutoRename}
@@ -1288,6 +1346,8 @@ export default function App() {
                 backgrounds={backgrounds}
                 eyedropperActive={tool === 'eyedropper'}
                 onToggleEyedropper={() => setTool(tool === 'eyedropper' ? 'pan' : 'eyedropper')}
+                bgAdjustActive={tool === 'bg-adjust'}
+                onToggleBgAdjust={() => setTool(tool === 'bg-adjust' ? 'pan' : 'bg-adjust')}
                 showOriginalPreview={showOriginalPreview}
                 onToggleOriginalPreview={setShowOriginalPreview}
                 onChange={(patch) => updateSelectedState(patch)}

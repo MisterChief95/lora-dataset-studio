@@ -35,6 +35,7 @@ export interface ColorAdjustments {
   temperature: number;
   tint: number;
   highlights: number;
+  midtones: number;
   shadows: number;
   apply_to: 'all' | 'foreground';
 }
@@ -52,6 +53,7 @@ export const DEFAULT_COLOR_ADJUST: ColorAdjustments = {
   temperature: 0,
   tint: 0,
   highlights: 0,
+  midtones: 0,
   shadows: 0,
   apply_to: 'all',
 };
@@ -135,7 +137,7 @@ export interface HealthInfo {
   loaded_models: string[];
 }
 
-export type EditorTool = 'crop' | 'mask' | 'pan' | 'eyedropper';
+export type EditorTool = 'crop' | 'mask' | 'pan' | 'eyedropper' | 'bg-adjust';
 export type RightTab = 'transform' | 'color' | 'inpaint' | 'caption';
 export type AppView = 'gallery' | 'editor' | 'bulk-transform' | 'bulk-tags' | 'settings';
 

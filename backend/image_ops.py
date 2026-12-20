@@ -29,6 +29,7 @@ class ColorAdjustments(BaseModel):
     temperature: float = Field(0.0, ge=-1.0, le=1.0)
     tint: float = Field(0.0, ge=-1.0, le=1.0)
     highlights: float = Field(0.0, ge=-1.0, le=1.0)
+    midtones: float = Field(0.0, ge=-1.0, le=1.0)
     shadows: float = Field(0.0, ge=-1.0, le=1.0)
     apply_to: Literal["all", "foreground"] = "all"
 
@@ -41,6 +42,7 @@ class ColorAdjustments(BaseModel):
             and abs(self.temperature) < 1e-4
             and abs(self.tint) < 1e-4
             and abs(self.highlights) < 1e-4
+            and abs(self.midtones) < 1e-4
             and abs(self.shadows) < 1e-4
         )
 
@@ -265,12 +267,15 @@ def _apply_color_adjust_rgb_array(rgb: np.ndarray, adj: ColorAdjustments) -> np.
     if abs(adj.exposure) > 1e-4:
         out *= float(2.0 ** adj.exposure)
 
-    # 2. Shadows & Highlights (luma-weighted smooth lift/pull)
-    if abs(adj.shadows) > 1e-4 or abs(adj.highlights) > 1e-4:
+    # 2. Shadows, Midtones & Highlights (luma-weighted smooth lift/pull)
+    if abs(adj.shadows) > 1e-4 or abs(adj.midtones) > 1e-4 or abs(adj.highlights) > 1e-4:
         luma = np.clip(0.2126 * out[..., 0] + 0.7152 * out[..., 1] + 0.0722 * out[..., 2], 0.0, 1.0)
         if abs(adj.shadows) > 1e-4:
             shadow_w = (1.0 - luma) ** 2
             out += (adj.shadows * 0.35) * shadow_w[..., None]
+        if abs(adj.midtones) > 1e-4:
+            mid_w = 4.0 * luma * (1.0 - luma)
+            out += (adj.midtones * 0.35) * mid_w[..., None]
         if abs(adj.highlights) > 1e-4:
             high_w = luma ** 2
             out += (adj.highlights * 0.35) * high_w[..., None]
