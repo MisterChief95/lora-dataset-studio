@@ -4,12 +4,20 @@ import base64
 import json
 import os
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import Annotated, Any, Literal, Protocol, TypedDict
 from urllib.parse import quote
 
 import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ImageContent, TextContent
+from pydantic import Field
+
+
+class CropInput(TypedDict):
+    x: float
+    y: float
+    width: float
+    height: float
 
 
 class StudioBackend(Protocol):
@@ -62,6 +70,18 @@ class StudioBackend(Protocol):
         reset_color: bool = False,
         reset_chroma_key: bool = False,
         reset_bg_color: bool = False,
+    ) -> dict[str, Any]: ...
+    def patch_transform(
+        self,
+        name: str,
+        *,
+        crop: dict[str, float] | None = None,
+        clear_crop: bool = False,
+        rotate90: Literal[0, 90, 180, 270] | None = None,
+        straighten: float | None = None,
+        flip_h: bool | None = None,
+        flip_v: bool | None = None,
+        reset_transform: bool = False,
     ) -> dict[str, Any]: ...
     def export_images(
         self,
@@ -251,6 +271,29 @@ class HttpStudioBackend:
         }
         return self._request("POST", "/api/effects/bulk", json=payload).json()
 
+    def patch_transform(
+        self,
+        name: str,
+        *,
+        crop: dict[str, float] | None = None,
+        clear_crop: bool = False,
+        rotate90: Literal[0, 90, 180, 270] | None = None,
+        straighten: float | None = None,
+        flip_h: bool | None = None,
+        flip_v: bool | None = None,
+        reset_transform: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "crop": crop,
+            "clear_crop": clear_crop,
+            "rotate90": rotate90,
+            "straighten": straighten,
+            "flip_h": flip_h,
+            "flip_v": flip_v,
+            "reset_transform": reset_transform,
+        }
+        return self._request("PATCH", f"/api/transform/{_encode_rel_path(name)}", json=payload).json()
+
     def export_images(
         self,
         *,
@@ -310,9 +353,10 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
         title="LoRA Dataset Studio",
         instructions=(
             "Inspect LoRA training dataset images visually alongside their captions/tags and visual effect settings, "
-            "audit tag consistency across the dataset, safely edit/merge/remove tags, adjust non-destructive "
-            "relighting/color grading, chroma-keying, and background replacement (solid color, transparent, or "
-            "reusable background images), and export processed images to output/export/ without modifying source files."
+            "audit tag consistency across the dataset, safely edit/merge/remove tags, crop/rotate/flip/straighten "
+            "images non-destructively, adjust relighting/color grading, chroma-keying, and background replacement "
+            "(solid color, transparent, or reusable background images), and export processed images to output/export/ "
+            "without modifying source files."
         ),
     )
 
@@ -511,6 +555,40 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
             reset_color=reset_color,
             reset_chroma_key=reset_chroma_key,
             reset_bg_color=reset_bg_color,
+        )
+
+    @mcp.tool()
+    def update_image_transform(
+        name: str,
+        crop: CropInput | None = None,
+        clear_crop: bool = False,
+        rotate90: Literal[0, 90, 180, 270] | None = None,
+        straighten: Annotated[float | None, Field(ge=-45.0, le=45.0)] = None,
+        flip_h: bool | None = None,
+        flip_v: bool | None = None,
+        reset_transform: bool = False,
+    ) -> dict[str, Any]:
+        """Non-destructively crop, rotate, straighten, or flip one image.
+
+        Preserves caption, visual effects (color_adjust/chroma_key), and inpaint state.
+        Processing order is rotate90 -> flip_h/flip_v -> straighten -> crop.
+        - crop: normalized post-orientation box {'x': 0..1, 'y': 0..1, 'width': (0..1], 'height': (0..1]}
+          with x + width <= 1.0 and y + height <= 1.0 (do not combine with clear_crop=True).
+        - clear_crop: remove the current crop box.
+        - rotate90: absolute clockwise rotation (0, 90, 180, or 270).
+        - straighten: fine clockwise rotation in degrees (-45..45).
+        - flip_h / flip_v: horizontal / vertical mirror toggles.
+        - reset_transform: reset crop, rotate90, straighten, flip_h, and flip_v before applying any other args.
+        """
+        return backend.patch_transform(
+            name,
+            crop=dict(crop) if crop is not None else None,
+            clear_crop=clear_crop,
+            rotate90=rotate90,
+            straighten=straighten,
+            flip_h=flip_h,
+            flip_v=flip_v,
+            reset_transform=reset_transform,
         )
 
     @mcp.tool()

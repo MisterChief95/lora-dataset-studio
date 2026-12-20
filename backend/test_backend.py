@@ -1454,6 +1454,169 @@ def test_mcp_visual_effects_backgrounds_and_export(tmp_path: Path, monkeypatch):
         assert exp_res["exported_count"] == 1
 
 
+def test_mcp_transform_controls(tmp_path: Path, monkeypatch):
+    import json as _json
+
+    import settings_store
+    from mcp_server import HttpStudioBackend
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "mcp_xf_ds"
+    (src_dir / "sub").mkdir(parents=True)
+    _make_image(src_dir / "hero.png", (400, 200), color=(20, 120, 220))
+    _make_image(src_dir / "sub" / "nested.png", (200, 200), color=(80, 180, 90))
+
+    mcp_headers = {
+        "Accept": "application/json, text/event-stream",
+        "Host": "127.0.0.1:8000",
+    }
+
+    with TestClient(app) as tc:
+        r_list = tc.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            headers=mcp_headers,
+        )
+        assert r_list.status_code == 200
+        tool_names = {t["name"] for t in r_list.json()["result"]["tools"]}
+        assert "update_image_transform" in tool_names
+
+        assert tc.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "open_workspace", "arguments": {"workspace_dir": str(src_dir)}},
+            },
+            headers=mcp_headers,
+        ).status_code == 200
+
+        # Seed caption & color_adjust to verify transform edits preserve them
+        assert tc.put(
+            "/api/state/hero.png",
+            json=ImageEditState(caption="1girl, portrait", target_mp=None).model_dump(),
+        ).status_code == 200
+        assert tc.patch(
+            "/api/effects/hero.png",
+            json={"color_adjust": {"exposure": 0.3}},
+        ).status_code == 200
+
+        # Rotate, flip, straighten, and crop via MCP
+        r_xf = tc.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "update_image_transform",
+                    "arguments": {
+                        "name": "hero.png",
+                        "rotate90": 90,
+                        "flip_h": True,
+                        "flip_v": False,
+                        "straighten": 2.5,
+                        "crop": {"x": 0.1, "y": 0.2, "width": 0.5, "height": 0.6},
+                    },
+                },
+            },
+            headers=mcp_headers,
+        )
+        assert r_xf.status_code == 200
+        xf_data = _json.loads(r_xf.json()["result"]["content"][0]["text"])
+        assert xf_data["rotate90"] == 90
+        assert xf_data["flip_h"] is True
+        assert xf_data["flip_v"] is False
+        assert xf_data["straighten"] == 2.5
+        assert xf_data["crop"] == {"x": 0.1, "y": 0.2, "width": 0.5, "height": 0.6}
+
+        # inspect_image exposes crop/straighten and preserves caption & color_adjust
+        r_info = tc.get("/api/image-info/hero.png")
+        assert r_info.status_code == 200
+        info = r_info.json()
+        assert info["caption"] == "1girl, portrait"
+        assert info["color_adjust"]["exposure"] == 0.3
+        assert info["has_crop"] is True
+        assert info["crop"] == {"x": 0.1, "y": 0.2, "width": 0.5, "height": 0.6}
+        assert info["straighten"] == 2.5
+        assert info["rotate90"] == 90
+        assert info["flip_h"] is True
+
+        # Preview dimensions reflect rotate90 (400x200 -> 200x400) then crop (0.5x0.6 -> 100x240)
+        from io import BytesIO
+
+        r_prev = tc.get("/api/preview/hero.png", params={"max_size": 1024})
+        assert r_prev.status_code == 200
+        with Image.open(BytesIO(r_prev.content)) as prev_img:
+            assert prev_img.size == (100, 240)
+
+        # exported flag: no-op preserves exported=True, real edit flips exported=False
+        assert tc.post("/api/export/hero.png").status_code == 200
+        assert tc.get("/api/image-info/hero.png").json()["exported"] is True
+        assert tc.patch("/api/transform/hero.png", json={"rotate90": 90}).status_code == 200
+        assert tc.get("/api/image-info/hero.png").json()["exported"] is True
+        assert tc.patch("/api/transform/hero.png", json={"flip_v": True}).status_code == 200
+        assert tc.get("/api/image-info/hero.png").json()["exported"] is False
+
+        # clear_crop keeps orientation
+        r_clear = tc.patch("/api/transform/hero.png", json={"clear_crop": True})
+        assert r_clear.status_code == 200
+        assert r_clear.json()["crop"] is None
+        assert r_clear.json()["rotate90"] == 90
+
+        # Validation guards -> 422
+        assert tc.patch("/api/transform/hero.png", json={"crop": {"x": 0.0, "y": 0.0, "width": 0.0, "height": 0.5}}).status_code == 422
+        assert tc.patch("/api/transform/hero.png", json={"crop": {"x": 0.8, "y": 0.0, "width": 0.5, "height": 0.5}}).status_code == 422
+        assert tc.patch("/api/transform/hero.png", json={"crop": {"x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}}).status_code == 422
+        assert tc.patch("/api/transform/hero.png", json={"crop": {"x": 0.2}}).status_code == 422
+        assert tc.patch(
+            "/api/transform/hero.png",
+            json={"clear_crop": True, "crop": {"x": 0.1, "y": 0.1, "width": 0.5, "height": 0.5}},
+        ).status_code == 422
+        assert tc.patch("/api/transform/hero.png", json={"rotate90": 45}).status_code == 422
+        assert tc.patch("/api/transform/hero.png", json={"straighten": 46.0}).status_code == 422
+
+        # Missing / traversal path -> rejected
+        assert tc.patch("/api/transform/missing.png", json={"flip_h": True}).status_code == 404
+        assert tc.patch("/api/transform/%2e%2e/hero.png", json={"flip_h": True}).status_code in (400, 403, 404)
+
+        # Invalid crop via /mcp surfaces error
+        r_bad_mcp = tc.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "update_image_transform",
+                    "arguments": {
+                        "name": "hero.png",
+                        "crop": {"x": 0.8, "y": 0.0, "width": 0.5, "height": 0.5},
+                    },
+                },
+            },
+            headers=mcp_headers,
+        )
+        assert r_bad_mcp.status_code == 200
+        assert r_bad_mcp.json()["result"]["isError"] is True
+
+        # Stdio HttpStudioBackend bridge round-trip + subfolder + reset_transform combined with rotate90
+        bridge = HttpStudioBackend(base_url="http://testserver")
+        monkeypatch.setattr(bridge, "_request", lambda method, path, **kw: tc.request(method, path, **kw))
+        sub_res = bridge.patch_transform("sub/nested.png", flip_h=True)
+        assert sub_res["flip_h"] is True
+        reset = bridge.patch_transform("hero.png", reset_transform=True, rotate90=180)
+        assert reset == {
+            "name": "hero.png",
+            "crop": None,
+            "rotate90": 180,
+            "straighten": 0.0,
+            "flip_h": False,
+            "flip_v": False,
+        }
+
+
 
 
 
