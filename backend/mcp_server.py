@@ -363,12 +363,42 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
         name: str,
         max_size: int = 1024,
         apply_effects: bool = True,
+        compare_original: bool = False,
     ) -> list[TextContent | ImageContent]:
         """View an image alongside its caption, metadata, and current color/chroma-key settings.
 
-        Set apply_effects=False to view the raw un-keyed/un-graded image for comparison.
+        - Set apply_effects=False to view only the raw un-keyed/un-graded image.
+        - Set compare_original=True to return BOTH the raw original and the edited image in one call
+          for before/after comparison while tuning relighting, chroma-key, or background replacement.
         """
         clamped = max(128, min(2048, max_size))
+        if compare_original:
+            meta, raw_bytes = backend.get_image_info_and_preview(
+                name,
+                max_size=clamped,
+                apply_effects=False,
+            )
+            _, edited_bytes = backend.get_image_info_and_preview(
+                name,
+                max_size=clamped,
+                apply_effects=True,
+            )
+            return [
+                TextContent(type="text", text=json.dumps(meta, indent=2)),
+                TextContent(type="text", text="Original (before visual effects):"),
+                ImageContent(
+                    type="image",
+                    data=base64.b64encode(raw_bytes).decode("ascii"),
+                    mimeType="image/jpeg",
+                ),
+                TextContent(type="text", text="Edited (with visual effects):"),
+                ImageContent(
+                    type="image",
+                    data=base64.b64encode(edited_bytes).decode("ascii"),
+                    mimeType="image/jpeg",
+                ),
+            ]
+
         meta, jpeg_bytes = backend.get_image_info_and_preview(
             name,
             max_size=clamped,
@@ -382,6 +412,38 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
                 mimeType="image/jpeg",
             ),
         ]
+
+    @mcp.tool()
+    def inspect_images(
+        names: list[str],
+        max_size: int = 512,
+        apply_effects: bool = True,
+    ) -> list[TextContent | ImageContent]:
+        """Inspect a small batch of images (up to 8) alongside their captions and metadata in one call.
+
+        Returns interleaved metadata JSON and JPEG preview blocks for each requested image.
+        """
+        if not names:
+            raise ValueError("Provide at least 1 image name to inspect.")
+        if len(names) > 8:
+            raise ValueError("inspect_images supports at most 8 images per call.")
+        clamped = max(128, min(1024, max_size))
+        blocks: list[TextContent | ImageContent] = []
+        for img_name in names:
+            meta, jpeg_bytes = backend.get_image_info_and_preview(
+                img_name,
+                max_size=clamped,
+                apply_effects=apply_effects,
+            )
+            blocks.append(TextContent(type="text", text=json.dumps(meta, indent=2)))
+            blocks.append(
+                ImageContent(
+                    type="image",
+                    data=base64.b64encode(jpeg_bytes).decode("ascii"),
+                    mimeType="image/jpeg",
+                )
+            )
+        return blocks
 
     @mcp.tool()
     def list_backgrounds() -> dict[str, Any]:

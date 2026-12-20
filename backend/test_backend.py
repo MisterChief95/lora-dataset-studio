@@ -1142,6 +1142,7 @@ def test_mcp_visual_effects_backgrounds_and_export(tmp_path: Path, monkeypatch):
         assert r_list.status_code == 200
         tool_names = {t["name"] for t in r_list.json()["result"]["tools"]}
         assert {
+            "inspect_images",
             "list_backgrounds",
             "add_background_from_file",
             "update_visual_effects",
@@ -1263,6 +1264,55 @@ def test_mcp_visual_effects_backgrounds_and_export(tmp_path: Path, monkeypatch):
         img_raw = Image.open(io.BytesIO(base64.b64decode(blocks_raw[1]["data"]))).convert("RGB")
         rr, rg, rb = img_raw.getpixel((10, 10))
         assert rg > 180 and rb < 80
+
+        # Inspect with compare_original=True -> returns meta + raw (green) + edited (blue) in one call
+        r_cmp = tc.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 71,
+                "method": "tools/call",
+                "params": {"name": "inspect_image", "arguments": {"name": "hero.png", "max_size": 200, "compare_original": True}},
+            },
+            headers=mcp_headers,
+        )
+        cmp_blocks = r_cmp.json()["result"]["content"]
+        assert len(cmp_blocks) == 5
+        assert cmp_blocks[2]["type"] == "image" and cmp_blocks[4]["type"] == "image"
+        cmp_orig = Image.open(io.BytesIO(base64.b64decode(cmp_blocks[2]["data"]))).convert("RGB")
+        cmp_edit = Image.open(io.BytesIO(base64.b64decode(cmp_blocks[4]["data"]))).convert("RGB")
+        assert cmp_orig.getpixel((10, 10))[1] > 180
+        assert cmp_edit.getpixel((10, 10))[2] > 160
+
+        # Batch inspect_images returns interleaved meta + image blocks, and enforces max 8 cap
+        r_batch = tc.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 72,
+                "method": "tools/call",
+                "params": {"name": "inspect_images", "arguments": {"names": ["hero.png", "second.png"], "max_size": 200}},
+            },
+            headers=mcp_headers,
+        )
+        batch_blocks = r_batch.json()["result"]["content"]
+        assert len(batch_blocks) == 4
+        assert _json.loads(batch_blocks[0]["text"])["name"] == "hero.png"
+        assert batch_blocks[1]["type"] == "image"
+        assert _json.loads(batch_blocks[2]["text"])["name"] == "second.png"
+        assert batch_blocks[3]["type"] == "image"
+
+        r_batch_over = tc.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 73,
+                "method": "tools/call",
+                "params": {"name": "inspect_images", "arguments": {"names": ["hero.png"] * 9}},
+            },
+            headers=mcp_headers,
+        )
+        assert r_batch_over.json()["result"]["isError"] is True
 
         # Bulk update visual effects applies to active images only (not excluded skip.png)
         r_bulk = tc.post(
