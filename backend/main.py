@@ -157,6 +157,10 @@ class RemoveProjectRequest(BaseModel):
     delete_files: bool = False
 
 
+class PruneOrphansRequest(BaseModel):
+    delete_exports: bool = True
+
+
 class DialogPickRequest(BaseModel):
     title: str | None = None
     initial_dir: str | None = None
@@ -313,6 +317,7 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
     session.states = load_manifest(out)
     app_settings = load_settings()
 
+    live_keys: set[str] = set()
     images = []
     for path in list_images(ws, exclude_dir=out):
         try:
@@ -320,6 +325,7 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
         except Exception:
             continue
         rel = path.relative_to(ws).as_posix()
+        live_keys.add(rel)
         rel_dir = path.relative_to(ws).parent
         state = session.states.get(rel)
         if state is None:
@@ -357,6 +363,8 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
             }
         )
 
+    orphan_count = sum(1 for k in session.states if k not in live_keys)
+
     project_record = write_and_record_project(
         name=req.project_name or ws.name,
         workspace_dir=ws,
@@ -370,6 +378,7 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
         "workspace_dir": str(ws),
         "output_dir": str(out),
         "export_dir": str(export_dir(out)),
+        "orphan_count": orphan_count,
         "caption_config": project_record.caption_config,
         "thumb_size": project_record.thumb_size,
         "export_auto_rename": project_record.export_auto_rename,
@@ -669,6 +678,99 @@ def delete_background_file(rel: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Background not found")
     target.unlink()
     return {"deleted": rel}
+
+
+def _move_to_trash(path: Path) -> None:
+    from send2trash import send2trash
+
+    send2trash(str(path))
+
+
+def _cleanup_image_artifacts(
+    out_dir: Path,
+    state: ImageEditState | None,
+    *,
+    delete_exports: bool = True,
+) -> list[str]:
+    deleted: list[str] = []
+    if state is None:
+        return deleted
+
+    out_root = out_dir.resolve()
+    cached_inpaint = resolve_inpaint_path(out_dir, state.inpainted_file)
+    if cached_inpaint is not None:
+        cached_inpaint.unlink()
+        deleted.append(cached_inpaint.relative_to(out_root).as_posix())
+
+    if delete_exports and state.exported_file:
+        exp_root = export_dir(out_dir).resolve()
+        exp_path = (out_dir / state.exported_file).resolve()
+        if exp_path.is_relative_to(exp_root):
+            if exp_path.is_file():
+                exp_path.unlink()
+                deleted.append(exp_path.relative_to(out_root).as_posix())
+            sidecar = exp_path.with_suffix(".txt")
+            if sidecar.is_relative_to(exp_root) and sidecar.is_file():
+                sidecar.unlink()
+                deleted.append(sidecar.relative_to(out_root).as_posix())
+
+    return deleted
+
+
+@app.delete("/api/image/{name:path}")
+def delete_image(name: str) -> dict[str, Any]:
+    source = session.resolve_source(name)
+    _, out_dir = session.require()
+    try:
+        _move_to_trash(source)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to move file to Recycle Bin: {exc}") from exc
+
+    state = session.states.pop(name, None)
+    deleted_artifacts = _cleanup_image_artifacts(out_dir, state, delete_exports=True)
+    session.persist()
+    return {
+        "deleted": name,
+        "deleted_artifacts": deleted_artifacts,
+    }
+
+
+@app.post("/api/project/prune-orphans")
+def prune_orphans(req: PruneOrphansRequest | None = None) -> dict[str, Any]:
+    ws, out_dir = session.require()
+    ws_root = ws.resolve()
+    out_root = out_dir.resolve()
+    delete_exports = True if req is None else req.delete_exports
+
+    live_keys = {p.relative_to(ws_root).as_posix() for p in list_images(ws, exclude_dir=out_dir)}
+    orphan_keys = [k for k in list(session.states.keys()) if k not in live_keys]
+
+    deleted_files: list[str] = []
+    for key in orphan_keys:
+        state = session.states.pop(key, None)
+        deleted_files.extend(_cleanup_image_artifacts(out_dir, state, delete_exports=delete_exports))
+
+    # Also remove any unreferenced files in .inpaint_cache
+    inpaint_root = (out_dir / ".inpaint_cache").resolve()
+    if inpaint_root.is_dir():
+        live_inpaints: set[Path] = set()
+        for state in session.states.values():
+            resolved = resolve_inpaint_path(out_dir, state.inpainted_file)
+            if resolved is not None:
+                live_inpaints.add(resolved)
+        for p in list(inpaint_root.rglob("*")):
+            if p.is_file() and p.resolve() not in live_inpaints:
+                p.unlink()
+                deleted_files.append(p.resolve().relative_to(out_root).as_posix())
+
+    if orphan_keys or deleted_files:
+        session.persist()
+
+    return {
+        "pruned_entries": orphan_keys,
+        "pruned_count": len(orphan_keys),
+        "deleted_files": deleted_files,
+    }
 
 
 @app.delete("/api/project/thumb-cache")
@@ -1104,7 +1206,8 @@ async def caption_batch_ws(websocket: WebSocket) -> None:
 
 @app.post("/api/captions/find-replace")
 def find_replace_captions(req: FindReplaceRequest) -> dict[str, Any]:
-    session.require()
+    ws, _ = session.require()
+    ws_root = ws.resolve()
     if not req.find:
         raise HTTPException(status_code=400, detail="Search text cannot be empty.")
 
@@ -1115,6 +1218,8 @@ def find_replace_captions(req: FindReplaceRequest) -> dict[str, Any]:
     captions: dict[str, str] = {}
 
     for name, state in session.states.items():
+        if not (ws_root / name).is_file():
+            continue
         if allowed is not None and name not in allowed:
             continue
         if allowed is None and state.excluded:
@@ -1134,7 +1239,8 @@ def find_replace_captions(req: FindReplaceRequest) -> dict[str, Any]:
 
 @app.post("/api/captions/bulk-edit")
 def bulk_edit_captions(req: BulkTagRequest) -> dict[str, Any]:
-    session.require()
+    ws, _ = session.require()
+    ws_root = ws.resolve()
     allowed = set(req.names) if req.names else None
     remove_keys = (
         get_banned_tag_keys()
@@ -1145,6 +1251,8 @@ def bulk_edit_captions(req: BulkTagRequest) -> dict[str, Any]:
     captions: dict[str, str] = {}
 
     for name, state in session.states.items():
+        if not (ws_root / name).is_file():
+            continue
         if allowed is not None and name not in allowed:
             continue
         if allowed is None and state.excluded:
@@ -1477,7 +1585,8 @@ def patch_caption(name: str, req: PatchCaptionRequest) -> dict[str, Any]:
 
 @app.post("/api/captions/merge-tags")
 def merge_tags(req: MergeTagsRequest) -> dict[str, Any]:
-    session.require()
+    ws, _ = session.require()
+    ws_root = ws.resolve()
     mapping: dict[str, str] = {src: req.target_tag for src in req.source_tags if src.strip()}
     mapping.update(req.mapping)
     if not mapping:
@@ -1488,6 +1597,8 @@ def merge_tags(req: MergeTagsRequest) -> dict[str, Any]:
     captions: dict[str, str] = {}
 
     for name, state in session.states.items():
+        if not (ws_root / name).is_file():
+            continue
         if allowed is not None and name not in allowed:
             continue
         if allowed is None and state.excluded:

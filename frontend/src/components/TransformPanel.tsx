@@ -9,6 +9,7 @@ import {
   FlipVertical,
   RotateCcw,
   RotateCw,
+  Trash2,
   Undo2,
   X,
 } from 'lucide-react';
@@ -84,6 +85,7 @@ interface TransformPanelProps {
   onUndo: () => void;
   canUndo: boolean;
   onReset: () => void;
+  onDeleteImage: () => Promise<void>;
   onExportSingle: () => void;
   onExportAll: () => void;
   exportAutoRename: boolean;
@@ -101,6 +103,7 @@ export function TransformPanel({
   onUndo,
   canUndo,
   onReset,
+  onDeleteImage,
   onExportSingle,
   onExportAll,
   exportAutoRename,
@@ -112,6 +115,8 @@ export function TransformPanel({
   const sourceStem = (image.name.split('/').pop() ?? image.name).replace(/\.[^.]+$/, '');
   const [customW, setCustomW] = useState('4');
   const [customH, setCustomH] = useState('5');
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   const rotateBy = (delta: 90 | 270) => {
     const next = ((state.rotate90 + delta) % 360) as 0 | 90 | 180 | 270;
@@ -499,6 +504,57 @@ export function TransformPanel({
             </>
           )}
         </button>
+
+        <button
+          onClick={() => setConfirmDelete(true)}
+          className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-md bg-zinc-800/80 hover:bg-red-900/70 text-zinc-400 hover:text-red-200 font-medium transition-colors"
+        >
+          <Trash2 className="w-3.5 h-3.5" /> Move File to Recycle Bin
+        </button>
+
+        {confirmDelete && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-xs p-4">
+            <div className="w-full max-w-sm rounded-xl border border-zinc-800 bg-zinc-900 p-4 space-y-3 shadow-2xl text-xs">
+              <div className="flex items-start justify-between gap-2">
+                <h3 className="text-sm font-semibold text-zinc-100">Move to Recycle Bin?</h3>
+                <button
+                  onClick={() => setConfirmDelete(false)}
+                  className="p-0.5 rounded text-zinc-500 hover:text-zinc-200"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <p className="text-zinc-300 leading-relaxed">
+                Move <code className="text-red-300 break-all">{image.name}</code> to your OS Recycle
+                Bin and remove its saved edits, inpaint cache, and exported copy (if any)?
+              </p>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  onClick={() => setConfirmDelete(false)}
+                  disabled={deleting}
+                  className="px-3 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
+                >
+                  Cancel
+                </button>
+                <button
+                  disabled={deleting}
+                  onClick={async () => {
+                    setDeleting(true);
+                    try {
+                      await onDeleteImage();
+                      setConfirmDelete(false);
+                    } finally {
+                      setDeleting(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-md bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white font-semibold"
+                >
+                  {deleting ? 'Moving...' : 'Move to Recycle Bin'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         <button
           onClick={onExportSingle}

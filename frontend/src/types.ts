@@ -122,6 +122,7 @@ export interface WorkspaceInfo {
   project_file: string;
   workspace_dir: string;
   output_dir: string;
+  orphan_count?: number;
   caption_config?: Partial<CaptionRequest>;
   thumb_size?: number;
   export_auto_rename?: boolean;

@@ -84,6 +84,7 @@ export default function App() {
   const [projectName, setProjectName] = useState<string | null>(null);
   const [workspaceDir, setWorkspaceDir] = useState<string | null>(null);
   const [outputDir, setOutputDir] = useState<string | null>(null);
+  const [orphanCount, setOrphanCount] = useState(0);
   const [images, setImages] = useState<WorkspaceImage[]>([]);
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const [cacheKeys, setCacheKeys] = useState<Record<string, number>>({});
@@ -270,6 +271,7 @@ export default function App() {
     setOutputDir(data.output_dir);
     setWorkspaceInput(data.workspace_dir);
     setOutputInput(data.output_dir);
+    setOrphanCount(data.orphan_count ?? 0);
     setImages(data.images);
     setSelectedName(data.images[0]?.name ?? null);
     setCaptionCfg({ ...DEFAULT_CAPTION_CFG, ...(data.caption_config ?? {}) });
@@ -337,6 +339,7 @@ export default function App() {
     try {
       const prevCount = images.length;
       const data = await api.rescanWorkspace();
+      setOrphanCount(data.orphan_count ?? 0);
       setImages(data.images);
       if (selectedName && !data.images.some((i) => i.name === selectedName)) {
         setSelectedName(data.images[0]?.name ?? null);
@@ -356,6 +359,7 @@ export default function App() {
     setProjectName(null);
     setWorkspaceDir(null);
     setOutputDir(null);
+    setOrphanCount(0);
     setImages([]);
     setSelectedName(null);
     setView('gallery');
@@ -975,6 +979,48 @@ export default function App() {
     }
   };
 
+  const handleDeleteImage = async () => {
+    if (!selectedImage) return;
+    const targetName = selectedImage.name;
+    const targetIdx = selectedIndex;
+    try {
+      const res = await api.deleteImage(targetName);
+      const nextList = images.filter((i) => i.name !== targetName);
+      setImages(nextList);
+      if (nextList.length === 0) {
+        setSelectedName(null);
+        setView('gallery');
+      } else {
+        const nextIdx = Math.min(targetIdx, nextList.length - 1);
+        setSelectedName(nextList[nextIdx].name);
+      }
+      const extra =
+        res.deleted_artifacts.length > 0
+          ? ` and cleaned ${res.deleted_artifacts.length} project file(s)`
+          : '';
+      showStatus(`Moved ${targetName} to Recycle Bin${extra}`);
+      refreshProjects();
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handlePruneOrphans = async () => {
+    try {
+      const res = await api.pruneOrphans(true);
+      setOrphanCount(0);
+      if (res.pruned_count === 0 && res.deleted_files.length === 0) {
+        showStatus('No orphaned project data found');
+      } else {
+        showStatus(
+          `Pruned ${res.pruned_count} deleted file entry(ies) and ${res.deleted_files.length} leftover artifact(s)`,
+        );
+      }
+    } catch (err) {
+      showError(err);
+    }
+  };
+
   const handleUnloadVram = async () => {
     try {
       const res = await api.unloadModels();
@@ -1106,6 +1152,8 @@ export default function App() {
           onOpenProjectFile={handleOpenProjectFile}
           onRemoveRecentProject={handleRemoveRecentProject}
           onCloseProject={handleCloseProject}
+          orphanCount={orphanCount}
+          onPruneOrphans={handlePruneOrphans}
         />
       ) : view === 'bulk-transform' ? (
         <BulkTransformView
@@ -1137,9 +1185,11 @@ export default function App() {
         <SettingsView
           settings={settings}
           hasWorkspace={images.length > 0}
+          orphanCount={orphanCount}
           onSave={handleSaveSettings}
           onStripBannedFromWorkspace={() => handleBulkTagAction('strip_banned', [], null)}
           onPurgeThumbCache={handlePurgeThumbCache}
+          onPruneOrphans={handlePruneOrphans}
         />
       ) : (
         <div className="flex-1 flex min-h-0">
@@ -1333,6 +1383,7 @@ export default function App() {
                 onUndo={handleUndo}
                 canUndo={(undoStack[selectedImage.name]?.length ?? 0) > 0}
                 onReset={handleResetEdits}
+                onDeleteImage={handleDeleteImage}
                 onExportSingle={handleExportSingle}
                 onExportAll={handleExportAll}
                 exportAutoRename={exportAutoRename}

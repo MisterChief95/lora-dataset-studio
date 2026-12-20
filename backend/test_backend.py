@@ -1107,6 +1107,93 @@ def test_security_hardening(tmp_path: Path, monkeypatch):
     assert pb > 180 and pg < 80
 
 
+def test_delete_image_to_trash_and_prune_orphans(tmp_path: Path, monkeypatch):
+    import main
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+
+    trashed: list[Path] = []
+
+    def fake_trash(p: Path) -> None:
+        trashed.append(p)
+        p.unlink()
+
+    monkeypatch.setattr(main, "_move_to_trash", fake_trash)
+
+    src_dir = tmp_path / "ds_del"
+    src_dir.mkdir()
+    _make_image(src_dir / "keep.png", (120, 120), color=(20, 180, 20))
+    _make_image(src_dir / "trash_me.png", (120, 120), color=(180, 20, 20))
+    _make_image(src_dir / "external_del.png", (120, 120), color=(20, 20, 180))
+    outside = tmp_path / "outside.png"
+    _make_image(outside, (100, 100))
+
+    opened = client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)})
+    assert opened.status_code == 200
+    assert opened.json()["orphan_count"] == 0
+
+    out_dir = src_dir / "output"
+    (out_dir / ".inpaint_cache").mkdir(parents=True, exist_ok=True)
+    _make_image(out_dir / ".inpaint_cache" / "trash_me.png", (120, 120))
+    _make_image(out_dir / ".inpaint_cache" / "external_del.png", (120, 120))
+    _make_image(out_dir / ".inpaint_cache" / "stray_unreferenced.png", (120, 120))
+
+    for name in ("keep.png", "trash_me.png", "external_del.png"):
+        inp = f".inpaint_cache/{name}" if name != "keep.png" else None
+        assert client.put(
+            f"/api/state/{name}",
+            json=ImageEditState(caption="1girl, test", inpainted_file=inp, target_mp=None).model_dump(),
+        ).status_code == 200
+        assert client.post(f"/api/export/{name}").status_code == 200
+
+    # 1. Path traversal delete is rejected
+    assert client.delete("/api/image/%2e%2e/%2e%2e/outside.png").status_code == 404
+    assert outside.is_file()
+
+    # 2. DELETE /api/image/{name} trashes source and cleans manifest + inpaint + export + sidecar
+    del_res = client.delete("/api/image/trash_me.png")
+    assert del_res.status_code == 200
+    assert del_res.json()["deleted"] == "trash_me.png"
+    assert len(trashed) == 1 and trashed[0].name == "trash_me.png"
+    assert not (src_dir / "trash_me.png").exists()
+    assert not (out_dir / ".inpaint_cache" / "trash_me.png").exists()
+    assert not (out_dir / "export" / "trash_me.png").exists()
+    assert not (out_dir / "export" / "trash_me.txt").exists()
+
+    # 3. External deletion -> rescan reports orphan_count == 1; bulk tag edits skip orphan
+    (src_dir / "external_del.png").unlink()
+    rescan1 = client.post("/api/workspace/rescan")
+    assert rescan1.status_code == 200
+    assert rescan1.json()["orphan_count"] == 1
+
+    bulk_tag = client.post("/api/captions/bulk-edit", json={"action": "add_suffix", "tags": ["solo"]})
+    assert bulk_tag.status_code == 200
+    assert list(bulk_tag.json()["captions"].keys()) == ["keep.png"]
+
+    # 4. Prune orphans removes manifest entry, inpaint cache, stray cache, and exported files
+    pruned = client.post("/api/project/prune-orphans", json={"delete_exports": True})
+    assert pruned.status_code == 200
+    pdata = pruned.json()
+    assert pdata["pruned_count"] == 1
+    assert pdata["pruned_entries"] == ["external_del.png"]
+    assert not (out_dir / ".inpaint_cache" / "external_del.png").exists()
+    assert not (out_dir / ".inpaint_cache" / "stray_unreferenced.png").exists()
+    assert not (out_dir / "export" / "external_del.png").exists()
+    assert not (out_dir / "export" / "external_del.txt").exists()
+
+    # Live file and its exports stay intact
+    assert (src_dir / "keep.png").is_file()
+    assert (out_dir / "export" / "keep.png").is_file()
+    assert (out_dir / "export" / "keep.txt").is_file()
+
+    # Subsequent rescan shows 0 orphans
+    rescan2 = client.post("/api/workspace/rescan")
+    assert rescan2.status_code == 200
+    assert rescan2.json()["orphan_count"] == 0
+
+
+
 def test_mcp_visual_effects_backgrounds_and_export(tmp_path: Path, monkeypatch):
     import json as _json
 

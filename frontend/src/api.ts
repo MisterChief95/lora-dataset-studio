@@ -100,6 +100,22 @@ export const api = {
   purgeThumbCache: () =>
     request<{ purged_count: number }>('/api/project/thumb-cache', { method: 'DELETE' }),
 
+  pruneOrphans: (delete_exports = true) =>
+    request<{ pruned_entries: string[]; pruned_count: number; deleted_files: string[] }>(
+      '/api/project/prune-orphans',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ delete_exports }),
+      },
+    ),
+
+  deleteImage: (name: string) =>
+    request<{ deleted: string; deleted_artifacts: string[] }>(
+      `/api/image/${encodeRelPath(name)}`,
+      { method: 'DELETE' },
+    ),
+
   imageUrl: (name: string, cacheKey = 0, useInpaint = true, applyEffects = true) =>
     `/api/image/${encodeRelPath(name)}?use_inpaint=${useInpaint}&apply_effects=${applyEffects}&v=${cacheKey}`,
 
