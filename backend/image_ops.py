@@ -5,11 +5,11 @@ import math
 import re
 from io import BytesIO
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".jfif", ".webp", ".bmp", ".tif", ".tiff"}
 
@@ -19,19 +19,6 @@ class CropBox(BaseModel):
     y: float = Field(0.0, ge=0.0, le=1.0)
     width: float = Field(1.0, gt=0.0, le=1.0)
     height: float = Field(1.0, gt=0.0, le=1.0)
-
-
-class ChromaKeySettings(BaseModel):
-    enabled: bool = False
-    key_color: str = "#00ff00"
-    similarity: float = Field(0.28, ge=0.0, le=1.0)
-    smoothness: float = Field(0.10, ge=0.0, le=1.0)
-    despill: float = Field(0.5, ge=0.0, le=1.0)
-    bg_mode: Literal["transparent", "color", "image"] = "color"
-    bg_color: str = "#71717a"
-    bg_image: str | None = None
-    bg_blur: float = Field(0.0, ge=0.0, le=50.0)
-    bg_fit: Literal["cover", "contain", "stretch"] = "cover"
 
 
 class ColorAdjustments(BaseModel):
@@ -56,6 +43,33 @@ class ColorAdjustments(BaseModel):
             and abs(self.highlights) < 1e-4
             and abs(self.shadows) < 1e-4
         )
+
+
+class ChromaKeySettings(BaseModel):
+    enabled: bool = False
+    key_color: str = "#00ff00"
+    similarity: float = Field(0.28, ge=0.0, le=1.0)
+    smoothness: float = Field(0.10, ge=0.0, le=1.0)
+    despill: float = Field(0.5, ge=0.0, le=1.0)
+    bg_enabled: bool = False
+    bg_mode: Literal["transparent", "color", "image"] = "color"
+    bg_color: str = "#71717a"
+    bg_image: str | None = None
+    bg_blur: float = Field(0.0, ge=0.0, le=50.0)
+    bg_fit: Literal["cover", "contain", "stretch"] = "cover"
+    bg_scale: float = Field(1.0, ge=0.1, le=5.0)
+    bg_offset_x: float = Field(0.0, ge=-1.0, le=1.0)
+    bg_offset_y: float = Field(0.0, ge=-1.0, le=1.0)
+    bg_rotate: float = Field(0.0, ge=-180.0, le=180.0)
+    bg_color_adjust: ColorAdjustments = Field(default_factory=ColorAdjustments)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _backfill_bg_enabled(cls, data: Any) -> Any:
+        # Preserve legacy manifests that stored enabled=True without bg_enabled
+        if isinstance(data, dict) and "bg_enabled" not in data and data.get("enabled"):
+            return {**data, "bg_enabled": True}
+        return data
 
 
 class ImageEditState(BaseModel):
@@ -174,28 +188,69 @@ def _fit_background_image(
     target_h: int,
     fit: Literal["cover", "contain", "stretch"] = "cover",
     fallback_color: tuple[int, int, int] = (24, 24, 27),
+    scale: float = 1.0,
+    offset_x: float = 0.0,
+    offset_y: float = 0.0,
+    rotate: float = 0.0,
 ) -> Image.Image:
     bg = bg_img.convert("RGB")
-    if fit == "stretch":
-        return bg.resize((target_w, target_h), Image.Resampling.LANCZOS)
     bw, bh = bg.size
     if bw <= 0 or bh <= 0:
         return Image.new("RGB", (target_w, target_h), fallback_color)
-    if fit == "cover":
-        scale = max(target_w / bw, target_h / bh)
-        nw = max(target_w, int(round(bw * scale)))
-        nh = max(target_h, int(round(bh * scale)))
+
+    has_rotate = abs(rotate) > 1e-3
+    has_scale = abs(scale - 1.0) > 1e-3
+    has_offset = abs(offset_x) > 1e-4 or abs(offset_y) > 1e-4
+
+    if not (has_rotate or has_scale or has_offset):
+        if fit == "stretch":
+            return bg.resize((target_w, target_h), Image.Resampling.LANCZOS)
+        if fit == "cover":
+            s = max(target_w / bw, target_h / bh)
+            nw = max(target_w, int(round(bw * s)))
+            nh = max(target_h, int(round(bh * s)))
+            resized = bg.resize((nw, nh), Image.Resampling.LANCZOS)
+            left = (nw - target_w) // 2
+            top = (nh - target_h) // 2
+            return resized.crop((left, top, left + target_w, top + target_h))
+        # contain
+        s = min(target_w / bw, target_h / bh)
+        nw = max(1, int(round(bw * s)))
+        nh = max(1, int(round(bh * s)))
         resized = bg.resize((nw, nh), Image.Resampling.LANCZOS)
-        left = (nw - target_w) // 2
-        top = (nh - target_h) // 2
-        return resized.crop((left, top, left + target_w, top + target_h))
-    # contain
-    scale = min(target_w / bw, target_h / bh)
-    nw = max(1, int(round(bw * scale)))
-    nh = max(1, int(round(bh * scale)))
-    resized = bg.resize((nw, nh), Image.Resampling.LANCZOS)
+        canvas = Image.new("RGB", (target_w, target_h), fallback_color)
+        canvas.paste(resized, ((target_w - nw) // 2, (target_h - nh) // 2))
+        return canvas
+
+    # Apply base fit * user scale in one LANCZOS pass and avoid pre-cropping so
+    # pan/zoom/rotate can reveal the full background image.
+    if fit == "stretch":
+        nw = max(1, int(round(target_w * scale)))
+        nh = max(1, int(round(target_h * scale)))
+    elif fit == "cover":
+        s = max(target_w / bw, target_h / bh) * scale
+        nw = max(1, int(round(bw * s)))
+        nh = max(1, int(round(bh * s)))
+    else:
+        s = min(target_w / bw, target_h / bh) * scale
+        nw = max(1, int(round(bw * s)))
+        nh = max(1, int(round(bh * s)))
+
+    layer = bg.resize((nw, nh), Image.Resampling.LANCZOS)
+    if has_rotate:
+        # Rotate in RGB directly with fallback_color to avoid dark alpha-fringe halos.
+        # Negate angle so positive degrees rotate clockwise (matching UI/CSS).
+        layer = layer.rotate(
+            -rotate,
+            resample=Image.Resampling.BICUBIC,
+            expand=True,
+            fillcolor=fallback_color,
+        )
+
     canvas = Image.new("RGB", (target_w, target_h), fallback_color)
-    canvas.paste(resized, ((target_w - nw) // 2, (target_h - nh) // 2))
+    paste_x = (target_w - layer.width) // 2 + int(round(offset_x * target_w))
+    paste_y = (target_h - layer.height) // 2 + int(round(offset_y * target_h))
+    canvas.paste(layer, (paste_x, paste_y))
     return canvas
 
 
@@ -262,64 +317,66 @@ def apply_chroma_key(
     output_dir: Path | None = None,
     fg_color_adj: ColorAdjustments | None = None,
 ) -> Image.Image:
-    if not ck.enabled:
+    if not ck.enabled and not ck.bg_enabled:
         return img
 
     rgba = np.asarray(img.convert("RGBA"), dtype=np.float32) / 255.0
     r, g, b, src_a = rgba[..., 0], rgba[..., 1], rgba[..., 2], rgba[..., 3]
-    kr, kg, kb = [c / 255.0 for c in _parse_hex_rgb(ck.key_color, (0, 255, 0))]
-
-    key_sat = max(kr, kg, kb) - min(kr, kg, kb)
-    if key_sat >= 0.15:
-        # Chroma-space (CbCr) distance handles uneven screen lighting cleanly
-        y = 0.299 * r + 0.587 * g + 0.114 * b
-        cb = -0.168736 * r - 0.331264 * g + 0.5 * b
-        cr = 0.5 * r - 0.418688 * g - 0.081312 * b
-        ky = 0.299 * kr + 0.587 * kg + 0.114 * kb
-        kcb = -0.168736 * kr - 0.331264 * kg + 0.5 * kb
-        kcr = 0.5 * kr - 0.418688 * kg - 0.081312 * kb
-        chroma_dist = np.sqrt((cb - kcb) ** 2 + (cr - kcr) ** 2) / 0.70710678
-        dist = chroma_dist + 0.08 * np.abs(y - ky)
-    else:
-        # Achromatic (white / grey / black) solid backdrop keying
-        dist = np.sqrt((r - kr) ** 2 + (g - kg) ** 2 + (b - kb) ** 2) / 1.7320508
-
-    smooth = max(ck.smoothness, 1e-4)
-    key_alpha = np.clip((dist - ck.similarity) / smooth, 0.0, 1.0)
-    alpha = src_a * key_alpha
-
     fg_rgb = rgba[..., :3].copy()
+    alpha = src_a
 
-    # Despill edges/foreground against key color cast
-    if ck.despill > 1e-4 and key_sat >= 0.15:
-        d = float(ck.despill)
-        if kg >= kr and kg >= kb:
-            # Green screen despill
-            limit = np.maximum(fg_rgb[..., 0], fg_rgb[..., 2])
-            spill = np.maximum(0.0, fg_rgb[..., 1] - limit)
-            fg_rgb[..., 1] -= spill * d
-        elif kb >= kr and kb >= kg:
-            # Blue screen despill
-            limit = np.maximum(fg_rgb[..., 0], fg_rgb[..., 1])
-            spill = np.maximum(0.0, fg_rgb[..., 2] - limit)
-            fg_rgb[..., 2] -= spill * d
+    if ck.enabled:
+        kr, kg, kb = [c / 255.0 for c in _parse_hex_rgb(ck.key_color, (0, 255, 0))]
+
+        key_sat = max(kr, kg, kb) - min(kr, kg, kb)
+        if key_sat >= 0.15:
+            # Chroma-space (CbCr) distance handles uneven screen lighting cleanly
+            y = 0.299 * r + 0.587 * g + 0.114 * b
+            cb = -0.168736 * r - 0.331264 * g + 0.5 * b
+            cr = 0.5 * r - 0.418688 * g - 0.081312 * b
+            ky = 0.299 * kr + 0.587 * kg + 0.114 * kb
+            kcb = -0.168736 * kr - 0.331264 * kg + 0.5 * kb
+            kcr = 0.5 * kr - 0.418688 * kg - 0.081312 * kb
+            chroma_dist = np.sqrt((cb - kcb) ** 2 + (cr - kcr) ** 2) / 0.70710678
+            dist = chroma_dist + 0.08 * np.abs(y - ky)
         else:
-            # Red / magenta screen despill
-            if kb > kg * 1.15 and kr > kg * 1.15:
-                # Magenta
-                fg_rgb[..., 0] -= np.maximum(0.0, fg_rgb[..., 0] - fg_rgb[..., 1]) * (d * 0.5)
-                fg_rgb[..., 2] -= np.maximum(0.0, fg_rgb[..., 2] - fg_rgb[..., 1]) * (d * 0.5)
+            # Achromatic (white / grey / black) solid backdrop keying
+            dist = np.sqrt((r - kr) ** 2 + (g - kg) ** 2 + (b - kb) ** 2) / 1.7320508
+
+        smooth = max(ck.smoothness, 1e-4)
+        key_alpha = np.clip((dist - ck.similarity) / smooth, 0.0, 1.0)
+        alpha = src_a * key_alpha
+
+        # Despill edges/foreground against key color cast
+        if ck.despill > 1e-4 and key_sat >= 0.15:
+            d = float(ck.despill)
+            if kg >= kr and kg >= kb:
+                # Green screen despill
+                limit = np.maximum(fg_rgb[..., 0], fg_rgb[..., 2])
+                spill = np.maximum(0.0, fg_rgb[..., 1] - limit)
+                fg_rgb[..., 1] -= spill * d
+            elif kb >= kr and kb >= kg:
+                # Blue screen despill
+                limit = np.maximum(fg_rgb[..., 0], fg_rgb[..., 1])
+                spill = np.maximum(0.0, fg_rgb[..., 2] - limit)
+                fg_rgb[..., 2] -= spill * d
             else:
-                limit = np.maximum(fg_rgb[..., 1], fg_rgb[..., 2])
-                spill = np.maximum(0.0, fg_rgb[..., 0] - limit)
-                fg_rgb[..., 0] -= spill * d
-        fg_rgb = np.clip(fg_rgb, 0.0, 1.0)
+                # Red / magenta screen despill
+                if kb > kg * 1.15 and kr > kg * 1.15:
+                    # Magenta
+                    fg_rgb[..., 0] -= np.maximum(0.0, fg_rgb[..., 0] - fg_rgb[..., 1]) * (d * 0.5)
+                    fg_rgb[..., 2] -= np.maximum(0.0, fg_rgb[..., 2] - fg_rgb[..., 1]) * (d * 0.5)
+                else:
+                    limit = np.maximum(fg_rgb[..., 1], fg_rgb[..., 2])
+                    spill = np.maximum(0.0, fg_rgb[..., 0] - limit)
+                    fg_rgb[..., 0] -= spill * d
+            fg_rgb = np.clip(fg_rgb, 0.0, 1.0)
 
     # Relight foreground before compositing if requested
     if fg_color_adj is not None and not fg_color_adj.is_identity():
         fg_rgb = _apply_color_adjust_rgb_array(fg_rgb, fg_color_adj)
 
-    if ck.bg_mode == "transparent":
+    if not ck.bg_enabled or ck.bg_mode == "transparent":
         out_rgba = np.concatenate([fg_rgb, alpha[..., None]], axis=2)
         return Image.fromarray(np.round(out_rgba * 255.0).astype(np.uint8), mode="RGBA")
 
@@ -333,10 +390,22 @@ def apply_chroma_key(
         if bg_path.is_relative_to(bg_root) and bg_path.is_file():
             try:
                 bg_pil = load_oriented_image(bg_path)
-                bg_pil = _fit_background_image(bg_pil, w, h, fit=ck.bg_fit, fallback_color=bg_rgb_tuple)
+                bg_pil = _fit_background_image(
+                    bg_pil,
+                    w,
+                    h,
+                    fit=ck.bg_fit,
+                    fallback_color=bg_rgb_tuple,
+                    scale=ck.bg_scale,
+                    offset_x=ck.bg_offset_x,
+                    offset_y=ck.bg_offset_y,
+                    rotate=ck.bg_rotate,
+                )
                 if ck.bg_blur > 0.1:
                     bg_pil = bg_pil.filter(ImageFilter.GaussianBlur(radius=float(ck.bg_blur)))
                 bg_arr = np.asarray(bg_pil, dtype=np.float32) / 255.0
+                if not ck.bg_color_adjust.is_identity():
+                    bg_arr = _apply_color_adjust_rgb_array(bg_arr, ck.bg_color_adjust)
             except Exception:
                 bg_arr = None
 
@@ -356,7 +425,7 @@ def apply_visual_effects(
     output_dir: Path | None = None,
 ) -> Image.Image:
     out = img
-    if state.chroma_key.enabled:
+    if state.chroma_key.enabled or state.chroma_key.bg_enabled:
         fg_adj = state.color_adjust if state.color_adjust.apply_to == "foreground" else None
         out = apply_chroma_key(out, state.chroma_key, output_dir=output_dir, fg_color_adj=fg_adj)
         if state.color_adjust.apply_to == "all" and not state.color_adjust.is_identity():

@@ -433,7 +433,7 @@ export default function App() {
       updateSelectedState({
         chroma_key: {
           ...prevCk,
-          enabled: true,
+          bg_enabled: true,
           bg_mode: 'image',
           bg_image: uploaded.path,
         },
