@@ -93,6 +93,7 @@ export interface ImageEditState {
   chroma_key?: ChromaKeySettings;
   color_adjust?: ColorAdjustments;
   exported: boolean;
+  exported_file?: string | null;
   excluded: boolean;
 }
 
@@ -236,5 +237,6 @@ export const DEFAULT_EDIT_STATE: ImageEditState = {
   chroma_key: { ...DEFAULT_CHROMA_KEY },
   color_adjust: { ...DEFAULT_COLOR_ADJUST },
   exported: false,
+  exported_file: null,
   excluded: false,
 };

@@ -28,10 +28,12 @@ from image_ops import (
     apply_orientation,
     apply_visual_effects,
     detect_solid_border_crop,
+    export_dir,
     export_image,
     format_auto_export_stem,
     get_image_size,
     inset_crop_box,
+    is_actually_exported,
     list_images,
     load_manifest,
     load_oriented_image,
@@ -303,11 +305,23 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
                 output_format=app_settings.default_output_format,
                 upscaler=app_settings.default_upscaler,
             )
+            exp_root = export_dir(out)
+            exp_sidecar = (
+                (exp_root / rel_dir / f"{path.stem}.txt")
+                if str(rel_dir) != "."
+                else (exp_root / f"{path.stem}.txt")
+            )
             out_sidecar = (out / rel_dir / f"{path.stem}.txt") if str(rel_dir) != "." else (out / f"{path.stem}.txt")
-            for sidecar in (out_sidecar, path.with_suffix(".txt")):
+            for sidecar in (exp_sidecar, out_sidecar, path.with_suffix(".txt")):
                 if sidecar.is_file():
                     state.caption = sidecar.read_text(encoding="utf-8", errors="replace").strip()
                     break
+            session.states[rel] = state
+        actual_exported = is_actually_exported(path, out, state, rel_dir=rel_dir)
+        if state.exported != actual_exported:
+            state.exported = actual_exported
+            if not actual_exported:
+                state.exported_file = None
             session.states[rel] = state
         images.append(
             {
@@ -331,6 +345,7 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
         "project_file": project_record.project_file,
         "workspace_dir": str(ws),
         "output_dir": str(out),
+        "export_dir": str(export_dir(out)),
         "caption_config": project_record.caption_config,
         "thumb_size": project_record.thumb_size,
         "export_auto_rename": project_record.export_auto_rename,
@@ -651,6 +666,7 @@ def export_single(name: str) -> dict[str, Any]:
     state = session.states.get(name, ImageEditState())
     out_img, out_cap, (w, h) = export_image(source, out_dir, state, rel_dir=rel_dir)
     state.exported = True
+    state.exported_file = out_img.resolve().relative_to(out_dir.resolve()).as_posix()
     session.states[name] = state
     session.persist()
     return {
@@ -690,8 +706,9 @@ def export_all(req: BatchExportRequest | None = None) -> dict[str, Any]:
         state = session.states.get(rel, ImageEditState())
         override = format_auto_export_stem(idx, total, rename_prefix) if auto_rename else None
         try:
-            export_image(path, out_dir, state, rel_dir=path.relative_to(ws_root).parent, override_stem=override)
+            out_img, _, _ = export_image(path, out_dir, state, rel_dir=path.relative_to(ws_root).parent, override_stem=override)
             state.exported = True
+            state.exported_file = out_img.resolve().relative_to(out_dir.resolve()).as_posix()
             session.states[rel] = state
             exported += 1
         except Exception as exc:
@@ -703,6 +720,7 @@ def export_all(req: BatchExportRequest | None = None) -> dict[str, Any]:
         "skipped_excluded": skipped_excluded,
         "errors": errors,
         "output_dir": str(out_dir),
+        "export_dir": str(export_dir(out_dir)),
     }
 
 
@@ -759,8 +777,9 @@ async def export_all_ws(websocket: WebSocket) -> None:
     def _export_one(path: Path, rel: str, idx: int) -> None:
         state = session.states.get(rel, ImageEditState())
         override = format_auto_export_stem(idx, total, req.rename_prefix) if req.auto_rename else None
-        export_image(path, out_dir, state, rel_dir=path.relative_to(ws_root).parent, override_stem=override)
+        out_img, _, _ = export_image(path, out_dir, state, rel_dir=path.relative_to(ws_root).parent, override_stem=override)
         state.exported = True
+        state.exported_file = out_img.resolve().relative_to(out_dir.resolve()).as_posix()
         session.states[rel] = state
         session.persist()
 
