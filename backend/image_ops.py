@@ -92,6 +92,7 @@ class ImageEditState(BaseModel):
     chroma_key: ChromaKeySettings = Field(default_factory=ChromaKeySettings)
     color_adjust: ColorAdjustments = Field(default_factory=ColorAdjustments)
     exported: bool = False
+    exported_file: str | None = None
     excluded: bool = False
 
 
@@ -514,6 +515,43 @@ def format_auto_export_stem(index: int, total: int, prefix: str = "") -> str:
     return f"{clean_prefix}{sep}{num}"
 
 
+EXPORT_SUBDIR = "export"
+
+
+def export_dir(output_dir: Path) -> Path:
+    return output_dir / EXPORT_SUBDIR
+
+
+def expected_export_path(
+    source_path: Path,
+    output_dir: Path,
+    state: ImageEditState,
+    rel_dir: Path | None = None,
+    override_stem: str | None = None,
+) -> Path:
+    exp_root = export_dir(output_dir)
+    target_dir = (exp_root / rel_dir) if rel_dir and str(rel_dir) != "." else exp_root
+    stem = (
+        sanitize_export_stem(override_stem)
+        or sanitize_export_stem(state.export_stem)
+        or source_path.stem
+    )
+    return target_dir / f"{stem}.{state.output_format}"
+
+
+def is_actually_exported(
+    source_path: Path,
+    output_dir: Path,
+    state: ImageEditState,
+    rel_dir: Path | None = None,
+) -> bool:
+    exp_root = export_dir(output_dir).resolve()
+    if state.exported_file:
+        cand = (output_dir / state.exported_file).resolve()
+        return cand.is_relative_to(exp_root) and cand.is_file()
+    return expected_export_path(source_path, output_dir, state, rel_dir=rel_dir).resolve().is_file()
+
+
 def export_image(
     source_path: Path,
     output_dir: Path,
@@ -521,7 +559,14 @@ def export_image(
     rel_dir: Path | None = None,
     override_stem: str | None = None,
 ) -> tuple[Path, Path | None, tuple[int, int]]:
-    target_dir = (output_dir / rel_dir) if rel_dir and str(rel_dir) != "." else output_dir
+    out_img_path = expected_export_path(
+        source_path,
+        output_dir,
+        state,
+        rel_dir=rel_dir,
+        override_stem=override_stem,
+    )
+    target_dir = out_img_path.parent
     target_dir.mkdir(parents=True, exist_ok=True)
     base_path = source_path
     if state.inpainted_file:
@@ -532,13 +577,7 @@ def export_image(
     img = load_oriented_image(base_path)
     processed = apply_edits(img, state, output_dir=output_dir)
 
-    stem = (
-        sanitize_export_stem(override_stem)
-        or sanitize_export_stem(state.export_stem)
-        or source_path.stem
-    )
     ext = state.output_format
-    out_img_path = target_dir / f"{stem}.{ext}"
     if ext == "jpg":
         if processed.mode == "RGBA":
             processed = processed.convert("RGB")
@@ -550,7 +589,7 @@ def export_image(
 
     caption_path: Path | None = None
     if state.caption.strip():
-        caption_path = target_dir / f"{stem}.txt"
+        caption_path = target_dir / f"{out_img_path.stem}.txt"
         caption_path.write_text(state.caption.strip(), encoding="utf-8")
 
     return out_img_path, caption_path, processed.size

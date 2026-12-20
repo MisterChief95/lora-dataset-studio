@@ -237,9 +237,9 @@ def test_excluded_image_skipped_in_batch_export_and_bulk_tags(tmp_path: Path, mo
     exp = client.post("/api/export-all").json()
     assert exp["exported_count"] == 1
     assert exp["skipped_excluded"] == 1
-    out_dir = Path(exp["output_dir"])
-    assert (out_dir / "keep.png").is_file()
-    assert not (out_dir / "skip.png").exists()
+    export_root = Path(exp["export_dir"])
+    assert (export_root / "keep.png").is_file()
+    assert not (export_root / "skip.png").exists()
 
 
 def test_bulk_transform_rotate_border_trim_and_auto_trim(tmp_path: Path, monkeypatch):
@@ -352,10 +352,10 @@ def test_nested_subdirectories_mirrored_export_and_inpaint(tmp_path: Path, monke
     # Batch export mirrors both subdirs and never re-scans output/ on rescan
     exp = client.post("/api/export-all").json()
     assert exp["exported_count"] == 2
-    out_dir = Path(exp["output_dir"])
-    assert (out_dir / "outfit_a" / "01.png").is_file()
-    assert (out_dir / "outfit_a" / "01.txt").read_text(encoding="utf-8") == "casual dress"
-    assert (out_dir / "outfit_b" / "01.png").is_file()
+    export_root = Path(exp["export_dir"])
+    assert (export_root / "outfit_a" / "01.png").is_file()
+    assert (export_root / "outfit_a" / "01.txt").read_text(encoding="utf-8") == "casual dress"
+    assert (export_root / "outfit_b" / "01.png").is_file()
 
     # Rescan must still exclude output/
     rescanned = client.post("/api/workspace/rescan").json()
@@ -432,7 +432,7 @@ def test_websocket_batch_export_and_cancel(tmp_path: Path, monkeypatch):
         assert done_msg is not None
         assert done_msg["cancelled"] is True
         assert done_msg["skipped_excluded"] == 1
-        assert (Path(done_msg["output_dir"]) / "a.png").is_file()
+        assert (Path(done_msg["output_dir"]) / "export" / "a.png").is_file()
 
 
 def test_project_preferences_persistence(tmp_path: Path, monkeypatch):
@@ -734,8 +734,8 @@ def test_non_destructive_export_rename_and_auto_number(tmp_path: Path, monkeypat
 
     single = client.post("/api/export/raw_alpha.png")
     assert single.status_code == 200
-    assert (src_dir / "output" / "custom_hero.png").is_file()
-    assert (src_dir / "output" / "custom_hero.txt").read_text(encoding="utf-8") == "1girl, hero"
+    assert (src_dir / "output" / "export" / "custom_hero.png").is_file()
+    assert (src_dir / "output" / "export" / "custom_hero.txt").read_text(encoding="utf-8") == "1girl, hero"
     # Original source filename stays untouched
     assert (src_dir / "raw_alpha.png").is_file()
 
@@ -761,10 +761,23 @@ def test_non_destructive_export_rename_and_auto_number(tmp_path: Path, monkeypat
         assert events[-1]["exported_count"] == 2
         assert events[-1]["skipped_excluded"] == 1
 
-    assert (src_dir / "output" / "test_01.png").is_file()
-    assert (src_dir / "output" / "test_01.txt").read_text(encoding="utf-8") == "1girl, hero"
-    assert (src_dir / "output" / "test_02.png").is_file()
-    assert (src_dir / "output" / "test_02.txt").read_text(encoding="utf-8") == "1boy, sidekick"
+    assert (src_dir / "output" / "export" / "test_01.png").is_file()
+    assert (src_dir / "output" / "export" / "test_01.txt").read_text(encoding="utf-8") == "1girl, hero"
+    assert (src_dir / "output" / "export" / "test_02.png").is_file()
+    assert (src_dir / "output" / "export" / "test_02.txt").read_text(encoding="utf-8") == "1boy, sidekick"
+
+    # Rescan preserves exported=True for auto-renamed files via exported_file
+    rescanned = client.post("/api/workspace/rescan").json()
+    by_name = {img["name"]: img["state"] for img in rescanned["images"]}
+    assert by_name["raw_alpha.png"]["exported"] is True
+    assert by_name["raw_alpha.png"]["exported_file"] == "export/test_01.png"
+
+    # Deleting the exported file on disk makes rescan report exported=False
+    (src_dir / "output" / "export" / "test_01.png").unlink()
+    rescanned2 = client.post("/api/workspace/rescan").json()
+    by_name2 = {img["name"]: img["state"] for img in rescanned2["images"]}
+    assert by_name2["raw_alpha.png"]["exported"] is False
+    assert by_name2["raw_alpha.png"]["exported_file"] is None
 
 
 def test_chroma_key_color_adjust_and_background_upload(tmp_path: Path, monkeypatch):
@@ -964,8 +977,8 @@ def test_remove_project_optional_file_cleanup(tmp_path: Path, monkeypatch):
 
     # Source image & exported image/caption remain untouched
     assert src_img.is_file()
-    assert (out_dir / "hero.png").is_file()
-    assert (out_dir / "hero.txt").is_file()
+    assert (out_dir / "export" / "hero.png").is_file()
+    assert (out_dir / "export" / "hero.txt").is_file()
 
 
 def test_dialog_picker_endpoints(monkeypatch):
