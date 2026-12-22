@@ -12,6 +12,8 @@ import {
   Tag,
 } from 'lucide-react';
 import { api } from '../api';
+import { useBulkSelection, type ImageFilter } from '../imageFilter';
+import { FilterBar } from './FilterBar';
 import type {
   BooruModel,
   BulkTagAction,
@@ -26,6 +28,8 @@ import type {
 import { ThumbnailSizeSlider } from './ThumbnailSizeSlider';
 
 interface BulkTagsViewProps {
+  filter: ImageFilter;
+  onFilterChange: (filter: ImageFilter) => void;
   images: WorkspaceImage[];
   cacheKeys: Record<string, number>;
   bannedTagCount: number;
@@ -54,6 +58,8 @@ function parseTagInput(raw: string): string[] {
 }
 
 export function BulkTagsView({
+  filter,
+  onFilterChange,
   images,
   cacheKeys,
   bannedTagCount,
@@ -68,7 +74,19 @@ export function BulkTagsView({
   onFindReplace,
   onOpenImage,
 }: BulkTagsViewProps) {
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const {
+    selected,
+    setSelected,
+    toggleSelect,
+    toggleSelectAll,
+    allSelected,
+    selectableCount,
+    selectAllLabel,
+    visibleImages,
+    targets,
+    targetNames,
+    scopeLabel,
+  } = useBulkSelection(images, filter);
   const [overwriteExisting, setOverwriteExisting] = useState(false);
   const [addTagsInput, setAddTagsInput] = useState('');
   const [removeTagsInput, setRemoveTagsInput] = useState('');
@@ -76,57 +94,12 @@ export function BulkTagsView({
   const [replaceText, setReplaceText] = useState('');
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [tagFilter, setTagFilter] = useState('');
-  const [folderFilter, setFolderFilter] = useState<string>('__all__');
-  const [showExcluded, setShowExcluded] = useState(false);
   const [busy, setBusy] = useState(false);
-
-  const folderOf = (name: string) =>
-    name.includes('/') ? name.slice(0, name.lastIndexOf('/')) : '(root)';
-
-  const folders = useMemo(() => {
-    const set = new Set<string>();
-    for (const img of images) set.add(folderOf(img.name));
-    return Array.from(set).sort();
-  }, [images]);
-
-  const hasSubfolders = folders.some((f) => f !== '(root)');
-  const folderScoped = useMemo(
-    () =>
-      folderFilter === '__all__'
-        ? images
-        : images.filter((img) => folderOf(img.name) === folderFilter),
-    [images, folderFilter],
-  );
-  const excludedCount = useMemo(
-    () => folderScoped.filter((i) => i.state.excluded).length,
-    [folderScoped],
-  );
-  const visibleImages = useMemo(
-    () => (showExcluded ? folderScoped : folderScoped.filter((i) => !i.state.excluded)),
-    [folderScoped, showExcluded],
-  );
-  const activeImages = useMemo(
-    () => folderScoped.filter((i) => !i.state.excluded),
-    [folderScoped],
-  );
-  const targetNames =
-    selected.size > 0
-      ? Array.from(selected)
-      : folderFilter !== '__all__'
-        ? activeImages.map((i) => i.name)
-        : null;
-  const scopeLabel =
-    selected.size > 0
-      ? `${selected.size} selected`
-      : folderFilter !== '__all__'
-        ? `${activeImages.length} in ${folderFilter}`
-        : `all ${activeImages.length} active images`;
 
   // Compute tag frequency across target images
   const tagCounts = useMemo(() => {
     const map = new Map<string, number>();
-    const subset = selected.size > 0 ? images.filter((i) => selected.has(i.name)) : activeImages;
-    for (const img of subset) {
+    for (const img of targets) {
       const seenInImage = new Set<string>();
       for (const line of img.state.caption.split('\n')) {
         for (const raw of line.split(',')) {
@@ -144,16 +117,7 @@ export function BulkTagsView({
     return Array.from(map.entries())
       .filter(([tag]) => !q || tag.toLowerCase().includes(q))
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  }, [images, selected, tagFilter]);
-
-  const toggleSelect = (name: string) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(name)) next.delete(name);
-      else next.add(name);
-      return next;
-    });
-  };
+  }, [targets, tagFilter]);
 
   const runAction = async (fn: () => Promise<void>) => {
     setBusy(true);
@@ -171,59 +135,22 @@ export function BulkTagsView({
         <div className="px-4 py-2.5 border-b border-zinc-800 bg-zinc-900/50 flex items-center justify-between text-xs">
           <div className="flex items-center gap-2">
             <button
-              onClick={() =>
-                setSelected(
-                  selected.size === activeImages.length
-                    ? new Set()
-                    : new Set(activeImages.map((i) => i.name)),
-                )
-              }
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
+              onClick={toggleSelectAll}
+              disabled={selectableCount === 0}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200"
             >
-              {selected.size === activeImages.length && activeImages.length > 0 ? (
+              {allSelected ? (
                 <CheckSquare className="w-3.5 h-3.5 text-indigo-400" />
               ) : (
                 <Square className="w-3.5 h-3.5 text-zinc-400" />
               )}
-              {selected.size === activeImages.length && activeImages.length > 0
-                ? 'Clear Selection'
-                : 'Select All'}
+              {selectAllLabel}
             </button>
             <span className="text-zinc-400">
               Applying edits to: <strong className="text-zinc-200">{scopeLabel}</strong>
             </span>
           </div>
           <div className="flex items-center gap-2">
-            {hasSubfolders && (
-              <select
-                value={folderFilter}
-                onChange={(e) => {
-                  setFolderFilter(e.target.value);
-                  setSelected(new Set());
-                }}
-                title="Filter by subfolder"
-                className="bg-zinc-950 border border-zinc-800 rounded-md px-2 py-1 text-xs text-zinc-200 focus:outline-none focus:border-indigo-500 max-w-[180px]"
-              >
-                <option value="__all__">All folders ({folders.length})</option>
-                {folders.map((f) => (
-                  <option key={f} value={f}>
-                    {f}
-                  </option>
-                ))}
-              </select>
-            )}
-            {excludedCount > 0 && (
-              <button
-                onClick={() => setShowExcluded((v) => !v)}
-                className={`px-2 py-1 rounded text-[11px] font-medium transition-colors ${
-                  showExcluded
-                    ? 'bg-red-900/60 text-red-200'
-                    : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-400'
-                }`}
-              >
-                {showExcluded ? `Hide excluded (${excludedCount})` : `Show excluded (${excludedCount})`}
-              </button>
-            )}
             {selected.size > 0 && (
               <button
                 onClick={() => setSelected(new Set())}
@@ -236,7 +163,14 @@ export function BulkTagsView({
           </div>
         </div>
 
+        <div className="px-4 py-2 border-b border-zinc-800 bg-zinc-900/30">
+          <FilterBar images={images} filter={filter} onChange={onFilterChange} />
+        </div>
+
         <div className="flex-1 overflow-y-auto p-4">
+          {images.length > 0 && visibleImages.length === 0 && (
+            <div className="text-center py-16 text-xs text-zinc-500">No images match the filter.</div>
+          )}
           <div
             className="grid gap-3"
             style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${thumbSize}px, 1fr))` }}
@@ -443,7 +377,7 @@ export function BulkTagsView({
           )}
 
           <button
-            disabled={busy || captioning || activeImages.length === 0}
+            disabled={busy || captioning || targetNames.length === 0}
             onClick={() =>
               runAction(() =>
                 onBatchCaption(
@@ -478,7 +412,7 @@ export function BulkTagsView({
           />
           <div className="grid grid-cols-2 gap-1.5">
             <button
-              disabled={busy || !addTagsInput.trim() || images.length === 0}
+              disabled={busy || !addTagsInput.trim() || targetNames.length === 0}
               onClick={() =>
                 runAction(async () => {
                   await onBulkAction('add_prefix', parseTagInput(addTagsInput), targetNames);
@@ -490,7 +424,7 @@ export function BulkTagsView({
               Prepend (Start)
             </button>
             <button
-              disabled={busy || !addTagsInput.trim() || images.length === 0}
+              disabled={busy || !addTagsInput.trim() || targetNames.length === 0}
               onClick={() =>
                 runAction(async () => {
                   await onBulkAction('add_suffix', parseTagInput(addTagsInput), targetNames);
@@ -519,7 +453,7 @@ export function BulkTagsView({
           />
           <div className="grid grid-cols-2 gap-1.5">
             <button
-              disabled={busy || !removeTagsInput.trim() || images.length === 0}
+              disabled={busy || !removeTagsInput.trim() || targetNames.length === 0}
               onClick={() =>
                 runAction(async () => {
                   await onBulkAction('remove_tags', parseTagInput(removeTagsInput), targetNames);
@@ -531,7 +465,7 @@ export function BulkTagsView({
               Remove Listed
             </button>
             <button
-              disabled={busy || bannedTagCount === 0 || images.length === 0}
+              disabled={busy || bannedTagCount === 0 || targetNames.length === 0}
               onClick={() =>
                 runAction(() => onBulkAction('strip_banned', [], targetNames))
               }
@@ -577,7 +511,7 @@ export function BulkTagsView({
               Case sensitive
             </label>
             <button
-              disabled={busy || !findText || images.length === 0}
+              disabled={busy || !findText || targetNames.length === 0}
               onClick={() =>
                 runAction(() => onFindReplace(findText, replaceText, caseSensitive, targetNames))
               }

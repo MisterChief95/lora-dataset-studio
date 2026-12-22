@@ -110,3 +110,4 @@ run.bat
 - **Keep `EditorCanvas` zoom/pan independent of `state` edits:** Only reset zoom/pan on `imageName` change, never when tweaking sliders or drawing masks.
 - **After MCP/REST tag edits while the UI is open:** Users must click **Rescan** in the Gallery to refresh in-memory frontend state.
 - **Verify changes:** Run both `pytest` and `pnpm --dir frontend run build` after any backend/frontend change.
+- **Keep verification cheap:** Checker/reviewer agents verify by reading the diff and running `pytest` and the frontend build. No headless-browser harnesses, mock APIs or screenshots unless the user asks. Report what stayed untested instead.

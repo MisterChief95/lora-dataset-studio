@@ -11,28 +11,20 @@ import {
   FolderOpen,
   FolderPlus,
   RefreshCw,
-  Search,
   Sparkles,
   Tag,
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { filterImages, type ImageFilter } from '../imageFilter';
+import { FilterBar } from './FilterBar';
 import type { ExportMode, ProjectRecord, ThumbnailFit, WorkspaceImage } from '../types';
 import { InlineExportName } from './InlineExportName';
 import { ThumbnailSizeSlider } from './ThumbnailSizeSlider';
 
-type StatusFilter =
-  | 'all'
-  | 'tagged'
-  | 'untagged'
-  | 'cropped'
-  | 'inpainted'
-  | 'masked'
-  | 'unmasked'
-  | 'exported'
-  | 'excluded';
-
 interface GalleryLandingProps {
+  filter: ImageFilter;
+  onFilterChange: (filter: ImageFilter) => void;
   projectName: string | null;
   workspaceDir: string | null;
   outputDir: string | null;
@@ -109,30 +101,10 @@ export function GalleryLanding({
   onCloseProject,
   orphanCount,
   onPruneOrphans,
+  filter,
+  onFilterChange,
 }: GalleryLandingProps) {
-  const [query, setQuery] = useState('');
-  const [filter, setFilter] = useState<StatusFilter>('all');
-  const [folderFilter, setFolderFilter] = useState<string>('__all__');
   const [pruningOrphans, setPruningOrphans] = useState(false);
-
-  const folderOf = (name: string) =>
-    name.includes('/') ? name.slice(0, name.lastIndexOf('/')) : '(root)';
-
-  const folders = useMemo(() => {
-    const set = new Set<string>();
-    for (const img of images) set.add(folderOf(img.name));
-    return Array.from(set).sort();
-  }, [images]);
-
-  const hasSubfolders = folders.some((f) => f !== '(root)');
-
-  const folderScoped = useMemo(
-    () =>
-      folderFilter === '__all__'
-        ? images
-        : images.filter((img) => folderOf(img.name) === folderFilter),
-    [images, folderFilter],
-  );
 
   // Projects Home form state
   const [newProjName, setNewProjName] = useState('');
@@ -170,38 +142,6 @@ export function GalleryLanding({
     }
   };
 
-  const counts = useMemo(() => {
-    let tagged = 0;
-    let cropped = 0;
-    let inpainted = 0;
-    let masked = 0;
-    let exported = 0;
-    let excluded = 0;
-    for (const img of folderScoped) {
-      if (img.state.excluded) {
-        excluded++;
-        continue;
-      }
-      if (img.state.caption.trim()) tagged++;
-      if (img.state.crop !== null) cropped++;
-      if (img.state.inpainted_file) inpainted++;
-      if (img.state.mask_file) masked++;
-      if (img.state.exported) exported++;
-    }
-    const active = folderScoped.length - excluded;
-    return {
-      all: folderScoped.length,
-      tagged,
-      untagged: active - tagged,
-      cropped,
-      inpainted,
-      masked,
-      unmasked: active - masked,
-      exported,
-      excluded,
-    };
-  }, [folderScoped]);
-
   // Images in one folder that would export under one name, e.g. a.jpg and a.png
   const nameClashes = useMemo(() => {
     const groups = new Map<string, string[]>();
@@ -217,35 +157,7 @@ export function GalleryLanding({
     return [...groups.values()].filter((names) => names.length > 1);
   }, [images]);
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return folderScoped.filter((img) => {
-      const hasTags = img.state.caption.trim().length > 0;
-      const isCropped = img.state.crop !== null;
-      const isInpainted = Boolean(img.state.inpainted_file);
-      const isMasked = Boolean(img.state.mask_file);
-      const isExported = img.state.exported;
-      const isExcluded = img.state.excluded;
-
-      if (filter === 'excluded') {
-        if (!isExcluded) return false;
-      } else {
-        if (filter === 'tagged' && (!hasTags || isExcluded)) return false;
-        if (filter === 'untagged' && (hasTags || isExcluded)) return false;
-        if (filter === 'cropped' && (!isCropped || isExcluded)) return false;
-        if (filter === 'inpainted' && (!isInpainted || isExcluded)) return false;
-        if (filter === 'masked' && (!isMasked || isExcluded)) return false;
-        if (filter === 'unmasked' && (isMasked || isExcluded)) return false;
-        if (filter === 'exported' && (!isExported || isExcluded)) return false;
-      }
-
-      if (!q) return true;
-      return (
-        img.name.toLowerCase().includes(q) ||
-        img.state.caption.toLowerCase().includes(q)
-      );
-    });
-  }, [folderScoped, query, filter]);
+  const filtered = useMemo(() => filterImages(images, filter), [images, filter]);
 
   // No project loaded -> Projects Home
   if (!workspaceDir) {
@@ -553,61 +465,7 @@ export function GalleryLanding({
           </button>
         </div>
 
-        <div className="relative w-56">
-          <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search filename or tags..."
-            className="w-full bg-zinc-950 border border-zinc-800 rounded-md pl-8 pr-2.5 py-1.5 text-xs text-zinc-200 placeholder:text-zinc-500 focus:outline-none focus:border-indigo-500"
-          />
-        </div>
-
-        {hasSubfolders && (
-          <select
-            value={folderFilter}
-            onChange={(e) => setFolderFilter(e.target.value)}
-            title="Filter by subfolder"
-            className="bg-zinc-950 border border-zinc-800 rounded-md px-2.5 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-indigo-500 max-w-[200px]"
-          >
-            <option value="__all__">All folders ({folders.length})</option>
-            {folders.map((f) => (
-              <option key={f} value={f}>
-                {f}
-              </option>
-            ))}
-          </select>
-        )}
-
-        {/* Filter pills */}
-        <div className="flex flex-wrap items-center gap-1.5 text-xs">
-          {(
-            [
-              { id: 'all', label: 'All', count: counts.all },
-              { id: 'tagged', label: 'Tags', count: counts.tagged },
-              { id: 'untagged', label: 'No Tags', count: counts.untagged },
-              { id: 'cropped', label: 'Cropped', count: counts.cropped },
-              { id: 'inpainted', label: 'Inpainted', count: counts.inpainted },
-              { id: 'masked', label: 'Masked', count: counts.masked },
-              { id: 'unmasked', label: 'Unmasked', count: counts.unmasked },
-              { id: 'exported', label: 'Exported', count: counts.exported },
-              { id: 'excluded', label: 'Excluded', count: counts.excluded },
-            ] as { id: StatusFilter; label: string; count: number }[]
-          ).map((f) => (
-            <button
-              key={f.id}
-              onClick={() => setFilter(f.id)}
-              className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors ${
-                filter === f.id
-                  ? 'bg-indigo-600 text-white'
-                  : 'bg-zinc-800/90 text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800'
-              }`}
-            >
-              {f.label} <span className="opacity-75 ml-0.5">{f.count}</span>
-            </button>
-          ))}
-        </div>
+        <FilterBar images={images} filter={filter} onChange={onFilterChange} />
 
         <div className="ml-auto flex items-center gap-2">
           <ThumbnailSizeSlider value={thumbSize} onChange={onThumbSizeChange} />
