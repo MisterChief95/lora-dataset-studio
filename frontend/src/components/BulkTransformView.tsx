@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import {
   CheckSquare,
   Crop,
@@ -12,6 +12,8 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { useBulkSelection, type ImageFilter } from '../imageFilter';
+import { FilterBar } from './FilterBar';
 import type {
   BulkTransformRequest,
   ThumbnailFit,
@@ -22,6 +24,8 @@ import type {
 import { ThumbnailSizeSlider } from './ThumbnailSizeSlider';
 
 interface BulkTransformViewProps {
+  filter: ImageFilter;
+  onFilterChange: (filter: ImageFilter) => void;
   images: WorkspaceImage[];
   cacheKeys: Record<string, number>;
   thumbSize: number;
@@ -32,6 +36,8 @@ interface BulkTransformViewProps {
 }
 
 export function BulkTransformView({
+  filter,
+  onFilterChange,
   images,
   cacheKeys,
   thumbSize,
@@ -40,9 +46,19 @@ export function BulkTransformView({
   onBulkTransform,
   onOpenImage,
 }: BulkTransformViewProps) {
-  const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [folderFilter, setFolderFilter] = useState<string>('__all__');
-  const [showExcluded, setShowExcluded] = useState(false);
+  const {
+    selected,
+    setSelected,
+    toggleSelect,
+    toggleSelectAll,
+    allSelected,
+    selectableCount,
+    selectAllLabel,
+    visibleImages,
+    targets,
+    targetNames,
+    scopeLabel,
+  } = useBulkSelection(images, filter);
   const [busy, setBusy] = useState(false);
 
   // Border trim controls
@@ -60,57 +76,6 @@ export function BulkTransformView({
   const [upscaler, setUpscaler] = useState<UpscalerMode>('lanczos');
   const [upscalePreset, setUpscalePreset] = useState<UpscalePreset>('4x-ultrasharp');
   const [upscalePath, setUpscalePath] = useState('');
-
-  const folderOf = (name: string) =>
-    name.includes('/') ? name.slice(0, name.lastIndexOf('/')) : '(root)';
-
-  const folders = useMemo(() => {
-    const set = new Set<string>();
-    for (const img of images) set.add(folderOf(img.name));
-    return Array.from(set).sort();
-  }, [images]);
-
-  const hasSubfolders = folders.some((f) => f !== '(root)');
-  const folderScoped = useMemo(
-    () =>
-      folderFilter === '__all__'
-        ? images
-        : images.filter((img) => folderOf(img.name) === folderFilter),
-    [images, folderFilter],
-  );
-  const excludedCount = useMemo(
-    () => folderScoped.filter((i) => i.state.excluded).length,
-    [folderScoped],
-  );
-  const visibleImages = useMemo(
-    () => (showExcluded ? folderScoped : folderScoped.filter((i) => !i.state.excluded)),
-    [folderScoped, showExcluded],
-  );
-  const activeImages = useMemo(
-    () => folderScoped.filter((i) => !i.state.excluded),
-    [folderScoped],
-  );
-  const targetNames =
-    selected.size > 0
-      ? Array.from(selected)
-      : folderFilter !== '__all__'
-        ? activeImages.map((i) => i.name)
-        : null;
-  const scopeLabel =
-    selected.size > 0
-      ? `${selected.size} selected`
-      : folderFilter !== '__all__'
-        ? `${activeImages.length} in ${folderFilter}`
-        : `all ${activeImages.length} active images`;
-
-  const toggleSelect = (name: string) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      if (next.has(name)) next.delete(name);
-      else next.add(name);
-      return next;
-    });
-  };
 
   const run = async (patch: BulkTransformRequest) => {
     setBusy(true);
@@ -136,23 +101,16 @@ export function BulkTransformView({
         <div className="px-4 py-2.5 border-b border-zinc-800 bg-zinc-900/50 flex items-center justify-between text-xs gap-2">
           <div className="flex items-center gap-2">
             <button
-              onClick={() =>
-                setSelected(
-                  selected.size === activeImages.length
-                    ? new Set()
-                    : new Set(activeImages.map((i) => i.name)),
-                )
-              }
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
+              onClick={toggleSelectAll}
+              disabled={selectableCount === 0}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200"
             >
-              {selected.size === activeImages.length && activeImages.length > 0 ? (
+              {allSelected ? (
                 <CheckSquare className="w-3.5 h-3.5 text-indigo-400" />
               ) : (
                 <Square className="w-3.5 h-3.5 text-zinc-400" />
               )}
-              {selected.size === activeImages.length && activeImages.length > 0
-                ? 'Clear Selection'
-                : 'Select All'}
+              {selectAllLabel}
             </button>
             <span className="text-zinc-400">
               Applying transforms to: <strong className="text-zinc-200">{scopeLabel}</strong>
@@ -160,36 +118,6 @@ export function BulkTransformView({
           </div>
 
           <div className="flex items-center gap-2">
-            {hasSubfolders && (
-              <select
-                value={folderFilter}
-                onChange={(e) => {
-                  setFolderFilter(e.target.value);
-                  setSelected(new Set());
-                }}
-                title="Filter by subfolder"
-                className="bg-zinc-950 border border-zinc-800 rounded-md px-2 py-1 text-xs text-zinc-200 focus:outline-none focus:border-indigo-500 max-w-[180px]"
-              >
-                <option value="__all__">All folders ({folders.length})</option>
-                {folders.map((f) => (
-                  <option key={f} value={f}>
-                    {f}
-                  </option>
-                ))}
-              </select>
-            )}
-            {excludedCount > 0 && (
-              <button
-                onClick={() => setShowExcluded((v) => !v)}
-                className={`px-2 py-1 rounded text-[11px] font-medium transition-colors ${
-                  showExcluded
-                    ? 'bg-red-900/60 text-red-200'
-                    : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-400'
-                }`}
-              >
-                {showExcluded ? `Hide excluded (${excludedCount})` : `Show excluded (${excludedCount})`}
-              </button>
-            )}
             {selected.size > 0 && (
               <button
                 onClick={() => setSelected(new Set())}
@@ -202,7 +130,14 @@ export function BulkTransformView({
           </div>
         </div>
 
+        <div className="px-4 py-2 border-b border-zinc-800 bg-zinc-900/30">
+          <FilterBar images={images} filter={filter} onChange={onFilterChange} />
+        </div>
+
         <div className="flex-1 overflow-y-auto p-4">
+          {images.length > 0 && visibleImages.length === 0 && (
+            <div className="text-center py-16 text-xs text-zinc-500">No images match the filter.</div>
+          )}
           <div
             className="grid gap-3"
             style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${thumbSize}px, 1fr))` }}
@@ -299,21 +234,21 @@ export function BulkTransformView({
           </h3>
           <div className="grid grid-cols-3 gap-1.5">
             <button
-              disabled={busy || images.length === 0}
+              disabled={busy || targetNames.length === 0}
               onClick={() => run({ rotate_delta: 270 })}
               className="flex items-center justify-center gap-1 py-2 rounded-md bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200"
             >
               <RotateCcw className="w-3.5 h-3.5" /> -90°
             </button>
             <button
-              disabled={busy || images.length === 0}
+              disabled={busy || targetNames.length === 0}
               onClick={() => run({ rotate_delta: 90 })}
               className="flex items-center justify-center gap-1 py-2 rounded-md bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200"
             >
               <RotateCw className="w-3.5 h-3.5" /> +90°
             </button>
             <button
-              disabled={busy || images.length === 0}
+              disabled={busy || targetNames.length === 0}
               onClick={() => run({ rotate_delta: 180 })}
               className="py-2 rounded-md bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200"
             >
@@ -322,21 +257,21 @@ export function BulkTransformView({
           </div>
           <div className="grid grid-cols-3 gap-1.5">
             <button
-              disabled={busy || images.length === 0}
+              disabled={busy || targetNames.length === 0}
               onClick={() => run({ flip_h: true })}
               className="flex items-center justify-center gap-1 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200"
             >
               <FlipHorizontal className="w-3.5 h-3.5" /> Flip H
             </button>
             <button
-              disabled={busy || images.length === 0}
+              disabled={busy || targetNames.length === 0}
               onClick={() => run({ flip_v: true })}
               className="flex items-center justify-center gap-1 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200"
             >
               <FlipVertical className="w-3.5 h-3.5" /> Flip V
             </button>
             <button
-              disabled={busy || images.length === 0}
+              disabled={busy || targetNames.length === 0}
               onClick={() => run({ set_rotate90: 0, flip_h: false, flip_v: false, straighten: 0 })}
               className="py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-400 hover:text-zinc-200"
             >
@@ -404,7 +339,7 @@ export function BulkTransformView({
 
           <div className="grid grid-cols-2 gap-1.5">
             <button
-              disabled={busy || images.length === 0}
+              disabled={busy || targetNames.length === 0}
               onClick={() =>
                 run({
                   border_trim: {
@@ -421,7 +356,7 @@ export function BulkTransformView({
               Apply Border Trim
             </button>
             <button
-              disabled={busy || images.length === 0}
+              disabled={busy || targetNames.length === 0}
               onClick={() => run({ clear_crop: true })}
               className="flex items-center justify-center gap-1 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-300"
             >
@@ -448,7 +383,7 @@ export function BulkTransformView({
               className="w-full accent-indigo-500"
             />
             <button
-              disabled={busy || images.length === 0}
+              disabled={busy || targetNames.length === 0}
               onClick={() =>
                 run({ auto_trim_border: true, auto_trim_tolerance: autoTolerance })
               }
@@ -540,7 +475,7 @@ export function BulkTransformView({
           )}
 
           <button
-            disabled={busy || images.length === 0}
+            disabled={busy || targetNames.length === 0}
             onClick={() =>
               run({
                 apply_target_mp: true,
@@ -560,7 +495,7 @@ export function BulkTransformView({
         {/* Reset */}
         <section className="pt-3 border-t border-zinc-800">
           <button
-            disabled={busy || images.length === 0}
+            disabled={busy || targetNames.length === 0}
             onClick={() => run({ reset_transforms: true })}
             className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-md bg-zinc-800 hover:bg-red-900/60 disabled:opacity-40 text-zinc-300 hover:text-red-200"
           >

@@ -29,7 +29,8 @@ import {
   type EditorCanvasHandle,
 } from './components/EditorCanvas';
 import { GalleryLanding } from './components/GalleryLanding';
-import { DEFAULT_SIDEBAR_FILTER, filterImages, GallerySidebar } from './components/GallerySidebar';
+import { GallerySidebar } from './components/GallerySidebar';
+import { DEFAULT_IMAGE_FILTER, filterImages } from './imageFilter';
 import { InlineExportName } from './components/InlineExportName';
 import { InpaintPanel } from './components/InpaintPanel';
 import { MaskPanel } from './components/MaskPanel';
@@ -97,7 +98,9 @@ export default function App() {
   const [orphanCount, setOrphanCount] = useState(0);
   const [images, setImages] = useState<WorkspaceImage[]>([]);
   const [selectedName, setSelectedName] = useState<string | null>(null);
-  const [sidebarFilter, setSidebarFilter] = useState(DEFAULT_SIDEBAR_FILTER);
+  const [sidebarFilter, setSidebarFilter] = useState(DEFAULT_IMAGE_FILTER);
+  // Shared by the Gallery and the bulk pages; the editor sidebar keeps its own.
+  const [pageFilter, setPageFilter] = useState(DEFAULT_IMAGE_FILTER);
   const [cacheKeys, setCacheKeys] = useState<Record<string, number>>({});
   const [view, setView] = useState<AppView>('gallery');
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
@@ -356,7 +359,8 @@ export default function App() {
     setOutputInput(data.output_dir);
     setOrphanCount(data.orphan_count ?? 0);
     setImages(data.images);
-    setSidebarFilter(DEFAULT_SIDEBAR_FILTER);
+    setSidebarFilter(DEFAULT_IMAGE_FILTER);
+    setPageFilter(DEFAULT_IMAGE_FILTER);
     setUnpinnedName(null);
     setSelectedName((data.images.find((i) => !i.state.excluded) ?? data.images[0])?.name ?? null);
     setCaptionCfg({ ...DEFAULT_CAPTION_CFG, ...(data.caption_config ?? {}) });
@@ -1496,6 +1500,8 @@ export default function App() {
       {/* Main Body */}
       {view === 'gallery' ? (
         <GalleryLanding
+          filter={pageFilter}
+          onFilterChange={setPageFilter}
           projectName={projectName}
           workspaceDir={workspaceDir}
           outputDir={outputDir}
@@ -1529,6 +1535,8 @@ export default function App() {
         />
       ) : view === 'bulk-transform' ? (
         <BulkTransformView
+          filter={pageFilter}
+          onFilterChange={setPageFilter}
           images={images}
           cacheKeys={cacheKeys}
           thumbSize={thumbSize}
@@ -1539,6 +1547,8 @@ export default function App() {
         />
       ) : view === 'bulk-tags' ? (
         <BulkTagsView
+          filter={pageFilter}
+          onFilterChange={setPageFilter}
           images={images}
           cacheKeys={cacheKeys}
           bannedTagCount={settings.banned_tags.length}
