@@ -16,7 +16,7 @@ import shutil
 import socket
 import threading
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Container, Iterable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -109,8 +109,6 @@ app = FastAPI(title="LoRA Dataset Studio API", lifespan=_lifespan)
 _ALLOWED_ORIGINS = [
     "http://127.0.0.1:8000",
     "http://localhost:8000",
-    "http://127.0.0.1:5173",
-    "http://localhost:5173",
 ]
 _MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MiB
 # Checked before the body is read; room for a base64-encoded upload plus its JSON wrapper
@@ -206,6 +204,8 @@ class _TrustedAccessMiddleware:
             error = Response("Cross-origin request rejected.", 403)
         elif remote and scope["path"].startswith(("/mcp", "/api/dialog")):
             error = Response("This is only available on the computer running the app.", 403)
+        elif remote and b"transfer-encoding" in headers:
+            error = Response("Send a Content-Length header.", 411)  # or the size limit below is bypassed
         elif length.isdigit() and int(length) > _MAX_BODY_BYTES:
             error = Response("Request body is too large.", 413)
         else:
@@ -349,6 +349,14 @@ def _canonical_name(endpoint):
         return endpoint(rel, *args, **kwargs)
 
     return wrapper
+
+
+def _is_orphan(key: str, ws: Path, live: Container[str]) -> bool:
+    """Gone from the source folder. Images behind a link out of the dataset are unlisted but still there."""
+    if key in live:
+        return False
+    path = ws / key
+    return not (path.is_file() and not path.resolve().is_relative_to(ws.resolve()))
 
 
 def _claimed_exports() -> set[str]:
@@ -771,7 +779,7 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
             }
         )
 
-    orphan_count = sum(1 for k in session.states if k not in live_keys)
+    orphan_count = sum(1 for k in session.states if _is_orphan(k, ws, live_keys))
 
     project_record = write_and_record_project(
         name=req.project_name or ws.name,
@@ -1241,7 +1249,7 @@ def prune_orphans(req: PruneOrphansRequest | None = None) -> dict[str, Any]:
     if not live_keys and session.states:
         # A drive that mounted empty looks exactly like every image having been deleted
         raise HTTPException(status_code=409, detail="No images found in the source folder; not pruning everything.")
-    orphan_keys = [k for k in list(session.states.keys()) if k not in live_keys]
+    orphan_keys = [k for k in list(session.states.keys()) if _is_orphan(k, ws, live_keys)]
 
     deleted_files: list[str] = []
     for key in orphan_keys:
@@ -2753,7 +2761,7 @@ def get_dataset_overview() -> dict[str, Any]:
             "masked": sum(1 for _, st in active if st.mask_file),
             "inpainted": sum(1 for _, st in active if st.inpainted_file),
             "exported": sum(1 for _, st in active if st.exported),
-            "orphaned_edits": sum(1 for key in session.states if key not in images),
+            "orphaned_edits": sum(1 for key in session.states if _is_orphan(key, ws, images)),
         },
         "output_megapixels": dict(megapixels),
         "output_aspect_ratios": dict(aspects),

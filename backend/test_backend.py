@@ -2416,7 +2416,12 @@ def test_other_websites_cannot_reach_the_api(tmp_path: Path, monkeypatch):
                 pass
     assert client.get("/api/health", headers={"Host": "evil.example"}).status_code == 400
 
-    for origin in ("http://127.0.0.1:8000", "http://localhost:5173"):
+    # Dev mode is same-origin (the Vite proxy keeps Host); another port on this computer is not ours
+    vite = {"Origin": "http://localhost:5173"}
+    assert client.post("/api/workspace/rescan", headers=vite).status_code == 403
+    assert client.post("/api/workspace/rescan", headers={**vite, "Host": "localhost:5173"}).status_code == 200
+
+    for origin in ("http://127.0.0.1:8000",):
         assert client.post("/api/workspace/rescan", headers={"Origin": origin}).status_code == 200
         with client.websocket_connect("/api/ws/export-all", headers={"Origin": origin}) as ws:
             ws.send_json({})
@@ -2637,6 +2642,9 @@ def test_accept_lan_allows_local_network_devices_only(tmp_path: Path, monkeypatc
     for address, allowed in (("192.168.1.50", False), ("127.0.0.1", True)):
         peer = TestClient(main.app, base_url="http://127.0.0.1:8000", client=(address, 5000))
         assert (peer.post("/mcp", json={}).status_code != 403) is allowed
+        # A chunked body has no Content-Length to limit, so LAN devices may not send one
+        chunked = peer.post("/api/workspace/rescan", headers={"Transfer-Encoding": "chunked"})
+        assert (chunked.status_code == 411) is not allowed
 
 
 def _set_format(fmt: str) -> None:
@@ -2836,6 +2844,40 @@ def test_links_out_of_the_dataset_are_not_listed(tmp_path: Path, monkeypatch):
         else:
             link.symlink_to(target, target_is_directory=True)
     assert [p.name for p in list_images(ws)] == ["a.png"]
+
+
+def test_edits_of_images_behind_links_out_of_the_dataset_are_not_orphans(tmp_path: Path, monkeypatch):
+    import subprocess
+    import sys
+
+    src = _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    (src / "sub").mkdir()
+    Image.new("RGB", (200, 100), BLUE).save(src / "sub" / "b.png")
+    client.post("/api/workspace/rescan")
+    _caption("sub/b.png", caption="precious")
+    outside = tmp_path / "moved_out"
+    (src / "sub").rename(outside)
+    if sys.platform == "win32":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(src / "sub"), str(outside)], check=True, capture_output=True)
+    else:
+        (src / "sub").symlink_to(outside, target_is_directory=True)
+
+    rescanned = client.post("/api/workspace/rescan").json()
+    assert [i["name"] for i in rescanned["images"]] == ["a.png"]
+    assert rescanned["orphan_count"] == 0
+    assert client.get("/api/dataset/overview").json()["counts"]["orphaned_edits"] == 0
+    assert client.post("/api/project/prune-orphans").json()["pruned_count"] == 0
+
+    (outside / "b.png").unlink()  # really gone
+    assert client.post("/api/project/prune-orphans").json()["pruned_entries"] == ["sub/b.png"]
+
+
+def test_atomic_writes_allow_long_file_names(tmp_path: Path):
+    from settings_store import atomic_path
+
+    with atomic_path(tmp_path / ("x" * 100 + ".png")) as tmp:
+        assert len(tmp.name) < 32 and tmp.suffix == ".tmp"
+        tmp.write_bytes(b"ok")
 
 
 def test_batch_caption_keeps_a_caption_written_while_it_ran(tmp_path: Path, monkeypatch):

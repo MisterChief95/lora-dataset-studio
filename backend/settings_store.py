@@ -25,7 +25,7 @@ _CACHE_BANNED_KEYS: frozenset[str] = frozenset()
 @contextmanager
 def atomic_path(path: Path) -> Iterator[Path]:
     """Yield a temp path that replaces `path` once fully written, so a crash never leaves a truncated file."""
-    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    tmp = path.with_name(f".{uuid.uuid4().hex[:12]}.tmp")  # short: long target names must still fit
     try:
         yield tmp
         with open(tmp, "rb+") as f:

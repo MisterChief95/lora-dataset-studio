@@ -59,6 +59,9 @@ import {
   type WorkspaceInfo,
 } from './types';
 
+// The server will never accept these, so retrying would block everything that waits for saves
+const isRejected = (err: unknown) => err instanceof ApiError && [403, 404, 422].includes(err.status);
+
 const DEFAULT_CAPTION_CFG: CaptionRequest = {
   mode: 'booru',
   booru_model: 'pixai_v1',
@@ -150,6 +153,7 @@ export default function App() {
   const unsentRef = useRef<Record<string, Partial<ImageEditState>>>({});
   const failedMasksRef = useRef<Record<string, string>>({});
   const maskInFlightRef = useRef(0);
+  const editCountRef = useRef(0); // bumped by every local edit; an external reload that raced one is stale
   const projectRef = useRef<{ id: string | null; revision: number }>({ id: null, revision: 0 });
   const resyncRef = useRef<(h: HealthInfo) => void>(() => {});
   const settingsLoadedRef = useRef(false);
@@ -475,11 +479,21 @@ export default function App() {
       const switched = external && resyncTargetRef.current !== projectRef.current.id;
       if (!switched && !(await flushAllOrDiscard())) return;
       const prevCount = images.length;
+      const edits = editCountRef.current;
       const data = await api.rescanWorkspace();
       if (data.project_id !== projectRef.current.id) {
+        // Drop the old project's debounced writes so they cannot land in the new one
+        canvasRef.current?.cancelPendingTrainingMaskSave();
+        if (prefsTimerRef.current) window.clearTimeout(prefsTimerRef.current);
+        pendingPrefsRef.current = null;
         applyOpenedWorkspace(data);
         showStatus(`Another project was opened outside this window: now showing "${data.project_name}"`);
         return;
+      }
+      if (external) {
+        await canvasRef.current?.flushTrainingMask();
+        // Edited while the request ran: this snapshot is older. Keep the revision so the next poll retries.
+        if (editCountRef.current !== edits) return;
       }
       projectRef.current.revision = data.revision;
       setCacheKeys((prev) => {
@@ -513,6 +527,7 @@ export default function App() {
           ? 'Reloaded changes made outside this window'
           : `Rescanned "${data.project_name}": ${data.images.length} images${diffNote}`,
       );
+      if (data.warnings?.length) showError(data.warnings.join(' '));
     } catch (err) {
       showError(err);
     } finally {
@@ -553,6 +568,7 @@ export default function App() {
         refreshThumb ||= superseded.refresh;
       }
       unsentRef.current[name] = { ...unsentRef.current[name], ...patch };
+      editCountRef.current += 1;
 
       let syncSeq = 0;
       let preFlush: Promise<void> = Promise.resolve();
@@ -564,6 +580,18 @@ export default function App() {
         // Read the queue right after the flush (which appends synchronously), so later commits
         // that wait on this state save are not part of what it awaits.
         const flushed = canvasRef.current?.flushTrainingMask();
+        // A failed mask was painted under the old orientation: last chance to save it, else drop it
+        const project = projectRef.current.id;
+        const priorSave = stateSavePromiseRef.current;
+        maskSaveQueueRef.current = maskSaveQueueRef.current.then(async () => {
+          await priorSave;
+          const png = failedMasksRef.current[name];
+          if (!png || projectRef.current.id !== project) return;
+          await api
+            .saveTrainingMask(name, png, 'post_orientation')
+            .catch((err) => showError(`Unsaved mask strokes for ${name} were discarded: ${err.message}`));
+          delete failedMasksRef.current[name];
+        });
         const queued = maskSaveQueueRef.current;
         preFlush = (async () => {
           await flushed;
@@ -594,7 +622,7 @@ export default function App() {
             setMaskCacheKeys((k) => ({ ...k, [name]: (k[name] ?? 0) + 1 }));
           }
         } catch (err) {
-          if (projectRef.current.id === project) {
+          if (projectRef.current.id === project && !isRejected(err)) {
             unsentRef.current[name] = { ...body, ...unsentRef.current[name] };
           }
           showError(err);
@@ -635,9 +663,20 @@ export default function App() {
   // Call before anything that reads state on the server. Throws if an edit still cannot be saved.
   const flushStateSaves = useCallback(async () => {
     await allStateSavesRef.current;
-    for (const [name, body] of Object.entries(unsentRef.current)) {
-      await api.saveState(name, body);
+    for (const name of Object.keys(unsentRef.current)) {
+      // Taken before the await, so edits queued meanwhile are not discarded with it
+      const body = unsentRef.current[name];
+      if (!body) continue;
       delete unsentRef.current[name];
+      const project = projectRef.current.id;
+      try {
+        await api.saveState(name, body);
+      } catch (err) {
+        if (projectRef.current.id === project && !isRejected(err)) {
+          unsentRef.current[name] = { ...body, ...unsentRef.current[name] };
+        }
+        throw err;
+      }
     }
   }, []);
 
@@ -899,7 +938,12 @@ export default function App() {
     await canvasRef.current?.flushTrainingMask();
     await maskSaveQueueRef.current;
     for (const [name, png] of Object.entries(failedMasksRef.current)) {
-      await api.saveTrainingMask(name, png, 'post_orientation');
+      try {
+        await api.saveTrainingMask(name, png, 'post_orientation');
+      } catch (err) {
+        if (isRejected(err)) delete failedMasksRef.current[name];
+        throw err;
+      }
       delete failedMasksRef.current[name];
     }
   }, []);
@@ -1153,10 +1197,13 @@ export default function App() {
       const cancelled = () => (maskOpSeqRef.current[targetName] ?? 0) !== seq;
       const pendingStateSave = stateSavePromiseRef.current;
       maskInFlightRef.current += 1;
+      editCountRef.current += 1;
+      const project = projectRef.current.id;
+      const switched = () => projectRef.current.id !== project;
       const run = maskSaveQueueRef.current.then(async () => {
         if (cancelled()) return;
         await pendingStateSave;
-        if (cancelled()) return;
+        if (cancelled() || switched()) return;
         setSavingMask(true);
         try {
           const res = await api.saveTrainingMask(targetName, maskPngDataUrl, 'post_orientation');
@@ -1177,7 +1224,7 @@ export default function App() {
             ),
           );
         } catch (err) {
-          if (!cancelled()) failedMasksRef.current[targetName] = maskPngDataUrl;
+          if (!cancelled() && !switched() && !isRejected(err)) failedMasksRef.current[targetName] = maskPngDataUrl;
           showError(err);
         } finally {
           setSavingMask(false);
@@ -1390,6 +1437,7 @@ export default function App() {
 
   const handleBulkTransform = async (req: BulkTransformRequest) => {
     try {
+      await awaitPendingMaskSaves(); // a mask retried after a rotate or flip would be mapped wrongly
       const res = await api.bulkTransform(req);
       setImages((list) =>
         list.map((item) =>
@@ -1489,6 +1537,17 @@ export default function App() {
     const targetName = selectedImage.name;
     try {
       const res = await api.deleteImage(targetName);
+      // Nothing left to save to
+      const pending = pendingStateSavesRef.current[targetName];
+      if (pending) {
+        window.clearTimeout(pending.timer);
+        delete pendingStateSavesRef.current[targetName];
+        pending.resolve();
+      }
+      delete unsentRef.current[targetName];
+      maskOpSeqRef.current[targetName] = (maskOpSeqRef.current[targetName] ?? 0) + 1;
+      delete failedMasksRef.current[targetName];
+      canvasRef.current?.cancelPendingTrainingMaskSave();
       const nextList = images.filter((i) => i.name !== targetName);
       setImages(nextList);
       if (nextList.length === 0) {
