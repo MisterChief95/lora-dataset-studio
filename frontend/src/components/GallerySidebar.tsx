@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Contrast, EyeOff, FileText, Search, Sparkles } from 'lucide-react';
 import { api } from '../api';
 import type { ThumbnailFit, WorkspaceImage } from '../types';
@@ -19,6 +19,11 @@ export function GallerySidebar({
   thumbFit,
 }: GallerySidebarProps) {
   const [query, setQuery] = useState('');
+  const selectedRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    selectedRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [selectedName]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -55,7 +60,7 @@ export function GallerySidebar({
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto p-2 grid grid-cols-2 gap-2 content-start">
+      <div className="flex-1 min-h-0 overflow-y-auto [scrollbar-gutter:stable] p-2 grid grid-cols-2 auto-rows-max gap-2 content-start">
         {filtered.map((img) => {
           const isSelected = img.name === selectedName;
           const hasCaption = img.state.caption.trim().length > 0;
@@ -65,10 +70,11 @@ export function GallerySidebar({
           return (
             <button
               key={img.name}
+              ref={isSelected ? selectedRef : undefined}
               onClick={() => onSelect(img.name)}
-              className={`group relative rounded-lg overflow-hidden border text-left transition-all ${
+              className={`group relative scroll-my-2 rounded-lg overflow-hidden border text-left transition-all ${
                 isSelected
-                  ? 'border-indigo-500 ring-2 ring-indigo-500/30 bg-zinc-800'
+                  ? 'border-indigo-500 ring-2 ring-indigo-500 bg-zinc-800'
                   : 'border-zinc-800 hover:border-zinc-600 bg-zinc-950'
               } ${isExcluded ? 'opacity-50' : ''}`}
             >
