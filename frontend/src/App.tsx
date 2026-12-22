@@ -12,6 +12,7 @@ import {
   Move,
   Paintbrush,
   Palette,
+  RefreshCw,
   Settings,
   SlidersHorizontal,
   Sparkles,
@@ -90,8 +91,6 @@ function captionSyncNote(count?: number) {
 }
 
 export default function App() {
-  const [workspaceInput, setWorkspaceInput] = useState('');
-  const [outputInput, setOutputInput] = useState('');
   const [projectName, setProjectName] = useState<string | null>(null);
   const [workspaceDir, setWorkspaceDir] = useState<string | null>(null);
   const [outputDir, setOutputDir] = useState<string | null>(null);
@@ -355,8 +354,6 @@ export default function App() {
     setProjectName(data.project_name);
     setWorkspaceDir(data.workspace_dir);
     setOutputDir(data.output_dir);
-    setWorkspaceInput(data.workspace_dir);
-    setOutputInput(data.output_dir);
     setOrphanCount(data.orphan_count ?? 0);
     setImages(data.images);
     setSidebarFilter(DEFAULT_IMAGE_FILTER);
@@ -380,7 +377,7 @@ export default function App() {
 
   // Background work reports back by image name, so finish it before another project's images load
   const readyToLeaveProject = async (): Promise<boolean> => {
-    if (captioning || exporting || inpainting || maskBusy) {
+    if (opening || captioning || exporting || inpainting || maskBusy) {
       showError('Wait for the current job to finish (or cancel it) before switching projects.');
       return false;
     }
@@ -403,11 +400,6 @@ export default function App() {
     } finally {
       setOpening(false);
     }
-  };
-
-  const handleOpenWorkspace = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    await openProjectFolder(workspaceInput, outputInput || undefined);
   };
 
   const handleOpenProjectFile = async (projFile: string) => {
@@ -439,10 +431,12 @@ export default function App() {
   };
 
   const handleRescanWorkspace = async () => {
-    if (!workspaceDir) return;
+    if (!workspaceDir || opening || captioning || exporting || inpainting || maskBusy) return;
     setOpening(true);
     setErrorMsg(null);
     try {
+      await awaitPendingMaskSaves();
+      await allStateSavesRef.current;
       const prevCount = images.length;
       const data = await api.rescanWorkspace();
       setOrphanCount(data.orphan_count ?? 0);
@@ -1420,30 +1414,33 @@ export default function App() {
           </span>
         </div>
 
-        <form onSubmit={handleOpenWorkspace} className="flex-1 flex items-center gap-1.5 max-w-2xl">
-          <input
-            type="text"
-            value={workspaceInput}
-            onChange={(e) => setWorkspaceInput(e.target.value)}
-            placeholder="Source folder path (e.g. G:\datasets\my-lora)"
-            className="flex-1 bg-zinc-950 border border-zinc-700 rounded-md px-2.5 py-1 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-indigo-500"
-          />
-          <input
-            type="text"
-            value={outputInput}
-            onChange={(e) => setOutputInput(e.target.value)}
-            placeholder="Output folder (default: /output)"
-            className="w-44 hidden xl:block bg-zinc-950 border border-zinc-800 rounded-md px-2.5 py-1 text-xs text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-indigo-500"
-          />
-          <button
-            type="submit"
-            disabled={opening || !workspaceInput.trim()}
-            className="flex items-center gap-1.5 px-3 py-1 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-xs font-medium text-white shrink-0"
-          >
-            <FolderOpen className="w-3.5 h-3.5" />
-            {opening ? 'Opening...' : 'Open'}
-          </button>
-        </form>
+        {workspaceDir && (
+          <div className="flex items-center gap-2 px-2.5 py-1 rounded-md bg-zinc-950/70 border border-zinc-800 min-w-0">
+            <span
+              className="text-xs font-semibold text-zinc-100 max-w-[180px] truncate"
+              title={outputDir ? `${workspaceDir} → ${outputDir}` : workspaceDir}
+            >
+              {projectName || 'Project'}
+            </span>
+            <button
+              onClick={handleRescanWorkspace}
+              disabled={opening || captioning || exporting || inpainting || maskBusy}
+              className="flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-[11px] text-zinc-300 shrink-0"
+              title="Rescan folder for newly added or removed images"
+            >
+              <RefreshCw className={`w-3 h-3 ${opening ? 'animate-spin' : ''}`} />
+              Rescan
+            </button>
+            <button
+              onClick={handleCloseProject}
+              disabled={opening}
+              className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-[11px] text-zinc-300 shrink-0"
+              title="Return to Projects Home"
+            >
+              Switch
+            </button>
+          </div>
+        )}
 
         {/* View Switcher */}
         <nav className="flex items-center gap-1 bg-zinc-950 p-0.5 rounded-md border border-zinc-800 shrink-0">
@@ -1502,7 +1499,6 @@ export default function App() {
         <GalleryLanding
           filter={pageFilter}
           onFilterChange={setPageFilter}
-          projectName={projectName}
           workspaceDir={workspaceDir}
           outputDir={outputDir}
           images={images}
@@ -1516,7 +1512,6 @@ export default function App() {
           onOpenImage={handleOpenImageInEditor}
           onToggleExclude={handleToggleExclude}
           onRenameImage={handleRenameImage}
-          onRescanWorkspace={handleRescanWorkspace}
           onExportAll={handleExportAll}
           exportAutoRename={exportAutoRename}
           exportPrefix={exportPrefix}
@@ -1529,7 +1524,6 @@ export default function App() {
           onOpenRecentProject={(p) => openProjectFolder(p.workspace_dir, p.output_dir, p.name)}
           onOpenProjectFile={handleOpenProjectFile}
           onRemoveRecentProject={handleRemoveRecentProject}
-          onCloseProject={handleCloseProject}
           orphanCount={orphanCount}
           onPruneOrphans={handlePruneOrphans}
         />
@@ -1768,9 +1762,9 @@ export default function App() {
               <div className="space-y-1">
                 <p className="text-sm font-medium text-zinc-300">Open a dataset folder to begin</p>
                 <p className="text-xs text-zinc-500 max-w-md">
-                  Paste any local image directory above. Originals are never overwritten—processed
-                  images and <code className="text-zinc-400">.txt</code> captions export to{' '}
-                  <code className="text-zinc-400">/output</code>.
+                  Open or create a project from the Gallery tab. Originals are never
+                  overwritten—processed images and <code className="text-zinc-400">.txt</code>{' '}
+                  captions export to <code className="text-zinc-400">/output</code>.
                 </p>
               </div>
             </div>

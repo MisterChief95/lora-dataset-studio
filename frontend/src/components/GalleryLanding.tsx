@@ -10,7 +10,6 @@ import {
   FileJson,
   FolderOpen,
   FolderPlus,
-  RefreshCw,
   Sparkles,
   Tag,
   X,
@@ -25,7 +24,6 @@ import { ThumbnailSizeSlider } from './ThumbnailSizeSlider';
 interface GalleryLandingProps {
   filter: ImageFilter;
   onFilterChange: (filter: ImageFilter) => void;
-  projectName: string | null;
   workspaceDir: string | null;
   outputDir: string | null;
   images: WorkspaceImage[];
@@ -39,7 +37,6 @@ interface GalleryLandingProps {
   onOpenImage: (name: string) => void;
   onToggleExclude: (name: string) => void;
   onRenameImage: (name: string, exportStem: string | null) => void;
-  onRescanWorkspace: () => void;
   onExportAll: (mode: ExportMode) => void;
   exportAutoRename: boolean;
   exportPrefix: string;
@@ -52,7 +49,6 @@ interface GalleryLandingProps {
   onOpenRecentProject: (project: ProjectRecord) => void;
   onOpenProjectFile: (projectFile: string) => void;
   onRemoveRecentProject: (projectFile: string, deleteFiles: boolean) => void;
-  onCloseProject: () => void;
   orphanCount: number;
   onPruneOrphans: () => Promise<void>;
 }
@@ -71,7 +67,6 @@ function formatDate(iso: string): string {
 }
 
 export function GalleryLanding({
-  projectName,
   workspaceDir,
   outputDir,
   images,
@@ -85,7 +80,6 @@ export function GalleryLanding({
   onOpenImage,
   onToggleExclude,
   onRenameImage,
-  onRescanWorkspace,
   onExportAll,
   exportAutoRename,
   exportPrefix,
@@ -98,7 +92,6 @@ export function GalleryLanding({
   onOpenRecentProject,
   onOpenProjectFile,
   onRemoveRecentProject,
-  onCloseProject,
   orphanCount,
   onPruneOrphans,
   filter,
@@ -443,28 +436,6 @@ export function GalleryLanding({
     <div className="flex-1 flex flex-col min-h-0 bg-zinc-950">
       {/* Toolbar */}
       <div className="px-5 py-3 border-b border-zinc-800/80 bg-zinc-900/50 flex flex-wrap items-center gap-3">
-        <div className="flex items-center gap-2 pr-2 border-r border-zinc-800">
-          <span className="text-xs font-semibold text-zinc-100 max-w-[160px] truncate" title={projectName ?? ''}>
-            {projectName || 'Project'}
-          </span>
-          <button
-            onClick={onRescanWorkspace}
-            disabled={opening}
-            className="flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-[11px] text-zinc-300"
-            title="Rescan folder for newly added or removed images"
-          >
-            <RefreshCw className={`w-3 h-3 ${opening ? 'animate-spin' : ''}`} />
-            Rescan
-          </button>
-          <button
-            onClick={onCloseProject}
-            className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-[11px] text-zinc-300"
-            title="Return to Projects Home"
-          >
-            Switch
-          </button>
-        </div>
-
         <FilterBar images={images} filter={filter} onChange={onFilterChange} />
 
         <div className="ml-auto flex items-center gap-2">
