@@ -89,6 +89,7 @@ class StudioBackend(Protocol):
         names: list[str] | None = None,
         auto_rename: bool = False,
         rename_prefix: str = "",
+        mode: Literal["all", "images", "tags"] = "all",
     ) -> dict[str, Any]: ...
     def patch_caption(
         self,
@@ -300,11 +301,13 @@ class HttpStudioBackend:
         names: list[str] | None = None,
         auto_rename: bool = False,
         rename_prefix: str = "",
+        mode: Literal["all", "images", "tags"] = "all",
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "names": names,
             "auto_rename": auto_rename,
             "rename_prefix": rename_prefix,
+            "mode": mode,
         }
         return self._request("POST", "/api/export-all", json=payload).json()
 
@@ -596,12 +599,14 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
         names: list[str] | None = None,
         auto_rename: bool = False,
         rename_prefix: str = "",
+        mode: Literal["all", "images", "tags"] = "all",
     ) -> dict[str, Any]:
-        """Export active images (or specific names) and their sidecar .txt captions into output/export/."""
+        """Export active images and/or sidecar .txt captions into output/export/ (mode: 'all', 'images', or 'tags')."""
         return backend.export_images(
             names=names,
             auto_rename=auto_rename,
             rename_prefix=rename_prefix,
+            mode=mode,
         )
 
     @mcp.tool()

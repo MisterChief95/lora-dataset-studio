@@ -16,7 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
-import type { ProjectRecord, ThumbnailFit, WorkspaceImage } from '../types';
+import type { ExportMode, ProjectRecord, ThumbnailFit, WorkspaceImage } from '../types';
 import { InlineExportName } from './InlineExportName';
 import { ThumbnailSizeSlider } from './ThumbnailSizeSlider';
 
@@ -45,7 +45,7 @@ interface GalleryLandingProps {
   onToggleExclude: (name: string) => void;
   onRenameImage: (name: string, exportStem: string | null) => void;
   onRescanWorkspace: () => void;
-  onExportAll: () => void;
+  onExportAll: (mode: ExportMode) => void;
   exportAutoRename: boolean;
   exportPrefix: string;
   onExportRenameChange: (autoRename: boolean, prefix: string) => void;
@@ -599,14 +599,33 @@ export function GalleryLanding({
               />
             )}
           </div>
-          <button
-            onClick={onExportAll}
-            disabled={exporting}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-xs font-semibold text-white"
-          >
-            <Download className="w-3.5 h-3.5" />
-            {exporting ? 'Exporting...' : 'Export All'}
-          </button>
+          <div className="inline-flex items-center rounded-md overflow-hidden border border-emerald-700/70 divide-x divide-emerald-800/80">
+            <button
+              onClick={() => onExportAll('all')}
+              disabled={exporting}
+              title="Export both processed images and .txt tags"
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-xs font-semibold text-white"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {exporting ? 'Exporting...' : 'Export All'}
+            </button>
+            <button
+              onClick={() => onExportAll('images')}
+              disabled={exporting}
+              title="Export only processed images (skip .txt tags)"
+              className="px-2.5 py-1.5 bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 text-xs font-medium text-emerald-300"
+            >
+              Images
+            </button>
+            <button
+              onClick={() => onExportAll('tags')}
+              disabled={exporting}
+              title="Export only .txt tags (skip image processing)"
+              className="px-2.5 py-1.5 bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 text-xs font-medium text-emerald-300"
+            >
+              Tags
+            </button>
+          </div>
         </div>
       </div>
 

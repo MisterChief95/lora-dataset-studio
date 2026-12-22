@@ -569,13 +569,17 @@ def resolve_inpaint_path(output_dir: Path, inpainted_file: str | None) -> Path |
     return None
 
 
+ExportMode = Literal["all", "images", "tags"]
+
+
 def export_image(
     source_path: Path,
     output_dir: Path,
     state: ImageEditState,
     rel_dir: Path | None = None,
     override_stem: str | None = None,
-) -> tuple[Path, Path | None, tuple[int, int]]:
+    mode: ExportMode = "all",
+) -> tuple[Path | None, Path | None, tuple[int, int] | None]:
     out_img_path = expected_export_path(
         source_path,
         output_dir,
@@ -584,6 +588,16 @@ def export_image(
         override_stem=override_stem,
     )
     target_dir = out_img_path.parent
+    caption_text = state.caption.strip()
+
+    if mode == "tags":
+        if not caption_text:
+            return None, None, None
+        target_dir.mkdir(parents=True, exist_ok=True)
+        caption_path = target_dir / f"{out_img_path.stem}.txt"
+        caption_path.write_text(caption_text, encoding="utf-8")
+        return None, caption_path, None
+
     target_dir.mkdir(parents=True, exist_ok=True)
     base_path = resolve_inpaint_path(output_dir, state.inpainted_file) or source_path
 
@@ -601,9 +615,9 @@ def export_image(
         processed.save(out_img_path, format="PNG")
 
     caption_path: Path | None = None
-    if state.caption.strip():
+    if mode == "all" and caption_text:
         caption_path = target_dir / f"{out_img_path.stem}.txt"
-        caption_path.write_text(state.caption.strip(), encoding="utf-8")
+        caption_path.write_text(caption_text, encoding="utf-8")
 
     return out_img_path, caption_path, processed.size
 
