@@ -5,10 +5,12 @@ import base64
 import functools
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
 import threading
 from collections import Counter
 from collections.abc import Iterator
@@ -24,7 +26,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.routing import Route
 
 from captioner import CaptionConfig, caption_service, merge_caption
@@ -114,38 +115,63 @@ app.add_middleware(
 )
 
 
-_LOCAL_HOSTS = ["127.0.0.1", "localhost"]
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_ACCEPT_LAN = bool(os.environ.get("LORA_STUDIO_ACCEPT_LAN"))  # set by the launchers' --accept-lan flag
 
 
-class _LocalOriginMiddleware:
-    """Reject WebSockets and state-changing requests sent by other websites (CORS covers neither)."""
+def _is_trusted_host(host: str | None) -> bool:
+    """This machine, or with --accept-lan any private IP address or this machine's own name.
+
+    Other domain names are always refused: DNS rebinding needs a name the attacker controls.
+    """
+    if not host:
+        return False
+    if host in _LOCAL_HOSTS:
+        return True
+    if not _ACCEPT_LAN:
+        return False
+    try:
+        return not ipaddress.ip_address(host).is_global
+    except ValueError:
+        return host.removesuffix(".local") == socket.gethostname().lower().removesuffix(".local")
+
+
+def _hostname(url: str) -> str | None:
+    try:
+        return urlsplit(url).hostname
+    except ValueError:
+        return None
+
+
+class _TrustedAccessMiddleware:
+    """Refuse unknown Host headers, plus WebSockets and writes sent by other websites (CORS covers neither)."""
 
     def __init__(self, app: Any) -> None:
         self.app = app
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        guarded = scope["type"] == "websocket" or (
-            scope["type"] == "http" and scope["method"] not in ("GET", "HEAD", "OPTIONS")
-        )
-        origin = dict(scope.get("headers", [])).get(b"origin") if guarded else None
-        if origin is None or self._is_local(origin.decode("latin-1")):
+        if scope["type"] not in ("http", "websocket"):
             await self.app(scope, receive, send)
-        elif scope["type"] == "websocket":
+            return
+        headers = {k: v.decode("latin-1") for k, v in scope["headers"]}
+        writes = scope["type"] == "websocket" or scope["method"] not in ("GET", "HEAD", "OPTIONS")
+        if not _is_trusted_host(_hostname("//" + headers.get(b"host", ""))):
+            error = Response("Host not allowed. To use the app from another device, start it with --accept-lan.", 400)
+        elif writes and b"origin" in headers and not _is_trusted_host(_hostname(headers[b"origin"])):
+            error = Response("Cross-origin request rejected.", 403)
+        elif _ACCEPT_LAN and scope["path"].startswith("/mcp") and (scope["client"] or ("",))[0] not in _LOCAL_HOSTS:
+            # Checked by address: a LAN device can put any name in its Host header
+            error = Response("MCP is only available on the computer running the app.", 403)
+        else:
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] == "websocket":
             await send({"type": "websocket.close", "code": 1008})
         else:
-            await Response("Cross-origin request rejected.", status_code=403)(scope, receive, send)
-
-    @staticmethod
-    def _is_local(origin: str) -> bool:
-        try:
-            return urlsplit(origin).hostname in _LOCAL_HOSTS
-        except ValueError:
-            return False
+            await error(scope, receive, send)
 
 
-app.add_middleware(_LocalOriginMiddleware)
-# Blocks DNS rebinding: a hostile domain pointed at 127.0.0.1 still sends its own Host header
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=_LOCAL_HOSTS)
+app.add_middleware(_TrustedAccessMiddleware)
 
 
 @dataclass(frozen=True)

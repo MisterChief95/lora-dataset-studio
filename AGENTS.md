@@ -102,7 +102,7 @@ run.bat
 ```
 
 ### Gotchas for Future Agents
-- **Local access only:** Requests must use a `127.0.0.1`/`localhost` Host, and WebSockets and writes must come from a local Origin. Tests need `TestClient(app, base_url="http://127.0.0.1:8000")`.
+- **Local access only:** Requests must use a `127.0.0.1`/`localhost` Host, and WebSockets and writes must come from a local Origin. The launchers' `--accept-lan` flag (env `LORA_STUDIO_ACCEPT_LAN`) also admits private IPs and this machine's name (`_is_trusted_host` in `main.py`), never other domains. Tests need `TestClient(app, base_url="http://127.0.0.1:8000")`.
 - **Export names:** An image, its `.txt` and its mask share a stem, so each stem per folder has one owner. An image that already exported under the name it wants keeps it; otherwise the first in path order gets it and later ones get their source extension appended (`a.jpg` → `a.png`, `a.png` → `a_png.png`). Re-exporting removes what an image exported previously. Excluded images' files are kept and reported, except that auto-numbers are positional and may replace them.
 - **No browser-only path picking:** `<input webkitdirectory>` and `showDirectoryPicker()` hide absolute paths; keep using `/api/dialog/pick-folder` and `/api/dialog/pick-file` for filesystem paths.
 - **Chroma-key on hair / translucent clothing:** `apply_chroma_key` uses YCbCr chroma distance + despill for saturated keys and RGB distance for neutral keys. Always apply `color_adjust` on the foreground *before* compositing when `apply_to == "foreground"`.

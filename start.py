@@ -1,6 +1,11 @@
-"""Launch FastAPI backend and Vite frontend dev server concurrently."""
+"""Launch FastAPI backend and Vite frontend dev server concurrently.
+
+Pass --accept-lan to use the app from other devices on your network.
+"""
 from __future__ import annotations
 
+import argparse
+import os
 import shutil
 import signal
 import subprocess
@@ -13,6 +18,14 @@ FRONTEND = ROOT / "frontend"
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Run LoRA Dataset Studio in development mode.")
+    parser.add_argument(
+        "--accept-lan",
+        action="store_true",
+        help="allow other devices on your network to use the app (no password: trusted networks only)",
+    )
+    args = parser.parse_args()
+
     uv = shutil.which("uv") or "uv"
     pnpm = shutil.which("pnpm") or "pnpm"
 
@@ -37,6 +50,11 @@ def main() -> int:
 
     print("Starting FastAPI backend on http://127.0.0.1:8000")
     print("Starting Vite frontend on  http://localhost:5173")
+    if args.accept_lan:
+        # Only Vite listens on the network; it proxies API calls to the backend on this machine
+        os.environ["LORA_STUDIO_ACCEPT_LAN"] = "1"
+        frontend_cmd += ["--host", "0.0.0.0"]
+        print("LAN access is ON with no password. Other devices: http://<this PC's IP address>:5173")
     print("Press Ctrl+C to stop both servers.\n")
 
     procs = [

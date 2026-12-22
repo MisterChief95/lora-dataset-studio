@@ -7,13 +7,25 @@ STAMP="$DIST/.build_commit"
 NEED_BUILD=0
 BUILD_ONLY=0
 
-case "${1:-}" in
-  --build|-b) NEED_BUILD=1 ;;
-  --build-only)
-    NEED_BUILD=1
-    BUILD_ONLY=1
-    ;;
-esac
+HOST=127.0.0.1
+
+for arg in "$@"; do
+  case "$arg" in
+    --build|-b) NEED_BUILD=1 ;;
+    --build-only)
+      NEED_BUILD=1
+      BUILD_ONLY=1
+      ;;
+    --accept-lan)
+      HOST=0.0.0.0
+      export LORA_STUDIO_ACCEPT_LAN=1
+      ;;
+    *)
+      echo "Unknown option: $arg (expected --build, --build-only or --accept-lan)" >&2
+      exit 2
+      ;;
+  esac
+done
 
 if [[ ! -f "$DIST/index.html" ]]; then
   NEED_BUILD=1
@@ -45,10 +57,13 @@ if [[ "$BUILD_ONLY" -eq 1 ]]; then
 fi
 
 echo "Launching LoRA Dataset Studio at http://127.0.0.1:8000"
+if [[ "$HOST" == "0.0.0.0" ]]; then
+  echo "LAN access is ON with no password. Other devices: http://<this PC's IP address>:8000"
+fi
 if command -v xdg-open >/dev/null 2>&1; then
   xdg-open "http://127.0.0.1:8000" >/dev/null 2>&1 || true
 elif command -v open >/dev/null 2>&1; then
   open "http://127.0.0.1:8000" >/dev/null 2>&1 || true
 fi
 
-exec uv run --project "$ROOT/backend" python -m uvicorn main:app --app-dir "$ROOT/backend" --host 127.0.0.1 --port 8000
+exec uv run --project "$ROOT/backend" python -m uvicorn main:app --app-dir "$ROOT/backend" --host "$HOST" --port 8000

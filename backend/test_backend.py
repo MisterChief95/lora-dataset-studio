@@ -2597,3 +2597,40 @@ def test_new_image_does_not_inherit_a_siblings_exported_caption(tmp_path: Path, 
     Image.new("RGB", (200, 100), RED).save(src_dir / "a.jpg")
     images = client.post("/api/workspace/rescan").json()["images"]
     assert {i["name"]: i["state"]["caption"] for i in images} == {"a.jpg": "", "a.png": "blue"}
+
+
+def test_accept_lan_allows_local_network_devices_only(tmp_path: Path, monkeypatch):
+    import socket
+
+    import main
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+
+    def write(host: str, origin: str | None = None) -> int:
+        headers = {"Host": host, "Origin": origin or f"http://{host}"}
+        return client.post("/api/workspace/rescan", headers=headers).status_code
+
+    lan_hosts = ["192.168.1.20:8000", "10.0.0.5:8000", "100.101.102.103:8000", "[fe80::1]:8000"]
+    monkeypatch.setattr(socket, "gethostname", lambda: "Studio-PC.local")  # macOS includes the suffix
+    lan_hosts += ["studio-pc:8000", "Studio-PC.local:8000"]
+    assert {write(host) for host in lan_hosts} == {400}
+
+    monkeypatch.setattr(main, "_ACCEPT_LAN", True)
+    assert {write(host) for host in [*lan_hosts, "127.0.0.1:8000"]} == {200}
+    # Vite dev server: the page is on the LAN address, but the proxied API host is local
+    assert write("127.0.0.1:8000", "http://192.168.1.20:5173") == 200
+    with client.websocket_connect(
+        "/api/ws/export-all", headers={"Host": "192.168.1.20:8000", "Origin": "http://192.168.1.20:8000"}
+    ) as ws:
+        ws.send_json({})
+        assert ws.receive_json()["type"] == "start"
+
+    for host in ("evil.example", "192.168.1.20.evil.example", "8.8.8.8", ""):
+        assert write(host, "http://127.0.0.1:8000") == 400, host
+    for origin in ("https://evil.example", "http://8.8.8.8", "null"):
+        assert write("192.168.1.20:8000", origin) == 403, origin
+
+    # /mcp stays on this computer even if a LAN device fakes a local Host header
+    for address, allowed in (("192.168.1.50", False), ("127.0.0.1", True)):
+        peer = TestClient(main.app, base_url="http://127.0.0.1:8000", client=(address, 5000))
+        assert (peer.post("/mcp", json={}).status_code != 403) is allowed

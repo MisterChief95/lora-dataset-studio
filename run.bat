@@ -7,12 +7,27 @@ set "STAMP=%DIST%\.build_commit"
 set "NEED_BUILD=0"
 set "BUILD_ONLY=0"
 
-if /I "%~1"=="--build" set "NEED_BUILD=1"
-if /I "%~1"=="-b" set "NEED_BUILD=1"
-if /I "%~1"=="--build-only" (
+set "HOST=127.0.0.1"
+
+:parse_args
+if "%~1"=="" goto args_done
+if /I "%~1"=="--build" (
+    set "NEED_BUILD=1"
+) else if /I "%~1"=="-b" (
+    set "NEED_BUILD=1"
+) else if /I "%~1"=="--build-only" (
     set "NEED_BUILD=1"
     set "BUILD_ONLY=1"
+) else if /I "%~1"=="--accept-lan" (
+    set "HOST=0.0.0.0"
+    set "LORA_STUDIO_ACCEPT_LAN=1"
+) else (
+    echo Unknown option: %~1 ^(expected --build, --build-only or --accept-lan^)
+    exit /b 2
 )
+shift
+goto parse_args
+:args_done
 
 if not exist "%DIST%\index.html" set "NEED_BUILD=1"
 
@@ -42,5 +57,6 @@ if "%NEED_BUILD%"=="1" (
 if "%BUILD_ONLY%"=="1" exit /b 0
 
 echo Launching LoRA Dataset Studio at http://127.0.0.1:8000
+if "%HOST%"=="0.0.0.0" echo LAN access is ON with no password. Other devices: http://^<this PC's IP address^>:8000
 start "" http://127.0.0.1:8000
-uv run --project "%ROOT%backend" python -m uvicorn main:app --app-dir "%ROOT%backend" --host 127.0.0.1 --port 8000
+uv run --project "%ROOT%backend" python -m uvicorn main:app --app-dir "%ROOT%backend" --host %HOST% --port 8000
