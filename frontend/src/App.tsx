@@ -29,7 +29,7 @@ import {
   type EditorCanvasHandle,
 } from './components/EditorCanvas';
 import { GalleryLanding } from './components/GalleryLanding';
-import { GallerySidebar } from './components/GallerySidebar';
+import { DEFAULT_SIDEBAR_FILTER, filterImages, GallerySidebar } from './components/GallerySidebar';
 import { InlineExportName } from './components/InlineExportName';
 import { InpaintPanel } from './components/InpaintPanel';
 import { MaskPanel } from './components/MaskPanel';
@@ -97,6 +97,7 @@ export default function App() {
   const [orphanCount, setOrphanCount] = useState(0);
   const [images, setImages] = useState<WorkspaceImage[]>([]);
   const [selectedName, setSelectedName] = useState<string | null>(null);
+  const [sidebarFilter, setSidebarFilter] = useState(DEFAULT_SIDEBAR_FILTER);
   const [cacheKeys, setCacheKeys] = useState<Record<string, number>>({});
   const [view, setView] = useState<AppView>('gallery');
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
@@ -291,6 +292,19 @@ export default function App() {
     [images, selectedName],
   );
   const selectedImage = selectedIndex >= 0 ? images[selectedIndex] : null;
+  // A filter change that rules out the open image drops its pin until the selection moves on.
+  const [unpinnedName, setUnpinnedName] = useState<string | null>(null);
+  const sidebarImages = useMemo(
+    () =>
+      filterImages(images, sidebarFilter, selectedName === unpinnedName ? null : selectedName),
+    [images, sidebarFilter, selectedName, unpinnedName],
+  );
+  const sidebarPosition = sidebarImages.findIndex((i) => i.name === selectedName);
+  const changeSidebarFilter = (next: typeof sidebarFilter) => {
+    const passes = filterImages(images, next, null).some((i) => i.name === selectedName);
+    setSidebarFilter(next);
+    setUnpinnedName(passes ? null : selectedName);
+  };
   const bgImageActive = Boolean(
     selectedImage?.state.chroma_key?.bg_enabled &&
       selectedImage.state.chroma_key.bg_mode === 'image',
@@ -298,6 +312,7 @@ export default function App() {
 
   // Clear mask strokes and original preview toggle when switching images
   useEffect(() => {
+    setUnpinnedName(null);
     setStrokes([]);
     setShowOriginalPreview(false);
     if (tool === 'eyedropper' || tool === 'bg-adjust') setTool('crop');
@@ -341,7 +356,9 @@ export default function App() {
     setOutputInput(data.output_dir);
     setOrphanCount(data.orphan_count ?? 0);
     setImages(data.images);
-    setSelectedName(data.images[0]?.name ?? null);
+    setSidebarFilter(DEFAULT_SIDEBAR_FILTER);
+    setUnpinnedName(null);
+    setSelectedName((data.images.find((i) => !i.state.excluded) ?? data.images[0])?.name ?? null);
     setCaptionCfg({ ...DEFAULT_CAPTION_CFG, ...(data.caption_config ?? {}) });
     if (typeof data.thumb_size === 'number') setThumbSize(data.thumb_size);
     setExportAutoRename(Boolean(data.export_auto_rename));
@@ -432,7 +449,8 @@ export default function App() {
         return next;
       });
       if (selectedName && !data.images.some((i) => i.name === selectedName)) {
-        setSelectedName(data.images[0]?.name ?? null);
+        const first = filterImages(data.images, sidebarFilter, null)[0] ?? data.images[0];
+        setSelectedName(first?.name ?? null);
       }
       refreshProjects();
       const diff = data.images.length - prevCount;
@@ -688,11 +706,13 @@ export default function App() {
 
   const navigate = useCallback(
     (delta: number) => {
-      if (images.length === 0) return;
-      const nextIdx = (selectedIndex + delta + images.length) % images.length;
-      setSelectedName(images[nextIdx].name);
+      // Step from the current image's place in the full list, even if the filter hides it.
+      const others = [...images.slice(selectedIndex + 1), ...images.slice(0, selectedIndex)];
+      if (delta < 0) others.reverse();
+      const next = others.find((i) => sidebarImages.includes(i));
+      if (next) setSelectedName(next.name);
     },
-    [images, selectedIndex],
+    [images, selectedIndex, sidebarImages],
   );
 
   const handleBgTransformChange = useCallback(
@@ -1277,6 +1297,7 @@ export default function App() {
   };
 
   const handleOpenImageInEditor = (name: string) => {
+    setUnpinnedName(null);
     setSelectedName(name);
     setView('editor');
   };
@@ -1326,7 +1347,6 @@ export default function App() {
   const handleDeleteImage = async () => {
     if (!selectedImage) return;
     const targetName = selectedImage.name;
-    const targetIdx = selectedIndex;
     try {
       const res = await api.deleteImage(targetName);
       const nextList = images.filter((i) => i.name !== targetName);
@@ -1335,8 +1355,12 @@ export default function App() {
         setSelectedName(null);
         setView('gallery');
       } else {
-        const nextIdx = Math.min(targetIdx, nextList.length - 1);
-        setSelectedName(nextList[nextIdx].name);
+        const visible = filterImages(nextList, sidebarFilter, null);
+        const next =
+          images.slice(selectedIndex + 1).find((i) => visible.includes(i)) ??
+          visible[visible.length - 1] ??
+          nextList[Math.min(selectedIndex, nextList.length - 1)];
+        setSelectedName(next.name);
       }
       const extra =
         res.deleted_artifacts.length > 0
@@ -1544,6 +1568,9 @@ export default function App() {
         {/* Left Gallery */}
         <GallerySidebar
           images={images}
+          visibleImages={sidebarImages}
+          filter={sidebarFilter}
+          onFilterChange={changeSidebarFilter}
           selectedName={selectedName}
           onSelect={setSelectedName}
           cacheKeys={cacheKeys}
@@ -1635,7 +1662,7 @@ export default function App() {
                 </button>
                 <div className="flex items-center gap-1.5 font-mono text-zinc-400 max-w-sm">
                   <span className="shrink-0">
-                    {selectedIndex + 1}/{images.length} ·
+                    {sidebarPosition < 0 ? '–' : sidebarPosition + 1}/{sidebarImages.length} ·
                   </span>
                   <InlineExportName
                     sourceName={selectedImage.name}
