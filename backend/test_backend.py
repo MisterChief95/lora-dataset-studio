@@ -2045,3 +2045,63 @@ def test_training_mask_review_regressions(tmp_path: Path, monkeypatch):
 
 
 
+
+
+def test_export_never_deletes_excluded_images_export(tmp_path: Path, monkeypatch):
+    import settings_store
+    from image_ops import export_dir
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "excl_ds"
+    src_dir.mkdir()
+    _make_image(src_dir / "hero.png", (100, 100))
+    _make_image(src_dir / "hero_mask.png", (100, 100))
+    _make_image(src_dir / "face.jpg", (100, 100))
+    _make_image(src_dir / "face.png", (100, 100))
+    opened = client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)})
+    assert opened.status_code == 200
+    unexported = {i["name"]: i["state"] for i in opened.json()["images"]}
+
+    exported = client.post("/api/export/hero_mask.png")
+    assert exported.status_code == 200
+    kept = export_dir(src_dir / "output") / "hero_mask.png"
+    assert kept.is_file()
+    # The UI never receives exported_file after an export, so it saves null
+    state = {**unexported["hero_mask.png"], "excluded": True}
+    assert state["exported_file"] is None
+    assert client.put("/api/state/hero_mask.png", json=state).status_code == 200
+
+    assert client.post("/api/export/hero.png").status_code == 200
+    assert kept.is_file()
+
+    # An excluded image's exported mask survives another image's export
+    shapes = {"base": "white", "shapes": []}
+    assert client.post("/api/mask/face.jpg/shapes", json=shapes).status_code == 200
+    assert client.post("/api/export/face.jpg").status_code == 200
+    kept_mask = export_dir(src_dir / "output") / "face_mask.png"
+    assert kept_mask.is_file()
+    state = {**unexported["face.jpg"], "excluded": True}
+    assert client.put("/api/state/face.jpg", json=state).status_code == 200
+    assert client.post("/api/export/face.png").status_code == 200
+    assert kept_mask.is_file()
+
+
+def test_stale_mask_cleanup_keeps_the_picture_just_exported(tmp_path: Path, monkeypatch):
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "rename_ds"
+    src_dir.mkdir()
+    _make_image(src_dir / "hero.png", (100, 100))
+    assert client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)}).status_code == 200
+    shapes = {"base": "white", "shapes": []}
+    painted = client.post("/api/mask/hero.png/shapes", json=shapes)
+    assert painted.status_code == 200
+    assert client.post("/api/export/hero.png").status_code == 200
+
+    state = {**painted.json()["state"], "export_stem": "hero_mask"}
+    assert client.put("/api/state/hero.png", json=state).status_code == 200
+    export_root = src_dir / "output" / "export"
+    for url in ("/api/export/hero.png", "/api/export-all"):
+        assert client.post(url).status_code == 200
+        assert (export_root / "hero_mask.png").is_file(), url

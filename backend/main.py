@@ -897,11 +897,12 @@ def purge_thumb_cache() -> dict[str, Any]:
 @app.put("/api/state/{name:path}")
 def update_state(name: str, state: ImageEditState) -> dict[str, Any]:
     session.resolve_source(name)
-    # Preserve server-managed mask & exported-mask pointers so stale/undo state saves never drop them
+    # Preserve server-managed mask & export pointers so stale/undo state saves never drop them
     existing = session.states.get(name)
     if existing is not None:
         state.mask_file = existing.mask_file
         state.exported_mask_file = existing.exported_mask_file
+        state.exported_file = existing.exported_file
     session.states[name] = state
     session.persist()
     return {"name": name, "state": state.model_dump()}
@@ -934,6 +935,13 @@ def _planned_image_export_map(
             override_stem=override,
         )
         planned[_norm_path_key(exp_p)] = rel
+    # Excluded images' exports already on disk must not be overwritten or deleted
+    for rel, st in session.states.items():
+        if not st.excluded:
+            continue
+        for exported in (st.exported_file, st.exported_mask_file):
+            if exported and (out_dir / exported).is_file():
+                planned.setdefault(_norm_path_key(out_dir / exported), rel)
     return planned
 
 
@@ -966,15 +974,17 @@ def _remove_stale_exported_mask(
             ).resolve()
         )
 
+    source_rel = (rel_dir / source.name).as_posix()
     removed_any = False
-    seen: set[str] = set()
+    # state.exported_file is the picture just written; it can sit at the old mask path after a rename
+    seen: set[str] = {_norm_path_key(out_dir / state.exported_file)} if state.exported_file else set()
     for cand in candidates:
         key = _norm_path_key(cand)
         if key in seen or key == keep_key:
             continue
         seen.add(key)
         # Never delete a file that belongs to another active image's export
-        if key in protected_image_paths:
+        if protected_image_paths.get(key, source_rel) != source_rel:
             continue
         if cand.is_relative_to(exp_root) and cand.is_file():
             cand.unlink()
@@ -994,7 +1004,7 @@ def _check_mask_collision(
 ) -> str | None:
     mask_key = _norm_path_key(planned_mask)
     img_owner = planned_images.get(mask_key)
-    if img_owner is not None:
+    if img_owner is not None and img_owner != rel:
         return (
             f"Mask filename collision: mask '{planned_mask.name}' for '{rel}' "
             f"collides with exported image for '{img_owner}'. "

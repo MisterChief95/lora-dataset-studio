@@ -131,7 +131,10 @@ export default function App() {
   const [maskBusy, setMaskBusy] = useState(false);
   const [maskLoading, setMaskLoading] = useState(false);
   const [maskSyncingImage, setMaskSyncingImage] = useState<string | null>(null);
-  const maskOpSeqRef = useRef(0);
+  const maskOpSeqRef = useRef<Record<string, number>>({}); // per image
+  const pendingStateSavesRef = useRef<
+    Record<string, { timer: number; reload: boolean; resolve: () => void }>
+  >({});
   const maskSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const stateSavePromiseRef = useRef<Promise<void>>(Promise.resolve());
   const maskSyncSeqRef = useRef(0);
@@ -155,7 +158,6 @@ export default function App() {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const saveTimerRef = useRef<number | null>(null);
   const prefsTimerRef = useRef<number | null>(null);
 
   const persistProjectPrefsDebounced = useCallback(
@@ -422,7 +424,15 @@ export default function App() {
       reloadMaskAfterSave = false,
       immediate = false,
     ) => {
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      // A newer save for the same image replaces the pending one: settle its promise (mask saves
+      // wait on it) and carry over its pending mask reload. Other images' saves still run.
+      const superseded = pendingStateSavesRef.current[name];
+      if (superseded) {
+        window.clearTimeout(superseded.timer);
+        delete pendingStateSavesRef.current[name];
+        superseded.resolve();
+        reloadMaskAfterSave ||= superseded.reload;
+      }
 
       let syncSeq = 0;
       let preFlush: Promise<void> = Promise.resolve();
@@ -431,9 +441,13 @@ export default function App() {
         setMaskSyncingImage(name);
         // Synchronously trigger flush BEFORE updating stateSavePromiseRef so flush commits
         // under the previous orientation without deadlocking on the new stateSavePromiseRef.
+        // Read the queue right after the flush (which appends synchronously), so later commits
+        // that wait on this state save are not part of what it awaits.
+        const flushed = canvasRef.current?.flushTrainingMask();
+        const queued = maskSaveQueueRef.current;
         preFlush = (async () => {
-          await canvasRef.current?.flushTrainingMask();
-          await maskSaveQueueRef.current;
+          await flushed;
+          await queued;
         })();
       }
 
@@ -462,10 +476,11 @@ export default function App() {
         if (immediate) {
           void runSave().finally(resolve);
         } else {
-          saveTimerRef.current = window.setTimeout(() => {
-            saveTimerRef.current = null;
+          const timer = window.setTimeout(() => {
+            delete pendingStateSavesRef.current[name];
             void runSave().finally(resolve);
           }, 250);
+          pendingStateSavesRef.current[name] = { timer, reload: reloadMaskAfterSave, resolve };
         }
       });
       stateSavePromiseRef.current = schedule;
@@ -494,7 +509,6 @@ export default function App() {
       const straightenChanged =
         'straighten' in patch && patch.straighten !== prev.straighten;
       const orientationChanged = discreteOrientChanged || straightenChanged;
-      const reloadMaskAfterSave = orientationChanged && Boolean(prev.mask_file);
 
       if (pushUndo) {
         setUndoStack((u) => ({
@@ -510,8 +524,8 @@ export default function App() {
         name,
         next,
         visualChanged,
-        reloadMaskAfterSave,
-        discreteOrientChanged && Boolean(prev.mask_file),
+        orientationChanged,
+        discreteOrientChanged,
       );
     },
     [selectedImage, persistStateDebounced],
@@ -542,8 +556,8 @@ export default function App() {
       name,
       restored,
       true,
-      orientChanged && Boolean(restored.mask_file),
-      orientChanged && Boolean(restored.mask_file),
+      orientChanged,
+      orientChanged,
     );
   };
 
@@ -894,16 +908,17 @@ export default function App() {
 
   const handleTrainingMaskCommit = useCallback(
     (targetName: string, maskPngDataUrl: string): Promise<void> => {
-      const seq = maskOpSeqRef.current;
+      const seq = maskOpSeqRef.current[targetName] ?? 0;
+      const cancelled = () => (maskOpSeqRef.current[targetName] ?? 0) !== seq;
       const pendingStateSave = stateSavePromiseRef.current;
       const run = maskSaveQueueRef.current.then(async () => {
-        if (maskOpSeqRef.current !== seq) return;
+        if (cancelled()) return;
         await pendingStateSave;
-        if (maskOpSeqRef.current !== seq) return;
+        if (cancelled()) return;
         setSavingMask(true);
         try {
           const res = await api.saveTrainingMask(targetName, maskPngDataUrl, 'post_orientation');
-          if (maskOpSeqRef.current !== seq) return;
+          if (cancelled()) return;
           setImages((list) =>
             list.map((item) =>
               item.name === targetName
@@ -934,7 +949,7 @@ export default function App() {
     if (!selectedImage) return;
     const targetName = selectedImage.name;
     const currentState = selectedImage.state;
-    maskOpSeqRef.current += 1;
+    maskOpSeqRef.current[targetName] = (maskOpSeqRef.current[targetName] ?? 0) + 1;
     canvasRef.current?.cancelPendingTrainingMaskSave();
     setMaskBusy(true);
     try {
@@ -956,7 +971,7 @@ export default function App() {
   const handleDeleteTrainingMask = async () => {
     if (!selectedImage) return;
     const targetName = selectedImage.name;
-    maskOpSeqRef.current += 1;
+    maskOpSeqRef.current[targetName] = (maskOpSeqRef.current[targetName] ?? 0) + 1;
     canvasRef.current?.cancelPendingTrainingMaskSave();
     setMaskBusy(true);
     try {
