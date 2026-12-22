@@ -7,6 +7,8 @@ from typing import Literal
 import numpy as np
 from PIL import Image
 
+from gpu import model_lock
+
 UpscalePreset = Literal["4x-ultrasharp", "4x-nmkd-siax", "realesrgan-x4plus", "custom"]
 
 PRESET_REPOS: dict[str, tuple[str, str]] = {
@@ -24,9 +26,13 @@ class UpscaleService:
 
     @property
     def loaded_models(self) -> list[str]:
-        return [f"spandrel:{self._model_key}"] if self._model is not None and self._model_key else []
+        return [f"spandrel:{Path(self._model_key).name}"] if self._model is not None and self._model_key else []
 
     def unload(self) -> list[str]:
+        with model_lock:
+            return self._unload()
+
+    def _unload(self) -> list[str]:
         unloaded = self.loaded_models
         self._model = None
         self._model_key = None
@@ -48,7 +54,7 @@ class UpscaleService:
             p = Path(custom_path.strip()).expanduser().resolve()
             if not p.is_file():
                 raise FileNotFoundError(f"Upscaler model file not found: {p}")
-            return p.name, p
+            return str(p), p
 
         repo_id, filename = PRESET_REPOS[preset]
         from huggingface_hub import hf_hub_download
@@ -86,6 +92,17 @@ class UpscaleService:
         custom_path: str | None = None,
         tile_size: int = 512,
         overlap: int = 32,
+    ) -> Image.Image:
+        with model_lock:
+            return self._upscale(image, preset, custom_path, tile_size, overlap)
+
+    def _upscale(
+        self,
+        image: Image.Image,
+        preset: UpscalePreset,
+        custom_path: str | None,
+        tile_size: int,
+        overlap: int,
     ) -> Image.Image:
         import torch
 
@@ -125,8 +142,9 @@ class UpscaleService:
         import torch
 
         b, c, h, w = img_t.shape
-        out = torch.zeros((b, c, h * scale, w * scale), dtype=torch.float32, device=img_t.device)
-        weight = torch.zeros((b, 1, h * scale, w * scale), dtype=torch.float32, device=img_t.device)
+        # Accumulate in system RAM: the 4x output of a large image does not fit in VRAM
+        out = torch.zeros((b, c, h * scale, w * scale), dtype=torch.float32)
+        weight = torch.zeros((b, 1, h * scale, w * scale), dtype=torch.float32)
 
         stride = max(64, tile_size - overlap)
         ys = list(range(0, max(1, h - tile_size + 1), stride))
@@ -142,7 +160,7 @@ class UpscaleService:
                 for x in xs:
                     x_end = min(w, x + tile_size)
                     tile = img_t[:, :, y:y_end, x:x_end]
-                    pred = descriptor(tile).float()
+                    pred = descriptor(tile).float().cpu()
                     out[:, :, y * scale : y_end * scale, x * scale : x_end * scale] += pred
                     weight[:, :, y * scale : y_end * scale, x * scale : x_end * scale] += 1.0
 

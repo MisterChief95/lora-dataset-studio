@@ -58,7 +58,7 @@ fi
 
 echo "Launching LoRA Dataset Studio at http://127.0.0.1:8000"
 if [[ "$HOST" == "0.0.0.0" ]]; then
-  echo "LAN access is ON with no password. Other devices: http://<this PC's IP address>:8000"
+  echo "LAN access is ON with no password: anyone on this network can open any folder on this PC. Other devices: http://<this PC's IP address>:8000"
 fi
 if command -v xdg-open >/dev/null 2>&1; then
   xdg-open "http://127.0.0.1:8000" >/dev/null 2>&1 || true

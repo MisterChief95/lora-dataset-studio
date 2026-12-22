@@ -4,6 +4,8 @@ import type { AppSettings, UpscalerMode } from '../types';
 
 interface SettingsViewProps {
   settings: AppSettings;
+  /** False until the saved settings have arrived: saving before then would overwrite them with defaults. */
+  loaded: boolean;
   hasWorkspace: boolean;
   orphanCount: number;
   onSave: (next: AppSettings) => Promise<void>;
@@ -21,6 +23,7 @@ function parseTagFile(text: string): string[] {
 
 export function SettingsView({
   settings,
+  loaded,
   hasWorkspace,
   orphanCount,
   onSave,
@@ -94,7 +97,7 @@ export function SettingsView({
           </div>
           <button
             onClick={handleSave}
-            disabled={saving}
+            disabled={saving || !loaded}
             className="flex items-center gap-1.5 px-4 py-2 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold"
           >
             <Save className="w-3.5 h-3.5" />
@@ -393,7 +396,7 @@ export function SettingsView({
               </select>
             </label>
 
-            <label className="space-y-1">
+            <label className="space-y-1" title="For new projects. Use -masklabel for Fizgig or OneTrainer">
               <span className="text-zinc-400">Default Mask Suffix</span>
               <input
                 type="text"

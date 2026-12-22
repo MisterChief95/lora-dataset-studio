@@ -12,7 +12,7 @@ import {
   Tag,
 } from 'lucide-react';
 import { api } from '../api';
-import { useBulkSelection, type ImageFilter } from '../imageFilter';
+import { tagKey, useBulkSelection, type ImageFilter } from '../imageFilter';
 import { FilterBar } from './FilterBar';
 import type {
   BooruModel,
@@ -41,6 +41,7 @@ interface BulkTagsViewProps {
   captioning: boolean;
   onBatchCaption: (overwrite: boolean, names: string[] | null) => Promise<void>;
   onBulkAction: (action: BulkTagAction, tags: string[], names: string[] | null) => Promise<void>;
+  onRenameTag: (tag: string, replacement: string, names: string[]) => Promise<void>;
   onFindReplace: (
     find: string,
     replace: string,
@@ -71,6 +72,7 @@ export function BulkTagsView({
   captioning,
   onBatchCaption,
   onBulkAction,
+  onRenameTag,
   onFindReplace,
   onOpenImage,
 }: BulkTagsViewProps) {
@@ -94,6 +96,7 @@ export function BulkTagsView({
   const [replaceText, setReplaceText] = useState('');
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [tagFilter, setTagFilter] = useState('');
+  const [renameTo, setRenameTo] = useState('');
   const [busy, setBusy] = useState(false);
 
   // Compute tag frequency across target images
@@ -529,8 +532,52 @@ export function BulkTagsView({
               <Tag className="w-3.5 h-3.5 text-sky-400" />
               Tag Frequency ({tagCounts.length})
             </h3>
-            <span className="text-[10px] text-zinc-500">Click to remove</span>
+            <span className="text-[10px] text-zinc-500">Click to show its images</span>
           </div>
+          {filter.tag && (
+            <div className="space-y-1.5 rounded-md border border-sky-800/70 bg-sky-950/20 p-2">
+              <div className="text-[11px] text-zinc-300 truncate">
+                <strong className="text-sky-300">{filter.tag}</strong> on {scopeLabel}
+              </div>
+              <form
+                className="flex gap-1.5"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const tag = filter.tag!;
+                  const replacement = renameTo.trim();
+                  if (!replacement || busy || targetNames.length === 0) return;
+                  void runAction(async () => {
+                    await onRenameTag(tag, replacement, targetNames);
+                    setRenameTo('');
+                  });
+                }}
+              >
+                <input
+                  type="text"
+                  value={renameTo}
+                  onChange={(e) => setRenameTo(e.target.value)}
+                  placeholder="Rename to..."
+                  aria-label="New tag name"
+                  className="min-w-0 flex-1 bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-zinc-200 focus:outline-none focus:border-indigo-500"
+                />
+                <button
+                  type="submit"
+                  disabled={busy || !renameTo.trim() || targetNames.length === 0}
+                  className="px-2 rounded bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-medium"
+                >
+                  Rename
+                </button>
+                <button
+                  type="button"
+                  disabled={busy || targetNames.length === 0}
+                  onClick={() => runAction(() => onRenameTag(filter.tag!, '', targetNames))}
+                  className="px-2 rounded bg-red-700/90 hover:bg-red-600 disabled:opacity-40 text-white font-medium"
+                >
+                  Remove
+                </button>
+              </form>
+            </div>
+          )}
           <input
             type="text"
             value={tagFilter}
@@ -543,9 +590,18 @@ export function BulkTagsView({
               <button
                 key={tag}
                 disabled={busy}
-                onClick={() => runAction(() => onBulkAction('remove_tags', [tag], targetNames))}
-                title={`Click to remove "${tag}" from ${scopeLabel}`}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-800 hover:bg-red-900/70 hover:text-red-200 text-zinc-300 text-[11px] transition-colors"
+                onClick={() =>
+                  onFilterChange({
+                    ...filter,
+                    tag: filter.tag && tagKey(filter.tag) === tagKey(tag) ? null : tag,
+                  })
+                }
+                title={`Show images tagged "${tag}"`}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] transition-colors ${
+                  filter.tag && tagKey(filter.tag) === tagKey(tag)
+                    ? 'bg-sky-700 text-white'
+                    : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-300'
+                }`}
               >
                 <span>{tag}</span>
                 <span className="text-[10px] text-zinc-500 font-mono">{count}</span>

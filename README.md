@@ -11,14 +11,17 @@ A local-first, **non-destructive** image pre-processing, inpainting, upscaling, 
 ### Non-Destructive Projects & Workspace Management
 - **Projects Home & `.loraproj.json`:** Re-open recent datasets in one click or load any saved `project.loraproj.json`. Per-project UI preferences (captioner settings, thumbnail size, batch auto-rename options) persist automatically.
 - **Nested Subdirectory Support:** Organize concepts, outfits, or multi-character datasets in nested folders; directory structure is mirrored on export.
-- **Rescan & Exclude:** Pick up newly added source images anytime with **Rescan**, and exclude unwanted images from exports and bulk operations without deleting them.
+- **Rescan & Exclude:** Pick up newly added source images anytime with **Rescan**, and exclude unwanted images (one, or many from Bulk Transforms) from exports and bulk operations without deleting them.
+- **Keyboard Review:** In the editor, `←`/`→` move, `X` excludes, `Del` moves to the Recycle Bin, `Ctrl+Z`/`Ctrl+Y` undo and redo, and `1`–`5` switch tabs.
+- **Bulk Undo:** The last bulk edit (tags, captions, transforms, effects, exclusion), from the UI or an agent, can be reverted from the status bar.
+- **Masked-Training Export:** Masks go beside each image with a suffix (set it to `-masklabel` for Fizgig or OneTrainer), or into `output/export_masks/` under the image's own name (kohya `conditioning_data_dir`).
 - **JSON-Level Renaming & Auto-Numbering:** Set a custom `Export Name` per image (click-to-rename inline in the Gallery, Editor header, or Inspector) or enable **Auto-number** on batch export for zero-padded sequential filenames with an optional prefix (e.g. `test_001.png` + `test_001.txt`).
 
 ### Single-Image & Bulk Transforms
 - **Single-Image Editor:** Rotate (`±90°`), flip H/V, fine straighten (`-45°` to `+45°`), and interactive Konva crop box with aspect-locked handles (`Free`, `1:1`, `2:3`, `3:2`, `3:4`, `4:3`, `3:5`, `5:3`, `9:16`, `16:9`, plus custom `W:H`) and live cropped resolution readout.
 - **Megapixel Normalization & Snapping:** Resize to a target megapixel budget (`Orig`, `0.25`, `0.5`, `1.0`, `1.5`, `2.0` MP, or custom) rounded to multiples of `8`, `16`, `32`, or `64` pixels.
 - **AI Upscaling (Spandrel):** Automatic warning when target dimensions exceed the cropped source size, with tiled GPU upscaling via `spandrel` (`4x-UltraSharp`, `4x_NMKD-Siax_200k`, `RealESRGAN_x4plus`, or any local `.pth`/`.safetensors` model).
-- **Bulk Transform Tab:** Select multiple images (or all active) to batch-rotate, flip, straighten, inset-crop borders (`px` or `%`), auto-detect & trim solid borders, or apply megapixel/upscaler settings.
+- **Bulk Transform Tab:** Select multiple images (or all active) to batch-rotate, flip, straighten, inset-crop borders (`px` or `%`), auto-detect & trim solid borders, apply megapixel/upscaler settings, or copy one image's color and chroma-key settings.
 
 ### Tiered Inpainting
 Paint masks directly on the canvas (brush, eraser, adjustable size) to remove watermarks, UI overlays, or unwanted objects:
@@ -38,7 +41,7 @@ Paint masks directly on the canvas (brush, eraser, adjustable size) to remove wa
   - **BLIP-2** (`Salesforce/blip2-opt-2.7b`)
 - **Flexible Combine & Write Modes:** Run Booru only, Natural only, or **Combined** (each on its own line); choose `Replace`, `Append (new line)`, or `Append (comma)` so you can layer multiple taggers.
 - **Live WebSocket Progress + Cancel:** Batch captioning and batch exporting stream progress to a bottom status bar with a **Cancel** button.
-- **Bulk Tags Tab:** Tag frequency table, click-to-filter, add prefix/suffix tags, remove tags, find & replace, and strip banned tags.
+- **Bulk Tags Tab:** Tag frequency table with click-to-filter and whole-tag rename/remove, add prefix/suffix tags, remove tags, find & replace, and strip banned tags.
 - **Global Settings:** Import/export `.txt` banned/deprecated tag lists (automatically filtered during captioning), set new-image defaults, switch thumbnail fit (`cover` / `contain`), purge thumbnail cache, and scale UI font size (`80%–150%`).
 - **VRAM Control:** Live GPU memory indicator and one-click **Unload VRAM** button.
 
@@ -109,7 +112,8 @@ run.bat --accept-lan          # or ./run.sh --accept-lan, then open http://<PC's
 python start.py --accept-lan  # or start.bat / ./start.sh, then open http://<PC's IP address>:5173
 ```
 
-- **There is no password.** Anyone on the network can open folders on this PC, view their images, and edit or delete them. Use it only on networks you trust, and never forward the port to the internet.
+- **There is no password.** Anyone on the network can open **any** folder on this PC, view its images, and edit or delete them. Use it only on networks you trust, and never forward the port to the internet.
+- The native folder/file dialogs, loading a mask from a file path, choosing a custom upscaler model and the MCP server work only on this PC.
 - Your firewall may ask to allow the connection the first time. On Windows, allow private networks only.
 - **Browse...** buttons open the dialog on the PC, not on your device. From another device, choose a recent project or type the folder path.
 - The `/mcp` endpoint still accepts connections from this computer only.
@@ -165,14 +169,24 @@ Keep `run.bat` (or `start.bat`) running, then configure:
 ### Available MCP Tools
 | Tool | Purpose |
 | :--- | :--- |
-| `list_projects` | List recent projects and workspace paths |
-| `open_workspace` | Open a dataset folder in the live session |
-| `list_images` | Filter images by subfolder, tag, missing caption, or excluded status |
-| `get_tag_summary` | Tag frequency table + image lists to spot typos/duplicates |
-| `inspect_image` | Returns edited JPEG preview (crop/rotate/inpaint applied) + JSON metadata & tags |
-| `update_image_caption` | Safely update caption/tags or `excluded` flag without touching image edits |
-| `merge_tags` | Tag-aware bulk rename/merge/remove without creating duplicates |
-| `bulk_edit_tags` | Bulk `add_prefix`, `add_suffix`, `remove_tags`, or `strip_banned` |
+| `list_projects` / `open_workspace` | List recent projects; open a dataset folder in the live session |
+| `get_dataset_overview` | What is open: paths, export preferences, counts, output resolutions and aspects |
+| `rescan_workspace` | Pick up images added to or removed from the source folder |
+| `list_images` | Filter by subfolder, tag, caption text, names, missing caption or mask; compact mode |
+| `get_tag_summary` | Tag frequency table; image lists for the tags you ask about |
+| `inspect_image` / `inspect_images` | Edited JPEG previews with metadata, caption and mask status |
+| `update_image_caption` / `set_captions` | Edit one image's tags, or write many captions at once |
+| `auto_caption` | Caption up to 16 images with the local models and the project's settings |
+| `merge_tags` / `bulk_edit_tags` | Tag-aware rename/merge/remove, prefix, suffix, strip banned (with `dry_run`) |
+| `set_excluded` | Exclude images from the dataset, or restore them |
+| `update_image_transform` / `bulk_update_transform` | Crop, rotate, flip, straighten, trim borders, set export megapixels |
+| `update_visual_effects` / `bulk_update_visual_effects` | Color grading, chroma key, background replacement |
+| `list_backgrounds` / `add_background_from_file` | Reusable replacement backgrounds |
+| `update_training_mask` | Masked-training loss masks from shapes, files or the chroma key |
+| `export_images` | Export images, captions and masks |
+| `undo_last_bulk_edit` | Revert the last bulk edit |
+
+Unknown arguments and unknown image names are errors, so a typo cannot widen an edit to the whole dataset.
 
 ### AI-Addressable REST Endpoints
 In addition to the UI endpoints (documented interactively at `http://127.0.0.1:8000/docs`):
@@ -182,8 +196,12 @@ In addition to the UI endpoints (documented interactively at `http://127.0.0.1:8
 - `GET /api/tags/summary` — Tag counts and image mappings
 - `PATCH /api/caption/{name}` — Safe single-image tag/caption/exclude update
 - `POST /api/captions/merge-tags` — Duplicate-safe tag merge/rename across active or selected images
+- `POST /api/captions/set` — Write many captions at once
+- `POST /api/images/exclude` — Exclude or restore several images
+- `GET /api/dataset/overview` — Counts, output resolutions and aspect ratios
+- `POST /api/bulk/undo` — Revert the last bulk edit
 
-*(If an external AI edits tags via MCP/REST while the browser UI is open, click **Rescan** in the Gallery to refresh the UI state.)*
+*(Changes made through MCP or REST show up in an open browser tab within a few seconds.)*
 
 ---
 

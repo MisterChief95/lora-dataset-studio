@@ -7,6 +7,7 @@ export interface ImageFilter {
   query: string;
   folder: string | null; // null = all folders
   status: Partial<Record<Status, 'only' | 'not'>>; // absent = any
+  tag?: string | null; // whole-tag match, unlike `query`
 }
 
 export const DEFAULT_IMAGE_FILTER: ImageFilter = {
@@ -17,6 +18,15 @@ export const DEFAULT_IMAGE_FILTER: ImageFilter = {
 
 export const folderOf = (name: string) =>
   name.includes('/') ? name.slice(0, name.lastIndexOf('/')) : '(root)';
+
+// Same folding as the backend's normalize_tag_key
+export const tagKey = (tag: string) => tag.toLowerCase().replace(/_/g, ' ').split(/\s+/).filter(Boolean).join(' ');
+
+export const tagsOf = (caption: string) =>
+  caption
+    .split(/[\n,]/)
+    .map((t) => t.trim())
+    .filter(Boolean);
 
 export const statusOf = (img: WorkspaceImage): Record<Status, boolean> => ({
   captioned: img.state.caption.trim().length > 0,
@@ -35,7 +45,7 @@ export const activeFolder = (images: WorkspaceImage[], folder: string | null) =>
  *  editing the open image in the editor never makes it vanish before you move on. */
 export function filterImages(
   images: WorkspaceImage[],
-  { query, folder, status }: ImageFilter,
+  { query, folder, status, tag }: ImageFilter,
   pinnedName: string | null = null,
 ) {
   const q = query.trim().toLowerCase();
@@ -48,6 +58,7 @@ export function filterImages(
       (Object.keys(status) as Status[]).every(
         (id) => !status[id] || has[id] === (status[id] === 'only'),
       ) &&
+      (!tag || tagsOf(img.state.caption).some((t) => tagKey(t) === tagKey(tag))) &&
       (!q ||
         img.name.toLowerCase().includes(q) ||
         img.state.caption.toLowerCase().includes(q))
@@ -55,10 +66,11 @@ export function filterImages(
   });
 }
 
-export function isFiltered(images: WorkspaceImage[], { query, folder, status }: ImageFilter) {
+export function isFiltered(images: WorkspaceImage[], { query, folder, status, tag }: ImageFilter) {
   const set = Object.entries(status).filter(([, mode]) => mode);
   return (
     query.trim() !== '' ||
+    Boolean(tag) ||
     activeFolder(images, folder) !== null ||
     set.length !== 1 ||
     status.excluded !== 'not'

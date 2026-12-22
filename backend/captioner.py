@@ -9,6 +9,8 @@ import numpy as np
 from PIL import Image
 from pydantic import BaseModel, Field
 
+from gpu import model_lock
+
 CaptionMode = Literal["booru", "natural", "combined"]
 CaptionWriteMode = Literal["replace", "append_line", "append_comma"]
 BooruModel = Literal[
@@ -34,6 +36,8 @@ NaturalModel = Literal[
 FlorenceTask = Literal["<CAPTION>", "<DETAILED_CAPTION>", "<MORE_DETAILED_CAPTION>"]
 
 PIXAI_V1_REPO = "pixai-labs/pixai-tagger-v1.0"
+# This repo ships Python that runs on load (trust_remote_code). Review the new code before moving the pin.
+PIXAI_V1_REVISION = "9fe10addf9326e292da8a85a98ea74cd91b41771"
 PIXAI_V09_REPO = "pixai-labs/pixai-tagger-v0.9"
 JOYTAG_REPO = "fancyfeast/joytag"
 JOYCAPTION_REPO = "fancyfeast/llama-joycaption-alpha-two-hf-llava"
@@ -116,14 +120,24 @@ class CaptionService:
         return names
 
     def unload(self) -> list[str]:
-        unloaded = self.loaded_models
-        self._wd14.clear()
-        self._florence.clear()
-        self._joytag = None
-        self._pixai_v1 = None
-        self._pixai_v09 = None
-        self._joycaption = None
-        self._blip2 = None
+        with model_lock:
+            unloaded = self.loaded_models
+            self._drop_except(set())
+        return unloaded
+
+    def _drop_except(self, keep: set[str]) -> None:
+        for cache in (self._wd14, self._florence):
+            for repo in [r for r in cache if r not in keep]:
+                del cache[repo]
+        for repo, attr in (
+            (PIXAI_V1_REPO, "_pixai_v1"),
+            (PIXAI_V09_REPO, "_pixai_v09"),
+            (JOYTAG_REPO, "_joytag"),
+            (JOYCAPTION_REPO, "_joycaption"),
+            (BLIP2_REPO, "_blip2"),
+        ):
+            if repo not in keep:
+                setattr(self, attr, None)
         gc.collect()
         try:
             import torch
@@ -132,9 +146,32 @@ class CaptionService:
                 torch.cuda.empty_cache()
         except Exception:
             pass
-        return unloaded
+
+    @staticmethod
+    def _repos_for(cfg: CaptionConfig) -> set[str]:
+        repos: set[str] = set()
+        if cfg.mode in ("booru", "combined"):
+            named = {"pixai_v1": PIXAI_V1_REPO, "pixai": PIXAI_V1_REPO, "pixai_v09": PIXAI_V09_REPO, "joytag": JOYTAG_REPO}
+            repos.add(named.get(cfg.booru_model) or WD14_REPOS[cfg.booru_model])
+        if cfg.mode in ("natural", "combined"):
+            named = {"joycaption": JOYCAPTION_REPO, "blip2": BLIP2_REPO}
+            repos.add(named.get(cfg.natural_model) or FLORENCE_REPOS[cfg.natural_model])
+        return repos
 
     def generate(self, image: Image.Image, cfg: CaptionConfig) -> dict[str, str]:
+        with model_lock:
+            needed = self._repos_for(cfg)
+            # Make room before loading, or switching models piles them up until VRAM runs out
+            if not needed <= set(self.loaded_models):
+                self._drop_except(needed)
+                from inpaint import inpaint_service
+                from upscaler import upscale_service
+
+                inpaint_service.unload()
+                upscale_service.unload()
+            return self._generate(image, cfg)
+
+    def _generate(self, image: Image.Image, cfg: CaptionConfig) -> dict[str, str]:
         rgb = image.convert("RGB")
         booru_text = ""
         natural_text = ""
@@ -185,6 +222,7 @@ class CaptionService:
                 model=PIXAI_V1_REPO,
                 image_processor=PIXAI_V1_REPO,
                 trust_remote_code=True,
+                revision=PIXAI_V1_REVISION,
                 device=device,
             )
         return self._pixai_v1

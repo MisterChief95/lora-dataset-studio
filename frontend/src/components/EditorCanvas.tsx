@@ -14,6 +14,15 @@ export interface EditorCanvasHandle {
   cancelPendingTrainingMaskSave: () => void;
 }
 
+const NON_TEXT_INPUTS = ['button', 'checkbox', 'color', 'file', 'image', 'radio', 'range', 'reset', 'submit'];
+
+/** Whether a focused element takes typing, so keyboard shortcuts must leave its keys alone. */
+export const isTextEntry = (el: HTMLElement) =>
+  el.tagName === 'TEXTAREA' ||
+  el.tagName === 'SELECT' ||
+  el.isContentEditable ||
+  (el instanceof HTMLInputElement && !NON_TEXT_INPUTS.includes(el.type));
+
 export function screenDeltaToBgOffsetDelta(
   dx: number,
   dy: number,
@@ -201,14 +210,25 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
 
     // Track Spacebar for temporary hand-pan and Alt for BG rotate hint
     useEffect(() => {
+      // Read at focus time: Chromium turns :focus-visible on for a clicked element before keydown fires
+      let keyboardFocus = false;
+      const onFocusIn = (e: FocusEvent) => {
+        keyboardFocus = (e.target as HTMLElement).matches(':focus-visible');
+      };
       const onKeyDown = (e: KeyboardEvent) => {
         if (e.key === 'Alt') {
           setAltHeld(true);
           return;
         }
         if (e.code !== 'Space') return;
-        const tag = (e.target as HTMLElement)?.tagName;
-        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        const el = e.target as HTMLElement;
+        // A control reached by keyboard still needs Space; one that was merely clicked does not
+        if (
+          isTextEntry(el) ||
+          ((el instanceof HTMLButtonElement || (el instanceof HTMLInputElement && el.type !== 'range')) &&
+            keyboardFocus)
+        )
+          return;
         e.preventDefault();
         setSpaceHeld(true);
       };
@@ -220,10 +240,12 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
         setSpaceHeld(false);
         setAltHeld(false);
       };
+      window.addEventListener('focusin', onFocusIn);
       window.addEventListener('keydown', onKeyDown);
       window.addEventListener('keyup', onKeyUp);
       window.addEventListener('blur', onBlur);
       return () => {
+        window.removeEventListener('focusin', onFocusIn);
         window.removeEventListener('keydown', onKeyDown);
         window.removeEventListener('keyup', onKeyUp);
         window.removeEventListener('blur', onBlur);

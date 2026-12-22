@@ -41,6 +41,8 @@ interface GalleryLandingProps {
   exportAutoRename: boolean;
   exportPrefix: string;
   exportMaskSuffix: string;
+  exportMaskFolder: boolean;
+  onExportMaskFolderChange: (maskFolder: boolean) => void;
   exportFormat: 'png' | 'jpg' | 'webp';
   onExportFormatChange: (format: 'png' | 'jpg' | 'webp') => void;
   onExportRenameChange: (autoRename: boolean, prefix: string) => void;
@@ -84,6 +86,8 @@ export function GalleryLanding({
   exportAutoRename,
   exportPrefix,
   exportMaskSuffix,
+  exportMaskFolder,
+  onExportMaskFolderChange,
   exportFormat,
   onExportFormatChange,
   onExportRenameChange,
@@ -481,17 +485,30 @@ export function GalleryLanding({
           </label>
           <label
             className="flex items-center gap-1.5 bg-zinc-900 border border-zinc-800 rounded-md px-2 py-1 text-[11px] text-zinc-400"
-            title="Filename suffix for exported training masks (e.g. 001_mask.png)"
+            title="Filename suffix for exported training masks. Use -masklabel for Fizgig or OneTrainer (001-masklabel.png)"
           >
             <span className="shrink-0">Mask suffix</span>
             <input
               type="text"
               value={exportMaskSuffix}
               onChange={(e) => onExportMaskSuffixChange(e.target.value)}
+              disabled={exportMaskFolder}
               placeholder="_mask"
               aria-label="Mask filename suffix"
-              className="w-16 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5 font-mono text-[11px] text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-rose-500"
+              className="w-16 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5 font-mono text-[11px] text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-rose-500 disabled:opacity-40"
             />
+          </label>
+          <label
+            className="flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer"
+            title="Write masks to output/export_masks/ with the image's name (kohya conditioning_data_dir)"
+          >
+            <input
+              type="checkbox"
+              checked={exportMaskFolder}
+              onChange={(e) => onExportMaskFolderChange(e.target.checked)}
+              className="accent-rose-500"
+            />
+            Masks in own folder
           </label>
           <div className="inline-flex items-center rounded-md overflow-hidden border border-emerald-700/70 divide-x divide-emerald-800/80">
             <button

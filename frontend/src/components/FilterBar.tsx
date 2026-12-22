@@ -66,6 +66,16 @@ export function FilterBar({ images, filter, onChange, compact = false }: FilterB
           </option>
         ))}
       </select>
+      {filter.tag && (
+        <button
+          type="button"
+          onClick={() => onChange({ ...filter, tag: null })}
+          title="Stop filtering by this tag"
+          className="max-w-full truncate rounded-full border border-sky-600 px-2 py-0.5 text-[11px] text-sky-300 hover:bg-sky-600/20"
+        >
+          Tag: {filter.tag} ✕
+        </button>
+      )}
       <div className={compact ? 'flex gap-1' : 'flex flex-wrap items-center gap-1'}>
         {STATUS_CHIPS.map(({ id, label, Icon, on }) => {
           const mode = filter.status[id];

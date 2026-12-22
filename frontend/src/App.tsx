@@ -19,13 +19,14 @@ import {
   Tags,
   Trash2,
 } from 'lucide-react';
-import { api } from './api';
+import { api, ApiError } from './api';
 import { BulkTagsView } from './components/BulkTagsView';
 import { BulkTransformView } from './components/BulkTransformView';
 import { CaptionPanel } from './components/CaptionPanel';
 import { ColorPanel } from './components/ColorPanel';
 import {
   EditorCanvas,
+  isTextEntry,
   screenDeltaToBgOffsetDelta,
   type EditorCanvasHandle,
 } from './components/EditorCanvas';
@@ -39,6 +40,7 @@ import { SettingsView } from './components/SettingsView';
 import { TransformPanel } from './components/TransformPanel';
 import {
   DEFAULT_CHROMA_KEY,
+  DEFAULT_COLOR_ADJUST,
   DEFAULT_EDIT_STATE,
   type AppSettings,
   type AppView,
@@ -58,6 +60,9 @@ import {
   type WorkspaceImage,
   type WorkspaceInfo,
 } from './types';
+
+// The server will never accept these, so retrying would block everything that waits for saves
+const isRejected = (err: unknown) => err instanceof ApiError && [403, 404, 422].includes(err.status);
 
 const DEFAULT_CAPTION_CFG: CaptionRequest = {
   mode: 'booru',
@@ -103,11 +108,13 @@ export default function App() {
   const [cacheKeys, setCacheKeys] = useState<Record<string, number>>({});
   const [view, setView] = useState<AppView>('gallery');
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [recentProjects, setRecentProjects] = useState<ProjectRecord[]>([]);
   const [thumbSize, setThumbSize] = useState(190);
   const [exportAutoRename, setExportAutoRename] = useState(false);
   const [exportPrefix, setExportPrefix] = useState('');
   const [exportMaskSuffix, setExportMaskSuffix] = useState('_mask');
+  const [exportMaskFolder, setExportMaskFolder] = useState(false);
   const [exportFormat, setExportFormat] = useState<'png' | 'jpg' | 'webp'>('png');
 
   // Editor state
@@ -115,6 +122,7 @@ export default function App() {
   const [tool, setTool] = useState<EditorTool>('crop');
   const [aspectRatio, setAspectRatio] = useState<number | null>(null);
   const [undoStack, setUndoStack] = useState<Record<string, Partial<ImageEditState>[]>>({});
+  const [redoStack, setRedoStack] = useState<Record<string, Partial<ImageEditState>[]>>({});
   const [backgrounds, setBackgrounds] = useState<BackgroundItem[]>([]);
   const [showOriginalPreview, setShowOriginalPreview] = useState(false);
 
@@ -143,10 +151,19 @@ export default function App() {
   const [maskSyncingImage, setMaskSyncingImage] = useState<string | null>(null);
   const maskOpSeqRef = useRef<Record<string, number>>({}); // per image
   const pendingStateSavesRef = useRef<
-    Record<string, { timer: number; reload: boolean; resolve: () => void }>
+    Record<string, { timer: number; reload: boolean; refresh: boolean; resolve: () => void; fire: () => void }>
   >({});
+  // Changed fields not yet accepted by the server, per image; a failed save stays here to be retried
+  const unsentRef = useRef<Record<string, Partial<ImageEditState>>>({});
+  const failedMasksRef = useRef<Record<string, string>>({});
+  const maskInFlightRef = useRef(0);
+  const editCountRef = useRef(0); // bumped by every local edit; an external reload that raced one is stale
+  const projectRef = useRef<{ id: string | null; revision: number }>({ id: null, revision: 0 });
+  const resyncRef = useRef<(h: HealthInfo) => void>(() => {});
+  const settingsLoadedRef = useRef(false);
   const maskSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const stateSavePromiseRef = useRef<Promise<void>>(Promise.resolve());
+  const imageSaveChainsRef = useRef<Record<string, Promise<void>>>({});
   const maskSyncSeqRef = useRef(0);
 
   // Caption state
@@ -173,6 +190,8 @@ export default function App() {
   const allStateSavesRef = useRef<Promise<unknown>>(Promise.resolve());
   const imagesRef = useRef(images);
   imagesRef.current = images;
+  const selectedNameRef = useRef(selectedName);
+  selectedNameRef.current = selectedName;
 
   const persistProjectPrefsDebounced = useCallback(
     (
@@ -238,7 +257,16 @@ export default function App() {
     [persistProjectPrefsDebounced, captionCfg, thumbSize, exportAutoRename, exportPrefix],
   );
 
-  // Saved at once, not debounced: exports read the format from the project file
+  // Saved at once, not debounced: exports read these from the project file
+  const updateExportMaskFolder = useCallback(async (maskFolder: boolean) => {
+    try {
+      await api.saveProjectPreferences({ export_mask_folder: maskFolder });
+      setExportMaskFolder(maskFolder);
+    } catch (err) {
+      showError(err);
+    }
+  }, []);
+
   const updateExportFormat = useCallback(async (format: 'png' | 'jpg' | 'webp') => {
     try {
       await api.saveProjectPreferences({ export_format: format });
@@ -249,14 +277,23 @@ export default function App() {
     }
   }, []);
 
+  const loadSettings = useCallback(async () => {
+    const loaded = await api.getSettings();
+    settingsLoadedRef.current = true;
+    setSettings(loaded);
+    setSettingsLoaded(true);
+  }, []);
+
   const refreshHealth = useCallback(async () => {
     try {
       const h = await api.health();
       setHealth(h);
+      if (!settingsLoadedRef.current) await loadSettings();
+      resyncRef.current(h);
     } catch {
       // backend may still be starting
     }
-  }, []);
+  }, [loadSettings]);
 
   const refreshProjects = useCallback(async () => {
     try {
@@ -275,9 +312,12 @@ export default function App() {
   useEffect(() => {
     refreshHealth();
     refreshProjects();
-    api.getSettings().then(setSettings).catch(() => {});
-    const id = window.setInterval(refreshHealth, 15000);
-    return () => window.clearInterval(id);
+    const id = window.setInterval(refreshHealth, 5000);
+    window.addEventListener('focus', refreshHealth);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('focus', refreshHealth);
+    };
   }, [refreshHealth, refreshProjects]);
 
   const showStatus = (msg: string) => {
@@ -351,6 +391,11 @@ export default function App() {
   }, []);
 
   const applyOpenedWorkspace = (data: WorkspaceInfo) => {
+    projectRef.current = { id: data.project_id, revision: data.revision };
+    api.setProjectId(data.project_id);
+    unsentRef.current = {};
+    failedMasksRef.current = {};
+    imageSaveChainsRef.current = {};
     setProjectName(data.project_name);
     setWorkspaceDir(data.workspace_dir);
     setOutputDir(data.output_dir);
@@ -360,19 +405,24 @@ export default function App() {
     setPageFilter(DEFAULT_IMAGE_FILTER);
     setUnpinnedName(null);
     setSelectedName((data.images.find((i) => !i.state.excluded) ?? data.images[0])?.name ?? null);
-    setCaptionCfg({ ...DEFAULT_CAPTION_CFG, ...(data.caption_config ?? {}) });
+    // Project files may hold legacy keys, which the batch caption endpoints reject
+    const storedCfg = Object.entries(data.caption_config ?? {}).filter(([k]) => k in DEFAULT_CAPTION_CFG);
+    setCaptionCfg({ ...DEFAULT_CAPTION_CFG, ...Object.fromEntries(storedCfg) });
     if (typeof data.thumb_size === 'number') setThumbSize(data.thumb_size);
     setExportAutoRename(Boolean(data.export_auto_rename));
     setExportPrefix(data.export_prefix ?? '');
     setExportMaskSuffix(data.export_mask_suffix ?? '_mask');
     setExportFormat(data.export_format ?? 'png');
+    setExportMaskFolder(data.export_mask_folder ?? false);
     setMaskCacheKeys({});
     setView('gallery');
     setUndoStack({});
+    setRedoStack({});
     setStrokes([]);
     refreshProjects();
     refreshBackgrounds();
     showStatus(`Loaded "${data.project_name}" (${data.images.length} images) → ${data.output_dir}`);
+    if (data.warnings?.length) showError(data.warnings.join(' '));
   };
 
   // Background work reports back by image name, so finish it before another project's images load
@@ -383,8 +433,19 @@ export default function App() {
     }
     if (prefsTimerRef.current) window.clearTimeout(prefsTimerRef.current);
     await pendingPrefsRef.current?.();
-    await awaitPendingMaskSaves();
-    await allStateSavesRef.current;
+    return flushAllOrDiscard();
+  };
+
+  const flushAllOrDiscard = async (): Promise<boolean> => {
+    try {
+      await awaitPendingMaskSaves();
+      await flushStateSaves();
+    } catch (err) {
+      showError(err);
+      if (!window.confirm('Some changes could not be saved. Discard them and continue?')) return false;
+      unsentRef.current = {};
+      failedMasksRef.current = {};
+    }
     return true;
   };
 
@@ -430,15 +491,37 @@ export default function App() {
     }
   };
 
-  const handleRescanWorkspace = async () => {
+  const handleRescanWorkspace = async (external = false) => {
     if (!workspaceDir || opening || captioning || exporting || inpainting || maskBusy) return;
     setOpening(true);
     setErrorMsg(null);
     try {
-      await awaitPendingMaskSaves();
-      await allStateSavesRef.current;
+      // After a switch elsewhere, unsaved edits belong to the other project and cannot be written
+      const switched = external && resyncTargetRef.current !== projectRef.current.id;
+      if (!switched && !(await flushAllOrDiscard())) return;
       const prevCount = images.length;
+      const edits = editCountRef.current;
       const data = await api.rescanWorkspace();
+      if (data.project_id !== projectRef.current.id) {
+        // Drop the old project's debounced writes so they cannot land in the new one
+        canvasRef.current?.cancelPendingTrainingMaskSave();
+        if (prefsTimerRef.current) window.clearTimeout(prefsTimerRef.current);
+        pendingPrefsRef.current = null;
+        applyOpenedWorkspace(data);
+        showStatus(`Another project was opened outside this window: now showing "${data.project_name}"`);
+        return;
+      }
+      if (external) {
+        await canvasRef.current?.flushTrainingMask();
+        // Edited while the request ran: this snapshot is older. Keep the revision so the next poll retries.
+        if (editCountRef.current !== edits) return;
+      }
+      projectRef.current.revision = data.revision;
+      setCacheKeys((prev) => {
+        const next: Record<string, number> = {};
+        for (const img of data.images) next[img.name] = (prev[img.name] ?? 0) + 1;
+        return next;
+      });
       setOrphanCount(data.orphan_count ?? 0);
       setImages(data.images);
       setMaskCacheKeys((prev) => {
@@ -453,7 +536,12 @@ export default function App() {
       refreshProjects();
       const diff = data.images.length - prevCount;
       const diffNote = diff > 0 ? ` (+${diff} new)` : diff < 0 ? ` (${diff} removed)` : ' (no changes)';
-      showStatus(`Rescanned "${data.project_name}": ${data.images.length} images${diffNote}`);
+      showStatus(
+        external
+          ? 'Reloaded changes made outside this window'
+          : `Rescanned "${data.project_name}": ${data.images.length} images${diffNote}`,
+      );
+      if (data.warnings?.length) showError(data.warnings.join(' '));
     } catch (err) {
       showError(err);
     } finally {
@@ -463,6 +551,8 @@ export default function App() {
 
   const handleCloseProject = async () => {
     if (!(await readyToLeaveProject())) return;
+    projectRef.current = { id: null, revision: 0 };
+    api.setProjectId('');
     setProjectName(null);
     setWorkspaceDir(null);
     setOutputDir(null);
@@ -476,7 +566,7 @@ export default function App() {
   const persistStateDebounced = useCallback(
     (
       name: string,
-      nextState: ImageEditState,
+      patch: Partial<ImageEditState>,
       refreshThumb = false,
       reloadMaskAfterSave = false,
       immediate = false,
@@ -489,7 +579,10 @@ export default function App() {
         delete pendingStateSavesRef.current[name];
         superseded.resolve();
         reloadMaskAfterSave ||= superseded.reload;
+        refreshThumb ||= superseded.refresh;
       }
+      unsentRef.current[name] = { ...unsentRef.current[name], ...patch };
+      editCountRef.current += 1;
 
       let syncSeq = 0;
       let preFlush: Promise<void> = Promise.resolve();
@@ -501,6 +594,18 @@ export default function App() {
         // Read the queue right after the flush (which appends synchronously), so later commits
         // that wait on this state save are not part of what it awaits.
         const flushed = canvasRef.current?.flushTrainingMask();
+        // A failed mask was painted under the old orientation: last chance to save it, else drop it
+        const project = projectRef.current.id;
+        const priorSave = stateSavePromiseRef.current;
+        maskSaveQueueRef.current = maskSaveQueueRef.current.then(async () => {
+          await priorSave;
+          const png = failedMasksRef.current[name];
+          if (!png || projectRef.current.id !== project) return;
+          await api
+            .saveTrainingMask(name, png, 'post_orientation')
+            .catch((err) => showError(`Unsaved mask strokes for ${name} were discarded: ${err.message}`));
+          delete failedMasksRef.current[name];
+        });
         const queued = maskSaveQueueRef.current;
         preFlush = (async () => {
           await flushed;
@@ -508,15 +613,26 @@ export default function App() {
         })();
       }
 
-      const runSave = async () => {
-        if (reloadMaskAfterSave) {
-          await preFlush;
+      const prevImageSave = imageSaveChainsRef.current[name] ?? Promise.resolve();
+      const runSave = async (keepalive = false) => {
+        const project = projectRef.current.id;
+        // Normal saves serialize per image so rapid edits never land out of order; keepalive fires synchronously
+        if (!keepalive) {
+          if (reloadMaskAfterSave) {
+            await preFlush;
+          }
+          await prevImageSave;
         }
+        const body = unsentRef.current[name];
+        delete unsentRef.current[name];
         try {
-          // A caption generated since this save was queued must not be overwritten with the old one
-          const caption =
-            imagesRef.current.find((i) => i.name === name)?.state.caption ?? nextState.caption;
-          await api.saveState(name, { ...nextState, caption });
+          if (body && projectRef.current.id === project) {
+            // A caption generated since this save was queued must not be overwritten with the old one
+            if (body.caption !== undefined) {
+              body.caption = imagesRef.current.find((i) => i.name === name)?.state.caption ?? body.caption;
+            }
+            await api.saveState(name, body, keepalive);
+          }
           if (refreshThumb) {
             setCacheKeys((k) => ({ ...k, [name]: (k[name] ?? 0) + 1 }));
           }
@@ -524,6 +640,9 @@ export default function App() {
             setMaskCacheKeys((k) => ({ ...k, [name]: (k[name] ?? 0) + 1 }));
           }
         } catch (err) {
+          if (projectRef.current.id === project && !isRejected(err)) {
+            unsentRef.current[name] = { ...body, ...unsentRef.current[name] };
+          }
           showError(err);
         } finally {
           if (reloadMaskAfterSave && maskSyncSeqRef.current === syncSeq) {
@@ -536,18 +655,66 @@ export default function App() {
         if (immediate) {
           void runSave().finally(resolve);
         } else {
-          const timer = window.setTimeout(() => {
+          const fire = (keepalive = false) => {
             delete pendingStateSavesRef.current[name];
-            void runSave().finally(resolve);
-          }, 250);
-          pendingStateSavesRef.current[name] = { timer, reload: reloadMaskAfterSave, resolve };
+            void runSave(keepalive).finally(resolve);
+          };
+          const timer = window.setTimeout(fire, 250);
+          pendingStateSavesRef.current[name] = {
+            timer,
+            reload: reloadMaskAfterSave,
+            refresh: refreshThumb,
+            resolve,
+            fire: () => {
+              window.clearTimeout(timer);
+              fire(true);
+            },
+          };
         }
       });
+      imageSaveChainsRef.current[name] = schedule;
       stateSavePromiseRef.current = schedule;
       allStateSavesRef.current = Promise.all([allStateSavesRef.current, schedule]);
     },
     [],
   );
+
+  // Call before anything that reads state on the server. Throws if an edit still cannot be saved.
+  const flushStateSaves = useCallback(async () => {
+    await allStateSavesRef.current;
+    for (const name of Object.keys(unsentRef.current)) {
+      // Taken before the await, so edits queued meanwhile are not discarded with it
+      const body = unsentRef.current[name];
+      if (!body) continue;
+      delete unsentRef.current[name];
+      const project = projectRef.current.id;
+      try {
+        await api.saveState(name, body);
+      } catch (err) {
+        if (projectRef.current.id === project && !isRejected(err)) {
+          unsentRef.current[name] = { ...body, ...unsentRef.current[name] };
+        }
+        throw err;
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      void canvasRef.current?.flushTrainingMask();
+      const pending = Object.values(pendingStateSavesRef.current);
+      pending.forEach((entry) => entry.fire());
+      void pendingPrefsRef.current?.();
+      const unsaved =
+        pending.length > 0 ||
+        maskInFlightRef.current > 0 ||
+        Object.keys(unsentRef.current).length > 0 ||
+        Object.keys(failedMasksRef.current).length > 0;
+      if (unsaved) e.preventDefault(); // the browser asks before closing, giving saves time to land
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
 
   const updateSelectedState = useCallback(
     (patch: Partial<ImageEditState>, pushUndo = true) => {
@@ -581,13 +748,15 @@ export default function App() {
           [name]: [...(u[name] ?? []).slice(-29), inverse],
         }));
       }
+      // Any new edit invalidates redo, or Ctrl+Y would restore over it
+      setRedoStack((r) => (r[name]?.length ? { ...r, [name]: [] } : r));
 
       setImages((list) =>
         list.map((item) => (item.name === name ? { ...item, state: next } : item)),
       );
       persistStateDebounced(
         name,
-        next,
+        { ...patch, exported: false },
         visualChanged,
         orientationChanged,
         discreteOrientChanged,
@@ -596,33 +765,37 @@ export default function App() {
     [selectedImage, persistStateDebounced],
   );
 
-  const handleUndo = () => {
+  // Apply the newest patch of one history and push what it replaced onto the other
+  const stepHistory = (
+    from: Record<string, Partial<ImageEditState>[]>,
+    setFrom: typeof setUndoStack,
+    setTo: typeof setUndoStack,
+  ) => {
     if (!selectedImage) return;
     const name = selectedImage.name;
-    const history = undoStack[name] ?? [];
+    const history = from[name] ?? [];
     if (history.length === 0) return;
-    const restored: ImageEditState = {
-      ...selectedImage.state,
-      ...history[history.length - 1],
-      exported: false,
-    };
+    const patch = history[history.length - 1];
+    const current = selectedImage.state;
+    const replaced = Object.fromEntries(
+      (Object.keys(patch) as (keyof ImageEditState)[]).map((k) => [k, current[k]]),
+    ) as Partial<ImageEditState>;
+    const restored: ImageEditState = { ...current, ...patch, exported: false };
     const orientChanged =
-      restored.rotate90 !== selectedImage.state.rotate90 ||
-      restored.flip_h !== selectedImage.state.flip_h ||
-      restored.flip_v !== selectedImage.state.flip_v ||
-      restored.straighten !== selectedImage.state.straighten;
-    setUndoStack((u) => ({ ...u, [name]: history.slice(0, -1) }));
+      restored.rotate90 !== current.rotate90 ||
+      restored.flip_h !== current.flip_h ||
+      restored.flip_v !== current.flip_v ||
+      restored.straighten !== current.straighten;
+    setFrom((h) => ({ ...h, [name]: history.slice(0, -1) }));
+    setTo((h) => ({ ...h, [name]: [...(h[name] ?? []), replaced] }));
     setImages((list) =>
       list.map((item) => (item.name === name ? { ...item, state: restored } : item)),
     );
-    persistStateDebounced(
-      name,
-      restored,
-      true,
-      orientChanged,
-      orientChanged,
-    );
+    persistStateDebounced(name, { ...patch, exported: false }, true, orientChanged, orientChanged);
   };
+
+  const handleUndo = () => stepHistory(undoStack, setUndoStack, setRedoStack);
+  const handleRedo = () => stepHistory(redoStack, setRedoStack, setUndoStack);
 
   const handleResetEdits = () => {
     if (!selectedImage) return;
@@ -672,17 +845,30 @@ export default function App() {
 
   const handleDeleteBackground = async (path: string) => {
     try {
-      await api.deleteBackground(path);
+      await flushStateSaves();
+      const res = await api.deleteBackground(path).catch((err) => {
+        const inUse = err instanceof ApiError && err.status === 409;
+        if (!inUse) throw err;
+        const ok = window.confirm(`${err.message} Delete it anyway? They will use the background colour instead.`);
+        return ok ? api.deleteBackground(path, true) : null;
+      });
+      if (!res) return;
       await refreshBackgrounds();
-      if (selectedImage?.state.chroma_key?.bg_image === path) {
-        updateSelectedState({
-          chroma_key: {
-            ...DEFAULT_CHROMA_KEY,
-            ...selectedImage.state.chroma_key,
-            bg_image: null,
-          },
-        });
-      }
+      setImages((list) =>
+        list.map((item) =>
+          res.cleared.includes(item.name) && item.state.chroma_key
+            ? {
+                ...item,
+                state: { ...item.state, chroma_key: { ...item.state.chroma_key, bg_image: null }, exported: false },
+              }
+            : item,
+        ),
+      );
+      setCacheKeys((k) => {
+        const next = { ...k };
+        for (const n of res.cleared) next[n] = (next[n] ?? 0) + 1;
+        return next;
+      });
     } catch (err) {
       showError(err);
     }
@@ -730,8 +916,10 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (view !== 'editor') return;
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const el = e.target as HTMLElement;
+      // Only text entry swallows every shortcut; a slider keeps just its arrow keys
+      if (isTextEntry(el)) return;
+      if (el instanceof HTMLInputElement && el.type === 'range' && e.key.startsWith('Arrow')) return;
 
       if (
         tool === 'bg-adjust' &&
@@ -768,14 +956,24 @@ export default function App() {
 
       if (e.key === 'ArrowLeft') navigate(-1);
       else if (e.key === 'ArrowRight') navigate(1);
+      else reviewShortcut(e);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [navigate, view, tool, bgImageActive, selectedImage, handleBgTransformChange]);
+  }); // no dependency list: the shortcuts need the current handlers
 
   const awaitPendingMaskSaves = useCallback(async () => {
     await canvasRef.current?.flushTrainingMask();
     await maskSaveQueueRef.current;
+    for (const [name, png] of Object.entries(failedMasksRef.current)) {
+      try {
+        await api.saveTrainingMask(name, png, 'post_orientation');
+      } catch (err) {
+        if (isRejected(err)) delete failedMasksRef.current[name];
+        throw err;
+      }
+      delete failedMasksRef.current[name];
+    }
   }, []);
 
   const handleExportSingle = async () => {
@@ -783,7 +981,7 @@ export default function App() {
     setExporting(true);
     try {
       await awaitPendingMaskSaves();
-      await api.saveState(selectedImage.name, selectedImage.state);
+      await flushStateSaves();
       const res = await api.exportSingle(selectedImage.name);
       setImages((list) =>
         list.map((item) =>
@@ -814,9 +1012,12 @@ export default function App() {
 
   const handleExportAll = async (mode: ExportMode = 'all') => {
     if (images.length === 0) return;
-    await awaitPendingMaskSaves();
-    if (selectedImage) {
-      await api.saveState(selectedImage.name, selectedImage.state).catch(() => {});
+    try {
+      await awaitPendingMaskSaves();
+      await flushStateSaves();
+    } catch (err) {
+      showError(err); // exporting now would write out the old edits
+      return;
     }
     const modeLabel =
       mode === 'tags'
@@ -865,6 +1066,7 @@ export default function App() {
             rename_prefix: exportPrefix,
             mode,
             mask_suffix: exportMaskSuffix || '_mask',
+            project_id: projectRef.current.id,
           }),
         );
       };
@@ -942,7 +1144,9 @@ export default function App() {
       };
 
       ws.onclose = () => {
-        if (activeWsRef.current === ws) finish();
+        if (activeWsRef.current !== ws) return; // finished normally
+        showError('The connection closed before the job finished');
+        finish();
       };
     });
   };
@@ -954,7 +1158,7 @@ export default function App() {
     setInpainting(true);
     showStatus(`Running ${inpaintMethod} inpainting on ${selectedImage.name}...`);
     try {
-      await api.saveState(selectedImage.name, selectedImage.state);
+      await flushStateSaves();
       const res = await api.inpaint(
         selectedImage.name,
         maskPng,
@@ -1020,13 +1224,18 @@ export default function App() {
       const seq = maskOpSeqRef.current[targetName] ?? 0;
       const cancelled = () => (maskOpSeqRef.current[targetName] ?? 0) !== seq;
       const pendingStateSave = stateSavePromiseRef.current;
+      maskInFlightRef.current += 1;
+      editCountRef.current += 1;
+      const project = projectRef.current.id;
+      const switched = () => projectRef.current.id !== project;
       const run = maskSaveQueueRef.current.then(async () => {
         if (cancelled()) return;
         await pendingStateSave;
-        if (cancelled()) return;
+        if (cancelled() || switched()) return;
         setSavingMask(true);
         try {
           const res = await api.saveTrainingMask(targetName, maskPngDataUrl, 'post_orientation');
+          delete failedMasksRef.current[targetName];
           if (cancelled()) return;
           setImages((list) =>
             list.map((item) =>
@@ -1043,12 +1252,17 @@ export default function App() {
             ),
           );
         } catch (err) {
+          if (!cancelled() && !switched() && !isRejected(err)) failedMasksRef.current[targetName] = maskPngDataUrl;
           showError(err);
         } finally {
           setSavingMask(false);
         }
       });
-      maskSaveQueueRef.current = run.catch(() => {});
+      maskSaveQueueRef.current = run
+        .catch(() => {})
+        .finally(() => {
+          maskInFlightRef.current -= 1;
+        });
       return run;
     },
     [],
@@ -1057,13 +1271,13 @@ export default function App() {
   const handleGenerateMaskFromChromaKey = async () => {
     if (!selectedImage) return;
     const targetName = selectedImage.name;
-    const currentState = selectedImage.state;
     maskOpSeqRef.current[targetName] = (maskOpSeqRef.current[targetName] ?? 0) + 1;
+    delete failedMasksRef.current[targetName];
     canvasRef.current?.cancelPendingTrainingMaskSave();
     setMaskBusy(true);
     try {
       await maskSaveQueueRef.current;
-      await api.saveState(targetName, currentState);
+      await flushStateSaves();
       const res = await api.createMaskFromChromaKey(targetName);
       setImages((list) =>
         list.map((item) => (item.name === targetName ? { ...item, state: res.state } : item)),
@@ -1081,6 +1295,7 @@ export default function App() {
     if (!selectedImage) return;
     const targetName = selectedImage.name;
     maskOpSeqRef.current[targetName] = (maskOpSeqRef.current[targetName] ?? 0) + 1;
+    delete failedMasksRef.current[targetName];
     canvasRef.current?.cancelPendingTrainingMaskSave();
     setMaskBusy(true);
     try {
@@ -1103,7 +1318,7 @@ export default function App() {
     setCaptioning(true);
     showStatus(`Loading model & captioning ${selectedImage.name}...`);
     try {
-      await api.saveState(selectedImage.name, selectedImage.state);
+      await flushStateSaves();
       const res = await api.caption(selectedImage.name, captionCfg);
       setImages((list) =>
         list.map((item) =>
@@ -1121,8 +1336,14 @@ export default function App() {
     }
   };
 
-  const handleBatchCaption = (overwrite: boolean, names: string[] | null = null): Promise<void> => {
-    if (images.length === 0) return Promise.resolve();
+  const handleBatchCaption = async (overwrite: boolean, names: string[] | null = null): Promise<void> => {
+    if (images.length === 0) return;
+    try {
+      await flushStateSaves();
+    } catch (err) {
+      showError(err);
+      return;
+    }
     return new Promise((resolve) => {
       setCaptioning(true);
       setErrorMsg(null);
@@ -1148,7 +1369,7 @@ export default function App() {
       };
 
       ws.onopen = () => {
-        ws.send(JSON.stringify({ ...captionCfg, overwrite, names }));
+        ws.send(JSON.stringify({ ...captionCfg, overwrite, names, project_id: projectRef.current.id }));
       };
 
       ws.onmessage = (ev) => {
@@ -1179,6 +1400,7 @@ export default function App() {
                     : item,
                 ),
               );
+              if (typeof msg.name === 'string') dropHistory([msg.name]);
             }
           } else if (msg.type === 'done') {
             const errCount = Array.isArray(msg.errors) ? msg.errors.length : 0;
@@ -1200,9 +1422,115 @@ export default function App() {
       };
 
       ws.onclose = () => {
-        if (activeWsRef.current === ws) finish();
+        if (activeWsRef.current !== ws) return; // finished normally
+        showError('The connection closed before the job finished');
+        finish();
       };
     });
+  };
+
+  // Images changed by a bulk edit have stale per-image history
+  const dropHistory = (names: string[]) => {
+    const forget = (h: Record<string, Partial<ImageEditState>[]>) =>
+      Object.fromEntries(Object.entries(h).filter(([name]) => !names.includes(name)));
+    setUndoStack(forget);
+    setRedoStack(forget);
+  };
+
+  const applyCaptions = (captions: Record<string, string>) =>
+    setImages((list) =>
+      list.map((item) =>
+        item.name in captions ? { ...item, state: { ...item.state, caption: captions[item.name] } } : item,
+      ),
+    );
+
+  const handleRenameTag = async (tag: string, replacement: string, names: string[]) => {
+    try {
+      await flushStateSaves();
+      const res = await api.mergeTags({ [tag]: replacement }, names);
+      applyCaptions(res.captions);
+      dropHistory(Object.keys(res.captions));
+      setPageFilter((f) => ({ ...f, tag: replacement || null }));
+      showStatus(
+        replacement
+          ? `Renamed "${tag}" to "${replacement}" in ${res.updated_count} caption(s)`
+          : `Removed "${tag}" from ${res.updated_count} caption(s)`,
+      );
+      await refreshHealth();
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handleSetExcluded = async (names: string[], excluded: boolean) => {
+    try {
+      await flushStateSaves();
+      const res = await api.setExcluded(names, excluded);
+      setImages((list) =>
+        list.map((item) =>
+          res.names.includes(item.name) ? { ...item, state: { ...item.state, excluded } } : item,
+        ),
+      );
+      showStatus(`${excluded ? 'Excluded' : 'Restored'} ${res.updated_count} image(s)`);
+      await refreshHealth();
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handleCopyEffects = async (sourceName: string, names: string[]) => {
+    try {
+      await flushStateSaves();
+      const source = imagesRef.current.find((i) => i.name === sourceName);
+      if (!source) return;
+      const effects = {
+        color_adjust: source.state.color_adjust ?? DEFAULT_COLOR_ADJUST,
+        chroma_key: source.state.chroma_key ?? DEFAULT_CHROMA_KEY,
+      };
+      const res = await api.copyEffects(names, effects);
+      setImages((list) =>
+        list.map((item) =>
+          res.updated_images.includes(item.name)
+            ? { ...item, state: { ...item.state, ...effects, exported: false } }
+            : item,
+        ),
+      );
+      setCacheKeys((k) => {
+        const next = { ...k };
+        for (const n of res.updated_images) next[n] = (next[n] ?? 0) + 1;
+        return next;
+      });
+      dropHistory(res.updated_images);
+      showStatus(`Copied color & chroma key from ${sourceName} to ${res.updated_count} image(s)`);
+      await refreshHealth();
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handleUndoBulk = async () => {
+    try {
+      await awaitPendingMaskSaves();
+      await flushStateSaves();
+      const res = await api.undoBulkEdit();
+      const names = Object.keys(res.states);
+      setImages((list) =>
+        list.map((item) => (item.name in res.states ? { ...item, state: res.states[item.name] } : item)),
+      );
+      const bump = (k: Record<string, number>) => {
+        const next = { ...k };
+        for (const n of names) next[n] = (next[n] ?? 0) + 1;
+        return next;
+      };
+      setCacheKeys(bump);
+      setMaskCacheKeys(bump);
+      dropHistory(names);
+      const skipped = res.skipped_count ? ` (${res.skipped_count} changed since and left alone)` : '';
+      showStatus(`Undid ${res.label} on ${res.restored_count} image(s)${skipped}`);
+      await refreshHealth();
+    } catch (err) {
+      showError(err);
+    }
   };
 
   const handleFindReplace = async (
@@ -1212,6 +1540,7 @@ export default function App() {
     names: string[] | null = null,
   ) => {
     try {
+      await flushStateSaves();
       const res = await api.batchFindReplace(find, replace, caseSensitive, names);
       setImages((list) =>
         list.map((item) =>
@@ -1220,7 +1549,9 @@ export default function App() {
             : item,
         ),
       );
+      dropHistory(Object.keys(res.captions));
       showStatus(`Updated captions in ${res.updated_count} images`);
+      await refreshHealth();
     } catch (err) {
       showError(err);
     }
@@ -1232,6 +1563,7 @@ export default function App() {
     names: string[] | null = null,
   ) => {
     try {
+      await flushStateSaves();
       const res = await api.bulkEditTags(action, tags, names);
       setImages((list) =>
         list.map((item) =>
@@ -1240,7 +1572,9 @@ export default function App() {
             : item,
         ),
       );
+      dropHistory(Object.keys(res.captions));
       showStatus(`Bulk tag edit updated ${res.updated_count} image(s)`);
+      await refreshHealth();
     } catch (err) {
       showError(err);
     }
@@ -1248,6 +1582,8 @@ export default function App() {
 
   const handleBulkTransform = async (req: BulkTransformRequest) => {
     try {
+      await awaitPendingMaskSaves(); // a mask retried after a rotate or flip would be mapped wrongly
+      await flushStateSaves();
       const res = await api.bulkTransform(req);
       setImages((list) =>
         list.map((item) =>
@@ -1264,7 +1600,9 @@ export default function App() {
           return next;
         });
       }
+      dropHistory(changedNames);
       showStatus(`Bulk transform updated ${res.updated_count} image(s)`);
+      await refreshHealth();
     } catch (err) {
       showError(err);
     }
@@ -1311,7 +1649,7 @@ export default function App() {
     setImages((list) =>
       list.map((item) => (item.name === name ? { ...item, state: nextState } : item)),
     );
-    api.saveState(name, nextState).catch((err) => showError(err));
+    persistStateDebounced(name, { export_stem: exportStem, exported: false }, false, false, true);
     showStatus(exportStem ? `Set export name → ${exportStem}.${exportFormat}` : `Reset export name for ${name}`);
   };
 
@@ -1325,16 +1663,41 @@ export default function App() {
     setImages((list) =>
       list.map((item) => (item.name === name ? { ...item, state: nextState } : item)),
     );
-    api.saveState(name, nextState).catch((err) => showError(err));
+    persistStateDebounced(name, { excluded: nextState.excluded }, false, false, true);
     showStatus(
       nextState.excluded ? `Excluded ${name} from dataset` : `Restored ${name} to dataset`,
     );
   };
 
+  const reviewShortcut = (e: KeyboardEvent) => {
+    if (!selectedImage || e.repeat || e.altKey) return;
+    const key = e.key.toLowerCase();
+    if (e.ctrlKey || e.metaKey) {
+      const redo = key === 'y' || (key === 'z' && e.shiftKey);
+      if (key !== 'z' && !redo) return;
+      e.preventDefault();
+      // Undo whatever the active tool edits
+      if (tool === 'train-mask') {
+        if (redo) canvasRef.current?.redoTrainingMask();
+        else canvasRef.current?.undoTrainingMask();
+      } else if (tool === 'mask') {
+        if (!redo) setStrokes((s) => s.slice(0, -1));
+      } else if (redo) handleRedo();
+      else handleUndo();
+      return;
+    }
+    const tab = (['transform', 'color', 'inpaint', 'mask', 'caption'] as const)[Number(e.key) - 1];
+    if (tab) selectTab(tab);
+    else if (key === 'x') handleToggleExclude(selectedImage.name);
+    else if (e.key === 'Delete' && window.confirm(`Move ${selectedImage.name} to the Recycle Bin?`)) {
+      void handleDeleteImage();
+    }
+  };
+
   const handleSaveAndNext = async () => {
     if (!selectedImage) return;
     try {
-      await api.saveState(selectedImage.name, selectedImage.state);
+      await flushStateSaves();
       showStatus(`Saved caption for ${selectedImage.name}`);
       navigate(1);
     } catch (err) {
@@ -1347,6 +1710,19 @@ export default function App() {
     const targetName = selectedImage.name;
     try {
       const res = await api.deleteImage(targetName);
+      // Nothing left to save to
+      const pending = pendingStateSavesRef.current[targetName];
+      if (pending) {
+        window.clearTimeout(pending.timer);
+        delete pendingStateSavesRef.current[targetName];
+        pending.resolve();
+      }
+      delete unsentRef.current[targetName];
+      delete imageSaveChainsRef.current[targetName];
+      maskOpSeqRef.current[targetName] = (maskOpSeqRef.current[targetName] ?? 0) + 1;
+      delete failedMasksRef.current[targetName];
+      // The canvas may have moved on, and its pending stroke then belongs to another image
+      if (selectedNameRef.current === targetName) canvasRef.current?.cancelPendingTrainingMaskSave();
       const nextList = images.filter((i) => i.name !== targetName);
       setImages(nextList);
       if (nextList.length === 0) {
@@ -1372,6 +1748,9 @@ export default function App() {
   };
 
   const handlePruneOrphans = async () => {
+    const question =
+      'Delete the saved edits, masks, inpaints and exported files of images that are no longer in the source folder?';
+    if (!window.confirm(question)) return;
     try {
       const res = await api.pruneOrphans(true);
       setOrphanCount(0);
@@ -1385,6 +1764,21 @@ export default function App() {
     } catch (err) {
       showError(err);
     }
+  };
+
+  const resyncTargetRef = useRef<string | null>(null);
+  resyncRef.current = (h) => {
+    const current = projectRef.current;
+    if (!current.id || !h.project_id) return;
+    if (h.project_id === current.id && h.revision === current.revision) return;
+    // Wait for local work to settle; the next poll tries again
+    if (captioning || exporting || inpainting || maskBusy || savingMask) return;
+    if (Object.keys(pendingStateSavesRef.current).length > 0) return;
+    // Don't reload over unsaved edits of this project (after a switch they have nowhere to go)
+    const unsaved = Object.keys(unsentRef.current).length + Object.keys(failedMasksRef.current).length;
+    if (h.project_id === current.id && unsaved > 0) return;
+    resyncTargetRef.current = h.project_id;
+    void handleRescanWorkspace(true);
   };
 
   const handleUnloadVram = async () => {
@@ -1423,7 +1817,7 @@ export default function App() {
               {projectName || 'Project'}
             </span>
             <button
-              onClick={handleRescanWorkspace}
+              onClick={() => handleRescanWorkspace()}
               disabled={opening || captioning || exporting || inpainting || maskBusy}
               className="flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-[11px] text-zinc-300 shrink-0"
               title="Rescan folder for newly added or removed images"
@@ -1524,6 +1918,8 @@ export default function App() {
           exportAutoRename={exportAutoRename}
           exportPrefix={exportPrefix}
           exportMaskSuffix={exportMaskSuffix}
+          exportMaskFolder={exportMaskFolder}
+          onExportMaskFolderChange={updateExportMaskFolder}
           onExportRenameChange={updateExportRename}
           exportFormat={exportFormat}
           onExportFormatChange={updateExportFormat}
@@ -1545,6 +1941,8 @@ export default function App() {
           thumbFit={settings.thumbnail_fit ?? 'cover'}
           onThumbSizeChange={updateThumbSize}
           onBulkTransform={handleBulkTransform}
+          onSetExcluded={handleSetExcluded}
+          onCopyEffects={handleCopyEffects}
           onOpenImage={handleOpenImageInEditor}
         />
       ) : view === 'bulk-tags' ? (
@@ -1562,12 +1960,14 @@ export default function App() {
           captioning={captioning}
           onBatchCaption={handleBatchCaption}
           onBulkAction={handleBulkTagAction}
+          onRenameTag={handleRenameTag}
           onFindReplace={handleFindReplace}
           onOpenImage={handleOpenImageInEditor}
         />
       ) : view === 'settings' ? (
         <SettingsView
           settings={settings}
+          loaded={settingsLoaded}
           hasWorkspace={images.length > 0}
           orphanCount={orphanCount}
           onSave={handleSaveSettings}
@@ -1665,6 +2065,17 @@ export default function App() {
 
             {selectedImage && (
               <div className="flex items-center gap-2 text-xs text-zinc-400">
+                <button
+                  onClick={() => handleToggleExclude(selectedImage.name)}
+                  title="Exclude from / restore to the dataset (X)"
+                  className={`px-2 py-0.5 rounded font-medium ${
+                    selectedImage.state.excluded
+                      ? 'bg-red-600/90 text-white hover:bg-red-500'
+                      : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
+                  }`}
+                >
+                  {selectedImage.state.excluded ? 'Excluded' : 'Exclude'}
+                </button>
                 <button
                   onClick={() => navigate(-1)}
                   className="p-1 rounded hover:bg-zinc-800 text-zinc-300"
@@ -1958,8 +2369,18 @@ export default function App() {
               )}
             </div>
           )}
+          {health?.undo_label && (
+            <button
+              onClick={handleUndoBulk}
+              disabled={captioning || exporting}
+              title="Revert the last bulk edit, including ones made through MCP"
+              className="shrink-0 px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200"
+            >
+              Undo {health.undo_label}
+            </button>
+          )}
           <span className="text-zinc-500 shrink-0 hidden sm:inline">
-            ←/→ Navigate · Ctrl+Enter Save Caption
+            ←/→ Navigate · X Exclude · Del Delete · Ctrl+Z/Y Undo · 1–5 Tabs · Ctrl+Enter Save Caption
           </span>
         </footer>
       )}

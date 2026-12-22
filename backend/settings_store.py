@@ -6,7 +6,8 @@ import os
 import shutil
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
@@ -21,11 +22,14 @@ _CACHE_SETTINGS: AppSettings | None = None
 _CACHE_BANNED_KEYS: frozenset[str] = frozenset()
 
 
-def atomic_write_text(path: Path, text: str) -> None:
-    """Write via a temp file + rename so a crash mid-write can never leave a truncated file."""
-    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+@contextmanager
+def atomic_path(path: Path) -> Iterator[Path]:
+    """Yield a temp path that replaces `path` once fully written, so a crash never leaves a truncated file."""
+    tmp = path.with_name(f".{uuid.uuid4().hex[:12]}.tmp")  # short: long target names must still fit
     try:
-        tmp.write_text(text, encoding="utf-8")
+        yield tmp
+        with open(tmp, "rb+") as f:
+            os.fsync(f.fileno())  # or a power cut can leave the renamed file empty
         for attempt in range(5):
             try:
                 os.replace(tmp, path)
@@ -37,6 +41,11 @@ def atomic_write_text(path: Path, text: str) -> None:
                 time.sleep(0.05)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    with atomic_path(path) as tmp:
+        tmp.write_text(text, encoding="utf-8")
 
 
 def backup_damaged_file(path: Path) -> Path:
@@ -83,6 +92,7 @@ class ProjectRecord(BaseModel):
     export_auto_rename: bool = False
     export_prefix: str = ""
     export_mask_suffix: str = "_mask"
+    export_mask_folder: bool = False  # masks in output/export_masks/ under the image's name
     export_format: Literal["png", "jpg", "webp"] | None = None  # None: app default
 
 
@@ -224,7 +234,10 @@ def replace_tags_in_caption(caption: str, mapping: dict[str, str]) -> str:
             norm_map[key] = new_tag.strip()
     if not norm_map:
         return caption
+    if not any(normalize_tag_key(p) in norm_map for line in caption.splitlines() for p in line.split(",")):
+        return caption
 
+    targets = {normalize_tag_key(new) for new in norm_map.values() if new}
     seen: set[str] = set()
     out_lines: list[str] = []
     for line in caption.splitlines():
@@ -238,9 +251,10 @@ def replace_tags_in_caption(caption: str, mapping: dict[str, str]) -> str:
             if not replacement:
                 continue
             rep_key = normalize_tag_key(replacement)
-            if rep_key in seen:
-                continue
-            seen.add(rep_key)
+            if rep_key in targets:
+                if rep_key in seen:
+                    continue
+                seen.add(rep_key)
             kept.append(replacement)
         if kept:
             out_lines.append(", ".join(kept))
@@ -258,6 +272,7 @@ def write_and_record_project(
     export_auto_rename: bool | None = None,
     export_prefix: str | None = None,
     export_mask_suffix: str | None = None,
+    export_mask_folder: bool | None = None,
     export_format: Literal["png", "jpg", "webp"] | None = None,
 ) -> ProjectRecord:
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -272,6 +287,7 @@ def write_and_record_project(
     existing_prefix = ""
     existing_mask_suffix = settings.default_mask_suffix or "_mask"
     existing_format = settings.default_output_format
+    existing_mask_folder = False
     if proj_path.is_file():
         try:
             prev = ProjectRecord.model_validate(json.loads(proj_path.read_text(encoding="utf-8")))
@@ -280,6 +296,7 @@ def write_and_record_project(
             existing_auto_rename = prev.export_auto_rename
             existing_prefix = prev.export_prefix
             existing_mask_suffix = prev.export_mask_suffix
+            existing_mask_folder = prev.export_mask_folder
             existing_format = prev.export_format or existing_format
         except Exception:
             pass
@@ -297,6 +314,7 @@ def write_and_record_project(
         export_prefix=existing_prefix if export_prefix is None else export_prefix,
         export_mask_suffix=existing_mask_suffix if export_mask_suffix is None else export_mask_suffix,
         export_format=export_format or existing_format,
+        export_mask_folder=existing_mask_folder if export_mask_folder is None else export_mask_folder,
     )
     atomic_write_text(proj_path, json.dumps(record.model_dump(), indent=2))
 
