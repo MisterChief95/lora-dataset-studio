@@ -1452,20 +1452,28 @@ export default function App() {
               { id: 'bulk-tags', label: 'Bulk Tags', icon: Tags },
               { id: 'settings', label: 'Settings', icon: Settings },
             ] as const
-          ).map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              onClick={() => setView(id)}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium transition-colors ${
-                view === id
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900'
-              }`}
-            >
-              <Icon className="w-3.5 h-3.5" />
-              <span className="hidden md:inline">{label}</span>
-            </button>
-          ))}
+          ).map(({ id, label, icon: Icon }) => {
+            const requiresProject = id !== 'gallery';
+            const disabled = requiresProject && !workspaceDir;
+            return (
+              <button
+                key={id}
+                disabled={disabled}
+                onClick={() => setView(id)}
+                title={disabled ? 'Open a project first' : undefined}
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-medium transition-colors ${
+                  view === id
+                    ? 'bg-indigo-600 text-white'
+                    : disabled
+                      ? 'text-zinc-600 cursor-not-allowed'
+                      : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900'
+                }`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">{label}</span>
+              </button>
+            );
+          })}
         </nav>
 
         {/* GPU / VRAM */}
