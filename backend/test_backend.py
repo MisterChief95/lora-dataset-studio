@@ -1617,6 +1617,64 @@ def test_mcp_transform_controls(tmp_path: Path, monkeypatch):
         }
 
 
+def test_export_modes_all_images_and_tags(tmp_path: Path, monkeypatch):
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "modes_ds"
+    src_dir.mkdir()
+    Image.new("RGB", (64, 64), (20, 80, 140)).save(src_dir / "a.png")
+    Image.new("RGB", (64, 64), (140, 80, 20)).save(src_dir / "b.png")
+
+    assert client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)}).status_code == 200
+    assert client.patch("/api/caption/a.png", json={"caption": "1girl, smile"}).status_code == 200
+
+    export_root = src_dir / "output" / "export"
+
+    # 1. mode="tags" writes only .txt for captioned images, skips images, leaves exported=False
+    r_tags = client.post("/api/export-all", json={"mode": "tags"}).json()
+    assert r_tags["mode"] == "tags"
+    assert r_tags["exported_count"] == 1
+    assert (export_root / "a.txt").read_text(encoding="utf-8") == "1girl, smile"
+    assert not (export_root / "a.png").exists()
+    assert not (export_root / "b.txt").exists()
+    assert client.get("/api/image-info/a.png").json()["exported"] is False
+
+    # 2. mode="images" writes only images without overwriting existing .txt
+    assert client.patch("/api/caption/a.png", json={"caption": "1girl, updated"}).status_code == 200
+    r_imgs = client.post("/api/export-all", json={"mode": "images"}).json()
+    assert r_imgs["mode"] == "images"
+    assert r_imgs["exported_count"] == 2
+    assert (export_root / "a.png").is_file()
+    assert (export_root / "b.png").is_file()
+    assert (export_root / "a.txt").read_text(encoding="utf-8") == "1girl, smile"
+    assert client.get("/api/image-info/a.png").json()["exported"] is True
+
+    # 3. WebSocket mode="tags" updates .txt without touching exported image mtime/content
+    (export_root / "a.png").write_bytes(b"SENTINEL")
+    with client.websocket_connect("/api/ws/export-all") as ws:
+        ws.send_json({"mode": "tags"})
+        events = []
+        while True:
+            ev = ws.receive_json()
+            events.append(ev)
+            if ev["type"] in ("done", "error"):
+                break
+        assert events[-1]["type"] == "done"
+        assert events[-1]["mode"] == "tags"
+        assert events[-1]["exported_count"] == 1
+    assert (export_root / "a.txt").read_text(encoding="utf-8") == "1girl, updated"
+    assert (export_root / "a.png").read_bytes() == b"SENTINEL"
+
+    # 4. mode="all" re-exports both cleanly
+    r_all = client.post("/api/export-all", json={"mode": "all"}).json()
+    assert r_all["mode"] == "all"
+    assert r_all["exported_count"] == 2
+    assert (export_root / "a.png").read_bytes() != b"SENTINEL"
+    assert (export_root / "a.txt").read_text(encoding="utf-8") == "1girl, updated"
+
+
+
 
 
 

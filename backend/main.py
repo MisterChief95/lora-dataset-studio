@@ -25,6 +25,7 @@ from image_ops import (
     ChromaKeySettings,
     ColorAdjustments,
     CropBox,
+    ExportMode,
     ImageEditState,
     apply_edits,
     apply_orientation,
@@ -177,6 +178,7 @@ class BatchExportRequest(BaseModel):
     names: list[str] | None = None
     auto_rename: bool = False
     rename_prefix: str = ""
+    mode: ExportMode = "all"
 
 
 class InpaintRequest(BaseModel):
@@ -826,22 +828,24 @@ def update_state(name: str, state: ImageEditState) -> dict[str, Any]:
 
 
 @app.post("/api/export/{name:path}")
-def export_single(name: str) -> dict[str, Any]:
+def export_single(name: str, mode: ExportMode = Query("all")) -> dict[str, Any]:
     source = session.resolve_source(name)
     ws, out_dir = session.require()
     rel_dir = source.relative_to(ws.resolve()).parent
     state = session.states.get(name, ImageEditState())
-    out_img, out_cap, (w, h) = export_image(source, out_dir, state, rel_dir=rel_dir)
-    state.exported = True
-    state.exported_file = out_img.resolve().relative_to(out_dir.resolve()).as_posix()
-    session.states[name] = state
-    session.persist()
+    out_img, out_cap, size = export_image(source, out_dir, state, rel_dir=rel_dir, mode=mode)
+    if out_img is not None:
+        state.exported = True
+        state.exported_file = out_img.resolve().relative_to(out_dir.resolve()).as_posix()
+        session.states[name] = state
+        session.persist()
     return {
         "name": name,
-        "output_image": str(out_img),
+        "mode": mode,
+        "output_image": str(out_img) if out_img else None,
         "output_caption": str(out_cap) if out_cap else None,
-        "width": w,
-        "height": h,
+        "width": size[0] if size else None,
+        "height": size[1] if size else None,
     }
 
 
@@ -853,6 +857,7 @@ def export_all(req: BatchExportRequest | None = None) -> dict[str, Any]:
     allowed = set(req.names) if req and req.names else None
     auto_rename = bool(req and req.auto_rename)
     rename_prefix = req.rename_prefix if req else ""
+    mode: ExportMode = req.mode if req else "all"
 
     targets: list[tuple[Path, str]] = []
     skipped_excluded = 0
@@ -873,16 +878,28 @@ def export_all(req: BatchExportRequest | None = None) -> dict[str, Any]:
         state = session.states.get(rel, ImageEditState())
         override = format_auto_export_stem(idx, total, rename_prefix) if auto_rename else None
         try:
-            out_img, _, _ = export_image(path, out_dir, state, rel_dir=path.relative_to(ws_root).parent, override_stem=override)
-            state.exported = True
-            state.exported_file = out_img.resolve().relative_to(out_dir.resolve()).as_posix()
-            session.states[rel] = state
-            exported += 1
+            out_img, out_cap, _ = export_image(
+                path,
+                out_dir,
+                state,
+                rel_dir=path.relative_to(ws_root).parent,
+                override_stem=override,
+                mode=mode,
+            )
+            if out_img is not None:
+                state.exported = True
+                state.exported_file = out_img.resolve().relative_to(out_dir.resolve()).as_posix()
+                session.states[rel] = state
+                exported += 1
+            elif out_cap is not None:
+                exported += 1
         except Exception as exc:
             errors.append(f"{rel}: {exc}")
 
-    session.persist()
+    if mode != "tags":
+        session.persist()
     return {
+        "mode": mode,
         "exported_count": exported,
         "skipped_excluded": skipped_excluded,
         "errors": errors,
@@ -941,14 +958,24 @@ async def export_all_ws(websocket: WebSocket) -> None:
     exported = 0
     errors: list[str] = []
 
-    def _export_one(path: Path, rel: str, idx: int) -> None:
+    def _export_one(path: Path, rel: str, idx: int) -> bool:
         state = session.states.get(rel, ImageEditState())
         override = format_auto_export_stem(idx, total, req.rename_prefix) if req.auto_rename else None
-        out_img, _, _ = export_image(path, out_dir, state, rel_dir=path.relative_to(ws_root).parent, override_stem=override)
-        state.exported = True
-        state.exported_file = out_img.resolve().relative_to(out_dir.resolve()).as_posix()
-        session.states[rel] = state
-        session.persist()
+        out_img, out_cap, _ = export_image(
+            path,
+            out_dir,
+            state,
+            rel_dir=path.relative_to(ws_root).parent,
+            override_stem=override,
+            mode=req.mode,
+        )
+        if out_img is not None:
+            state.exported = True
+            state.exported_file = out_img.resolve().relative_to(out_dir.resolve()).as_posix()
+            session.states[rel] = state
+            session.persist()
+            return True
+        return out_cap is not None
 
     try:
         await websocket.send_json({"type": "start", "total": total})
@@ -956,8 +983,9 @@ async def export_all_ws(websocket: WebSocket) -> None:
             if cancel_event.is_set():
                 break
             try:
-                await anyio.to_thread.run_sync(_export_one, path, rel, idx)
-                exported += 1
+                wrote = await anyio.to_thread.run_sync(_export_one, path, rel, idx)
+                if wrote:
+                    exported += 1
                 await websocket.send_json(
                     {
                         "type": "progress",
@@ -983,6 +1011,7 @@ async def export_all_ws(websocket: WebSocket) -> None:
             await websocket.send_json(
                 {
                     "type": "done",
+                    "mode": req.mode,
                     "exported_count": exported,
                     "skipped_excluded": skipped_excluded,
                     "cancelled": cancel_event.is_set(),
@@ -1943,12 +1972,14 @@ class _InProcessStudioBackend:
         names: list[str] | None = None,
         auto_rename: bool = False,
         rename_prefix: str = "",
+        mode: ExportMode = "all",
     ) -> dict[str, Any]:
         return export_all(
             BatchExportRequest(
                 names=names,
                 auto_rename=auto_rename,
                 rename_prefix=rename_prefix,
+                mode=mode,
             )
         )
 

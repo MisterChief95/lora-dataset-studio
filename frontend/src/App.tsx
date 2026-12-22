@@ -43,6 +43,7 @@ import {
   type BulkTransformRequest,
   type CaptionRequest,
   type ChromaKeySettings,
+  type ExportMode,
   type EditorTool,
   type HealthInfo,
   type ImageEditState,
@@ -594,16 +595,18 @@ export default function App() {
     }
   };
 
-  const handleExportAll = async () => {
+  const handleExportAll = async (mode: ExportMode = 'all') => {
     if (images.length === 0) return;
     if (selectedImage) {
       await api.saveState(selectedImage.name, selectedImage.state).catch(() => {});
     }
+    const modeLabel = mode === 'tags' ? 'Exporting tags' : mode === 'images' ? 'Exporting images' : 'Exporting all';
+    const unitLabel = mode === 'tags' ? 'tags' : mode === 'images' ? 'images' : 'images + tags';
     return new Promise<void>((resolve) => {
       setExporting(true);
       setErrorMsg(null);
       setBatchProgress({
-        label: 'Exporting',
+        label: modeLabel,
         done: 0,
         total: 0,
         current: 'Preparing export...',
@@ -628,6 +631,7 @@ export default function App() {
             names: null,
             auto_rename: exportAutoRename,
             rename_prefix: exportPrefix,
+            mode,
           }),
         );
       };
@@ -637,7 +641,7 @@ export default function App() {
           const msg = JSON.parse(ev.data);
           if (msg.type === 'start') {
             setBatchProgress({
-              label: 'Exporting',
+              label: modeLabel,
               done: 0,
               total: msg.total,
               current: msg.total > 0 ? 'Starting...' : '',
@@ -645,13 +649,13 @@ export default function App() {
             });
           } else if (msg.type === 'progress') {
             setBatchProgress((prev) => ({
-              label: prev?.label ?? 'Exporting',
+              label: prev?.label ?? modeLabel,
               done: msg.done,
               total: msg.total,
               current: msg.name ?? '',
               cancelling: prev?.cancelling ?? false,
             }));
-            if (!msg.error && msg.name) {
+            if (mode !== 'tags' && !msg.error && msg.name) {
               setImages((list) =>
                 list.map((item) =>
                   item.name === msg.name
@@ -668,7 +672,7 @@ export default function App() {
             const errCount = Array.isArray(msg.errors) ? msg.errors.length : 0;
             const errNote = errCount > 0 ? ` (${errCount} errors)` : '';
             const prefix = msg.cancelled ? 'Cancelled — exported' : 'Batch exported';
-            showStatus(`${prefix} ${msg.exported_count} images${skipNote} → ${msg.output_dir}${errNote}`);
+            showStatus(`${prefix} ${msg.exported_count} ${unitLabel}${skipNote} → ${msg.output_dir}${errNote}`);
             finish();
           } else if (msg.type === 'error') {
             showError(msg.detail || 'Batch export failed');

@@ -4,6 +4,7 @@ import type {
   BulkTagAction,
   BulkTransformRequest,
   CaptionRequest,
+  ExportMode,
   HealthInfo,
   ImageEditState,
   InpaintMethod,
@@ -145,21 +146,33 @@ export const api = {
       body: JSON.stringify(state),
     }),
 
-  exportSingle: (name: string) =>
-    request<{ name: string; output_image: string; output_caption: string | null; width: number; height: number }>(
-      `/api/export/${encodeRelPath(name)}`,
-      { method: 'POST' },
-    ),
+  exportSingle: (name: string, mode: ExportMode = 'all') =>
+    request<{
+      name: string;
+      mode: ExportMode;
+      output_image: string | null;
+      output_caption: string | null;
+      width: number | null;
+      height: number | null;
+    }>(`/api/export/${encodeRelPath(name)}?mode=${encodeURIComponent(mode)}`, { method: 'POST' }),
 
-  exportAll: (names?: string[], auto_rename = false, rename_prefix = '') =>
-    request<{ exported_count: number; skipped_excluded?: number; errors: string[]; output_dir: string }>(
-      '/api/export-all',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ names: names ?? null, auto_rename, rename_prefix }),
-      },
-    ),
+  exportAll: (
+    names?: string[],
+    auto_rename = false,
+    rename_prefix = '',
+    mode: ExportMode = 'all',
+  ) =>
+    request<{
+      mode: ExportMode;
+      exported_count: number;
+      skipped_excluded?: number;
+      errors: string[];
+      output_dir: string;
+    }>('/api/export-all', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ names: names ?? null, auto_rename, rename_prefix, mode }),
+    }),
 
   inpaint: (
     name: string,

@@ -7,6 +7,7 @@ export interface CropBox {
 
 export type UpscalerMode = 'lanczos' | 'spandrel';
 export type UpscalePreset = '4x-ultrasharp' | '4x-nmkd-siax' | 'realesrgan-x4plus' | 'custom';
+export type ExportMode = 'all' | 'images' | 'tags';
 
 export interface ChromaKeySettings {
   enabled: boolean;

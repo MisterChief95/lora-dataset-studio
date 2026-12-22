@@ -13,7 +13,7 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import type { ImageEditState, UpscalePreset, UpscalerMode, WorkspaceImage } from '../types';
+import type { ExportMode, ImageEditState, UpscalePreset, UpscalerMode, WorkspaceImage } from '../types';
 
 export const ASPECT_PRESETS: { label: string; ratio: number | null }[] = [
   { label: 'Free', ratio: null },
@@ -87,7 +87,7 @@ interface TransformPanelProps {
   onReset: () => void;
   onDeleteImage: () => Promise<void>;
   onExportSingle: () => void;
-  onExportAll: () => void;
+  onExportAll: (mode: ExportMode) => void;
   exportAutoRename: boolean;
   exportPrefix: string;
   onExportRenameChange: (autoRename: boolean, prefix: string) => void;
@@ -594,13 +594,32 @@ export function TransformPanel({
         </div>
 
         <button
-          onClick={onExportAll}
+          onClick={() => onExportAll('all')}
           disabled={exporting}
+          title="Export both processed images and .txt tags"
           className="w-full flex items-center justify-center gap-2 py-2 rounded-md bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-semibold transition-colors"
         >
           <Download className="w-4 h-4" />
-          Batch Export All Images
+          Export All
         </button>
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            onClick={() => onExportAll('images')}
+            disabled={exporting}
+            title="Export only processed images (skip .txt tags)"
+            className="py-1.5 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-emerald-700/60 disabled:opacity-50 text-emerald-300 font-medium transition-colors"
+          >
+            Export Images
+          </button>
+          <button
+            onClick={() => onExportAll('tags')}
+            disabled={exporting}
+            title="Export only .txt tags (skip image processing)"
+            className="py-1.5 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-emerald-700/60 disabled:opacity-50 text-emerald-300 font-medium transition-colors"
+          >
+            Export Tags
+          </button>
+        </div>
       </section>
     </div>
   );
