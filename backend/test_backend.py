@@ -1674,6 +1674,264 @@ def test_export_modes_all_images_and_tags(tmp_path: Path, monkeypatch):
     assert (export_root / "a.txt").read_text(encoding="utf-8") == "1girl, updated"
 
 
+def test_training_mask_lifecycle_transforms_export_and_cleanup(tmp_path: Path, monkeypatch):
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "mask_ds"
+    src_dir.mkdir()
+    # Create a green-screen image with a centered red square so chroma-key mask is testable
+    im = Image.new("RGB", (400, 200), (0, 255, 0))
+    for x in range(150, 250):
+        for y in range(50, 150):
+            im.putpixel((x, y), (220, 40, 40))
+    im.save(src_dir / "hero.png", format="PNG")
+    _make_image(src_dir / "plain.png", (400, 200), color=(100, 100, 100))
+
+    # Set default mask suffix in global settings before opening workspace
+    res = client.put(
+        "/api/settings",
+        json={
+            "banned_tags": [],
+            "auto_filter_banned": True,
+            "default_target_mp": 0.25,
+            "default_round_to": 64,
+            "default_output_format": "jpg",
+            "default_upscaler": "lanczos",
+            "default_mask_suffix": "-trainmask",
+        },
+    )
+    assert res.status_code == 200
+    assert res.json()["default_mask_suffix"] == "-trainmask"
+
+    opened = client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)}).json()
+    assert opened["export_mask_suffix"] == "-trainmask"
+    proj_file = opened["project_file"]
+
+    # Override project-level mask suffix
+    pref = client.put("/api/project/preferences", json={"export_mask_suffix": "_lossmask"}).json()
+    assert pref["export_mask_suffix"] == "_lossmask"
+
+    # Rotate 90 clockwise (400x200 -> 200x400) and crop top half
+    assert (
+        client.patch(
+            "/api/transform/hero.png",
+            json={"rotate90": 90, "crop": {"x": 0.0, "y": 0.0, "width": 1.0, "height": 0.5}},
+        ).status_code
+        == 200
+    )
+
+    # Create grayscale mask via shapes in post_crop space (bottom-right quadrant of cropped frame = 50% weight, top-left = 0%)
+    r_shapes = client.post(
+        "/api/mask/hero.png/shapes",
+        json={
+            "base": "white",
+            "space": "post_crop",
+            "mask_feather": 2.0,
+            "shapes": [
+                {"type": "rect", "x": 0.0, "y": 0.0, "width": 0.5, "height": 0.5, "weight": 0.0},
+                {"type": "rect", "x": 0.5, "y": 0.5, "width": 0.5, "height": 0.5, "weight": 0.5},
+            ],
+        },
+    )
+    assert r_shapes.status_code == 200
+    body = r_shapes.json()
+    assert body["state"]["mask_file"] == ".mask_cache/hero.png"
+    assert body["state"]["mask_feather"] == 2.0
+    assert 0.0 < body["stats"]["excluded_fraction"] < 0.5
+
+    # GET /api/mask returns post-orientation grayscale PNG (200x400)
+    r_get = client.get("/api/mask/hero.png")
+    assert r_get.status_code == 200
+    assert r_get.headers["content-type"] == "image/png"
+    with Image.open(io.BytesIO(r_get.content)) as m_img:
+        assert m_img.mode == "L"
+        assert m_img.size == (200, 400)
+        # Top-left quadrant of cropped top half -> (50, 50) should be black (0)
+        assert m_img.getpixel((50, 50)) < 10
+        # Bottom-right quadrant of cropped top half -> (150, 150) should be ~128 (50%)
+        assert 115 <= m_img.getpixel((150, 150)) <= 140
+        # Top-right quadrant -> (150, 50) should be white (255)
+        assert m_img.getpixel((150, 50)) > 245
+
+    # Export all: hero gets .jpg + lossless _lossmask.png with matching dimensions; plain gets no mask
+    r_exp = client.post("/api/export-all", json={"mode": "all"}).json()
+    assert r_exp["exported_count"] == 2
+    assert r_exp["masks_exported"] == 1
+    assert r_exp["mask_suffix"] == "_lossmask"
+    export_root = src_dir / "output" / "export"
+    hero_img_path = export_root / "hero.jpg"
+    hero_mask_path = export_root / "hero_lossmask.png"
+    assert hero_img_path.is_file()
+    assert hero_mask_path.is_file()
+    assert not (export_root / "plain_lossmask.png").exists()
+
+    with Image.open(hero_img_path) as exp_im, Image.open(hero_mask_path) as exp_mask:
+        assert exp_mask.mode == "L"
+        assert exp_mask.size == exp_im.size
+        mw, mh = exp_mask.size
+        # Verify alignment after crop + resize
+        assert exp_mask.getpixel((mw // 4, mh // 4)) < 20
+        assert 105 <= exp_mask.getpixel((mw * 3 // 4, mh * 3 // 4)) <= 150
+        assert exp_mask.getpixel((mw * 3 // 4, mh // 4)) > 235
+
+    # mode="masks" exports only masks (with custom override suffix)
+    r_masks = client.post("/api/export-all", json={"mode": "masks", "mask_suffix": "_m"}).json()
+    assert r_masks["exported_count"] == 1
+    assert r_masks["masks_exported"] == 1
+    assert (export_root / "hero_m.png").is_file()
+    assert not (export_root / "plain_m.png").exists()
+
+    # Generate mask from chroma key (green screen -> center red square is white, corners are black)
+    assert (
+        client.patch(
+            "/api/effects/hero.png",
+            json={"chroma_key": {"enabled": True, "key_color": "#00ff00", "similarity": 0.28}},
+        ).status_code
+        == 200
+    )
+    r_ck = client.post("/api/mask/hero.png/from-chroma-key")
+    assert r_ck.status_code == 200
+    with Image.open(src_dir / "output" / ".mask_cache" / "hero.png") as ck_mask:
+        assert ck_mask.size == (400, 200)
+        assert ck_mask.getpixel((200, 100)) > 240  # foreground red square
+        assert ck_mask.getpixel((10, 10)) < 15     # green backdrop
+
+    # Verify workspace filter has_mask=True/False
+    w_masked = client.get("/api/workspace", params={"has_mask": True}).json()
+    assert [i["name"] for i in w_masked["images"]] == ["hero.png"]
+    assert w_masked["images"][0]["has_mask"] is True
+    w_unmasked = client.get("/api/workspace", params={"has_mask": False}).json()
+    assert [i["name"] for i in w_unmasked["images"]] == ["plain.png"]
+
+    # Preview with show_mask=True renders without error and differs from show_mask=False
+    p_plain = client.get("/api/preview/hero.png", params={"show_mask": False}).content
+    p_masked = client.get("/api/preview/hero.png", params={"show_mask": True}).content
+    assert p_plain != p_masked
+
+    # Delete mask via API
+    r_del = client.delete("/api/mask/hero.png")
+    assert r_del.status_code == 200
+    assert r_del.json()["state"]["mask_file"] is None
+    assert not (src_dir / "output" / ".mask_cache" / "hero.png").exists()
+
+    # Recreate a mask, then verify remove_recent_project(delete_files=True) cleans .mask_cache/
+    assert (
+        client.post(
+            "/api/mask/hero.png/shapes",
+            json={"base": "black", "shapes": [{"type": "ellipse", "cx": 0.5, "cy": 0.5, "rx": 0.3, "ry": 0.3, "weight": 1.0}]},
+        ).status_code
+        == 200
+    )
+    assert (src_dir / "output" / ".mask_cache").is_dir()
+    removed = client.post(
+        "/api/projects/remove",
+        json={"project_file": proj_file, "delete_files": True},
+    ).json()
+    assert not (src_dir / "output" / ".mask_cache").exists()
+    assert any(".mask_cache" in p for p in removed["deleted_files"])
+    # Exports and source images remain untouched
+    assert (src_dir / "hero.png").is_file()
+    assert hero_mask_path.is_file()
+
+
+def test_mcp_training_mask_tools_and_stdio_bridge(tmp_path: Path, monkeypatch):
+    import json as _json
+    import settings_store
+    from mcp_server import HttpStudioBackend
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "mcp_mask_ds"
+    src_dir.mkdir()
+    _make_image(src_dir / "char.png", (300, 300), color=(60, 100, 180))
+    # External grayscale mask PNG on disk (left half white, right half black)
+    ext_mask_path = tmp_path / "ext_mask.png"
+    ext_m = Image.new("L", (300, 300), 0)
+    for x in range(150):
+        for y in range(300):
+            ext_m.putpixel((x, y), 255)
+    ext_m.save(ext_mask_path, format="PNG")
+
+    mcp_headers = {"Accept": "application/json, text/event-stream"}
+
+    with TestClient(app, base_url="http://127.0.0.1:8000") as tc:
+        assert tc.post("/api/workspace/open", json={"workspace_dir": str(src_dir)}).status_code == 200
+
+        # Author mask via MCP update_training_mask using polygon + stroke primitives
+        r_tool = tc.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "update_training_mask",
+                    "arguments": {
+                        "name": "char.png",
+                        "base": "white",
+                        "mask_feather": 1.5,
+                        "shapes": [
+                            {
+                                "type": "polygon",
+                                "points": [[0.0, 0.0], [0.5, 0.0], [0.5, 0.5], [0.0, 0.5]],
+                                "weight": 0.0,
+                            },
+                            {
+                                "type": "stroke",
+                                "points": [[0.6, 0.6], [0.9, 0.9]],
+                                "width": 0.1,
+                                "weight": 0.5,
+                            },
+                        ],
+                    },
+                },
+            },
+            headers=mcp_headers,
+        )
+        assert r_tool.status_code == 200
+        res_payload = r_tool.json()["result"]
+        assert res_payload.get("isError") is not True
+        tool_data = res_payload.get("structuredContent") or _json.loads(res_payload["content"][0]["text"])
+        assert tool_data["state"]["mask_file"] == ".mask_cache/char.png"
+        assert tool_data["state"]["mask_feather"] == 1.5
+        assert tool_data["stats"]["excluded_fraction"] > 0.2
+
+        # Inspect image with show_mask=True returns mask_stats + JPEG overlay
+        r_insp = tc.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "inspect_image",
+                    "arguments": {"name": "char.png", "show_mask": True, "max_size": 256},
+                },
+            },
+            headers=mcp_headers,
+        )
+        assert r_insp.status_code == 200
+        blocks = r_insp.json()["result"]["content"]
+        meta = _json.loads(blocks[0]["text"])
+        assert meta["has_mask"] is True
+        assert "mask_stats" in meta
+        assert blocks[1]["type"] == "image"
+
+        # Stdio HttpStudioBackend bridge: import file_path in source space, export masks, then clear
+        bridge = HttpStudioBackend(base_url="http://testserver")
+        monkeypatch.setattr(bridge, "_request", lambda method, path, **kw: tc.request(method, path, **kw))
+        imp = bridge.update_training_mask("char.png", file_path=str(ext_mask_path), space="source")
+        assert abs(imp["stats"]["included_fraction"] - 0.5) < 0.02
+
+        exp = bridge.export_images(mode="masks", mask_suffix="_seg")
+        assert exp["masks_exported"] == 1
+        assert (src_dir / "output" / "export" / "char_seg.png").is_file()
+
+        cleared = bridge.update_training_mask("char.png", clear=True)
+        assert cleared["state"]["mask_file"] is None
+
+
+
 
 
 

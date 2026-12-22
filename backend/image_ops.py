@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-from PIL import Image, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 from pydantic import BaseModel, Field, model_validator
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".jfif", ".webp", ".bmp", ".tif", ".tiff"}
@@ -91,6 +91,8 @@ class ImageEditState(BaseModel):
     export_stem: str | None = None
     caption: str = ""
     inpainted_file: str | None = None
+    mask_file: str | None = None
+    mask_feather: float = Field(0.0, ge=0.0, le=100.0)
     chroma_key: ChromaKeySettings = Field(default_factory=ChromaKeySettings)
     color_adjust: ColorAdjustments = Field(default_factory=ColorAdjustments)
     exported: bool = False
@@ -170,6 +172,30 @@ def apply_orientation(img: Image.Image, state: ImageEditState) -> Image.Image:
     if abs(state.straighten) > 1e-3:
         # Pillow rotates counter-clockwise for positive angles; UI/Konva is clockwise.
         out = out.rotate(-state.straighten, resample=Image.Resampling.BICUBIC, expand=False)
+    return out
+
+
+def unorient_image(
+    img: Image.Image,
+    state: ImageEditState,
+    *,
+    resample: Image.Resampling = Image.Resampling.BILINEAR,
+    fillcolor: int | tuple[int, ...] = 0,
+) -> Image.Image:
+    """Inverse of apply_orientation: maps post-orientation pixels back to source orientation."""
+    out = img
+    if abs(state.straighten) > 1e-3:
+        out = out.rotate(state.straighten, resample=resample, expand=False, fillcolor=fillcolor)
+    if state.flip_v:
+        out = out.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+    if state.flip_h:
+        out = out.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    if state.rotate90 == 90:
+        out = out.transpose(Image.Transpose.ROTATE_90)
+    elif state.rotate90 == 180:
+        out = out.transpose(Image.Transpose.ROTATE_180)
+    elif state.rotate90 == 270:
+        out = out.transpose(Image.Transpose.ROTATE_270)
     return out
 
 
@@ -317,6 +343,41 @@ def apply_color_adjustments(img: Image.Image, adj: ColorAdjustments) -> Image.Im
     return Image.fromarray(np.round(rgb * 255.0).astype(np.uint8), mode="RGB")
 
 
+def _compute_chroma_key_alpha(
+    r: np.ndarray,
+    g: np.ndarray,
+    b: np.ndarray,
+    src_a: np.ndarray,
+    ck: ChromaKeySettings,
+) -> tuple[np.ndarray, float, float, float, float]:
+    kr, kg, kb = [c / 255.0 for c in _parse_hex_rgb(ck.key_color, (0, 255, 0))]
+    key_sat = max(kr, kg, kb) - min(kr, kg, kb)
+    if key_sat >= 0.15:
+        y = 0.299 * r + 0.587 * g + 0.114 * b
+        cb = -0.168736 * r - 0.331264 * g + 0.5 * b
+        cr = 0.5 * r - 0.418688 * g - 0.081312 * b
+        ky = 0.299 * kr + 0.587 * kg + 0.114 * kb
+        kcb = -0.168736 * kr - 0.331264 * kg + 0.5 * kb
+        kcr = 0.5 * kr - 0.418688 * kg - 0.081312 * kb
+        chroma_dist = np.sqrt((cb - kcb) ** 2 + (cr - kcr) ** 2) / 0.70710678
+        dist = chroma_dist + 0.08 * np.abs(y - ky)
+    else:
+        dist = np.sqrt((r - kr) ** 2 + (g - kg) ** 2 + (b - kb) ** 2) / 1.7320508
+
+    smooth = max(ck.smoothness, 1e-4)
+    key_alpha = np.clip((dist - ck.similarity) / smooth, 0.0, 1.0)
+    return src_a * key_alpha, kr, kg, kb, key_sat
+
+
+def compute_chroma_key_mask(img: Image.Image, ck: ChromaKeySettings) -> Image.Image:
+    """Compute a grayscale 0..255 foreground training mask from the image's chroma-key alpha matte."""
+    rgba = np.asarray(img.convert("RGBA"), dtype=np.float32) / 255.0
+    r, g, b, src_a = rgba[..., 0], rgba[..., 1], rgba[..., 2], rgba[..., 3]
+    alpha, _, _, _, _ = _compute_chroma_key_alpha(r, g, b, src_a, ck)
+    arr = np.round(np.clip(alpha, 0.0, 1.0) * 255.0).astype(np.uint8)
+    return Image.fromarray(arr, mode="L")
+
+
 def apply_chroma_key(
     img: Image.Image,
     ck: ChromaKeySettings,
@@ -332,26 +393,7 @@ def apply_chroma_key(
     alpha = src_a
 
     if ck.enabled:
-        kr, kg, kb = [c / 255.0 for c in _parse_hex_rgb(ck.key_color, (0, 255, 0))]
-
-        key_sat = max(kr, kg, kb) - min(kr, kg, kb)
-        if key_sat >= 0.15:
-            # Chroma-space (CbCr) distance handles uneven screen lighting cleanly
-            y = 0.299 * r + 0.587 * g + 0.114 * b
-            cb = -0.168736 * r - 0.331264 * g + 0.5 * b
-            cr = 0.5 * r - 0.418688 * g - 0.081312 * b
-            ky = 0.299 * kr + 0.587 * kg + 0.114 * kb
-            kcb = -0.168736 * kr - 0.331264 * kg + 0.5 * kb
-            kcr = 0.5 * kr - 0.418688 * kg - 0.081312 * kb
-            chroma_dist = np.sqrt((cb - kcb) ** 2 + (cr - kcr) ** 2) / 0.70710678
-            dist = chroma_dist + 0.08 * np.abs(y - ky)
-        else:
-            # Achromatic (white / grey / black) solid backdrop keying
-            dist = np.sqrt((r - kr) ** 2 + (g - kg) ** 2 + (b - kb) ** 2) / 1.7320508
-
-        smooth = max(ck.smoothness, 1e-4)
-        key_alpha = np.clip((dist - ck.similarity) / smooth, 0.0, 1.0)
-        alpha = src_a * key_alpha
+        alpha, kr, kg, kb, key_sat = _compute_chroma_key_alpha(r, g, b, src_a, ck)
 
         # Despill edges/foreground against key color cast
         if ck.despill > 1e-4 and key_sat >= 0.15:
@@ -475,6 +517,228 @@ def apply_edits(
     return out
 
 
+def _crop_pixel_box(eff_w: int, eff_h: int, crop: CropBox) -> tuple[int, int, int, int]:
+    left = max(0, min(eff_w - 1, round(crop.x * eff_w)))
+    top = max(0, min(eff_h - 1, round(crop.y * eff_h)))
+    right = max(left + 1, min(eff_w, round((crop.x + crop.width) * eff_w)))
+    bottom = max(top + 1, min(eff_h, round((crop.y + crop.height) * eff_h)))
+    return left, top, right, bottom
+
+
+def apply_mask_edits(
+    mask: Image.Image,
+    state: ImageEditState,
+    target_size: tuple[int, int] | None = None,
+    *,
+    apply_crop_and_resize: bool = True,
+    apply_feather: bool = True,
+) -> Image.Image:
+    """Transform a source-aligned grayscale training mask to match the image edit pipeline."""
+    out = mask.convert("L")
+    out = apply_orientation(out, state)
+    if apply_feather and state.mask_feather > 0.05:
+        out = out.filter(ImageFilter.GaussianBlur(radius=float(state.mask_feather)))
+
+    if not apply_crop_and_resize:
+        return out
+
+    eff_w, eff_h = out.size
+    if state.crop is not None:
+        out = out.crop(_crop_pixel_box(eff_w, eff_h, state.crop))
+
+    if target_size is not None:
+        if out.size != target_size:
+            out = out.resize(target_size, Image.Resampling.BILINEAR)
+    elif state.target_mp is not None:
+        new_w, new_h = compute_target_dimensions(out.width, out.height, state.target_mp, state.round_to)
+        if (new_w, new_h) != out.size:
+            out = out.resize((new_w, new_h), Image.Resampling.BILINEAR)
+
+    return out
+
+
+def compute_mask_stats(mask: Image.Image) -> dict[str, float]:
+    arr = np.asarray(mask.convert("L"), dtype=np.float32)
+    total = float(arr.size) if arr.size else 1.0
+    return {
+        "mean_weight": round(float(arr.mean() / 255.0), 4),
+        "included_fraction": round(float(np.count_nonzero(arr >= 128) / total), 4),
+        "excluded_fraction": round(float(np.count_nonzero(arr < 128) / total), 4),
+        "full_weight_fraction": round(float(np.count_nonzero(arr == 255) / total), 4),
+        "zero_weight_fraction": round(float(np.count_nonzero(arr == 0) / total), 4),
+    }
+
+
+def composite_mask_overlay(
+    img: Image.Image,
+    mask: Image.Image,
+    opacity: float = 0.55,
+) -> Image.Image:
+    """Composite a Rubylith red tint over masked-out/low-weight pixels (white=255 stays clear)."""
+    rgb = img.convert("RGB")
+    m = mask.convert("L")
+    if m.size != rgb.size:
+        m = m.resize(rgb.size, Image.Resampling.BILINEAR)
+    rgb_arr = np.asarray(rgb, dtype=np.float32)
+    m_arr = np.asarray(m, dtype=np.float32) / 255.0
+    tint_alpha = np.clip((1.0 - m_arr) * float(opacity), 0.0, 1.0)[..., None]
+    tint_color = np.array([239.0, 68.0, 68.0], dtype=np.float32)
+    comp = rgb_arr * (1.0 - tint_alpha) + tint_color * tint_alpha
+    return Image.fromarray(np.round(np.clip(comp, 0.0, 255.0)).astype(np.uint8), mode="RGB")
+
+
+MaskSpace = Literal["source", "post_orientation", "post_crop"]
+
+
+def map_mask_to_source_space(
+    mask: Image.Image,
+    nat_size: tuple[int, int],
+    state: ImageEditState,
+    space: MaskSpace = "post_orientation",
+    existing_source_mask: Image.Image | None = None,
+    fallback_fill: int = 255,
+) -> Image.Image:
+    """Convert an L-mode mask from `space` into source-aligned (nat_w, nat_h) coordinates."""
+    nat_w, nat_h = nat_size
+    m = mask.convert("L")
+    if space == "source":
+        if m.size != (nat_w, nat_h):
+            m = m.resize((nat_w, nat_h), Image.Resampling.BILINEAR)
+        return m
+
+    swapped = state.rotate90 in (90, 270)
+    eff_w, eff_h = (nat_h, nat_w) if swapped else (nat_w, nat_h)
+
+    if space == "post_crop" and state.crop is not None:
+        left, top, right, bottom = _crop_pixel_box(eff_w, eff_h, state.crop)
+        cw, ch = max(1, right - left), max(1, bottom - top)
+        if m.size != (cw, ch):
+            m = m.resize((cw, ch), Image.Resampling.BILINEAR)
+        if existing_source_mask is not None:
+            base_post = apply_orientation(existing_source_mask.convert("L"), state)
+            if base_post.size != (eff_w, eff_h):
+                base_post = base_post.resize((eff_w, eff_h), Image.Resampling.BILINEAR)
+        else:
+            base_post = Image.new("L", (eff_w, eff_h), int(np.clip(fallback_fill, 0, 255)))
+        base_post.paste(m, (left, top))
+        post_mask = base_post
+    else:
+        post_mask = m if m.size == (eff_w, eff_h) else m.resize((eff_w, eff_h), Image.Resampling.BILINEAR)
+
+    unoriented = unorient_image(post_mask, state, resample=Image.Resampling.BILINEAR, fillcolor=0)
+    if unoriented.size != (nat_w, nat_h):
+        unoriented = unoriented.resize((nat_w, nat_h), Image.Resampling.BILINEAR)
+    return unoriented
+
+
+def render_mask_shapes(
+    nat_size: tuple[int, int],
+    state: ImageEditState,
+    shapes: list[dict[str, Any]],
+    *,
+    space: MaskSpace = "post_crop",
+    base: Literal["white", "black", "existing"] = "white",
+    existing_source_mask: Image.Image | None = None,
+) -> Image.Image:
+    """Rasterize normalized geometric primitives into a source-aligned grayscale mask."""
+    nat_w, nat_h = nat_size
+    swapped = state.rotate90 in (90, 270)
+    eff_w, eff_h = (nat_h, nat_w) if swapped else (nat_w, nat_h)
+
+    if space == "source":
+        cw, ch = nat_w, nat_h
+    elif space == "post_crop" and state.crop is not None:
+        left, top, right, bottom = _crop_pixel_box(eff_w, eff_h, state.crop)
+        cw, ch = max(1, right - left), max(1, bottom - top)
+    else:
+        cw, ch = eff_w, eff_h
+
+    if base == "existing" and existing_source_mask is not None:
+        if space == "source":
+            canvas_img = existing_source_mask.convert("L")
+            if canvas_img.size != (cw, ch):
+                canvas_img = canvas_img.resize((cw, ch), Image.Resampling.BILINEAR)
+        else:
+            canvas_img = apply_orientation(existing_source_mask.convert("L"), state)
+            if space == "post_crop" and state.crop is not None:
+                canvas_img = canvas_img.crop(_crop_pixel_box(canvas_img.width, canvas_img.height, state.crop))
+            if canvas_img.size != (cw, ch):
+                canvas_img = canvas_img.resize((cw, ch), Image.Resampling.BILINEAR)
+    else:
+        fill_val = 0 if base == "black" else 255
+        canvas_img = Image.new("L", (cw, ch), fill_val)
+
+    canvas_arr = np.asarray(canvas_img, dtype=np.float32)
+
+    for shape in shapes:
+        stype = str(shape.get("type", "")).lower()
+        if "value" in shape and shape["value"] is not None:
+            target_val = float(np.clip(float(shape["value"]), 0.0, 255.0))
+        else:
+            weight = float(shape.get("weight", 0.0))
+            target_val = float(np.clip(weight, 0.0, 1.0) * 255.0)
+        feather = max(0.0, float(shape.get("feather", 0.0) or 0.0))
+
+        alpha_img = Image.new("L", (cw, ch), 0)
+        draw = ImageDraw.Draw(alpha_img)
+
+        if stype == "rect":
+            x0 = float(shape.get("x", 0.0)) * cw
+            y0 = float(shape.get("y", 0.0)) * ch
+            x1 = x0 + float(shape.get("width", 0.0)) * cw
+            y1 = y0 + float(shape.get("height", 0.0)) * ch
+            draw.rectangle([min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)], fill=255)
+        elif stype == "ellipse":
+            if "cx" in shape and "cy" in shape:
+                cx = float(shape["cx"]) * cw
+                cy = float(shape["cy"]) * ch
+                rx = abs(float(shape.get("rx", 0.1))) * cw
+                ry = abs(float(shape.get("ry", shape.get("rx", 0.1)))) * ch
+                draw.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=255)
+            else:
+                x0 = float(shape.get("x", 0.0)) * cw
+                y0 = float(shape.get("y", 0.0)) * ch
+                x1 = x0 + float(shape.get("width", 0.0)) * cw
+                y1 = y0 + float(shape.get("height", 0.0)) * ch
+                draw.ellipse([min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)], fill=255)
+        elif stype == "polygon":
+            raw_pts = shape.get("points") or []
+            pts = [(float(p[0]) * cw, float(p[1]) * ch) for p in raw_pts if len(p) >= 2]
+            if len(pts) >= 3:
+                draw.polygon(pts, fill=255)
+        elif stype == "stroke":
+            raw_pts = shape.get("points") or []
+            pts = [(float(p[0]) * cw, float(p[1]) * ch) for p in raw_pts if len(p) >= 2]
+            stroke_w = max(1, int(round(float(shape.get("width", 0.05)) * min(cw, ch))))
+            r = stroke_w / 2.0
+            if len(pts) == 1:
+                px, py = pts[0]
+                draw.ellipse([px - r, py - r, px + r, py + r], fill=255)
+            elif len(pts) >= 2:
+                draw.line(pts, fill=255, width=stroke_w, joint="curve")
+                for px, py in pts:
+                    draw.ellipse([px - r, py - r, px + r, py + r], fill=255)
+        else:
+            raise ValueError(f"Unsupported mask shape type: {stype!r}")
+
+        if feather > 0.05:
+            alpha_img = alpha_img.filter(ImageFilter.GaussianBlur(radius=feather))
+
+        alpha = np.asarray(alpha_img, dtype=np.float32) / 255.0
+        canvas_arr = canvas_arr * (1.0 - alpha) + target_val * alpha
+
+    rendered = Image.fromarray(np.round(np.clip(canvas_arr, 0.0, 255.0)).astype(np.uint8), mode="L")
+    fallback_fill = 0 if base == "black" else 255
+    return map_mask_to_source_space(
+        rendered,
+        nat_size,
+        state,
+        space=space,
+        existing_source_mask=existing_source_mask,
+        fallback_fill=fallback_fill,
+    )
+
+
 def render_thumbnail_bytes(
     path: Path,
     max_size: int = 320,
@@ -482,6 +746,8 @@ def render_thumbnail_bytes(
     quality: int = 82,
     output_dir: Path | None = None,
     apply_effects: bool = True,
+    show_mask: bool = False,
+    mask_opacity: float = 0.55,
 ) -> bytes:
     img = load_oriented_image(path)
     if state is not None:
@@ -490,16 +756,25 @@ def render_thumbnail_bytes(
         img = apply_orientation(img, state)
         if state.crop is not None:
             eff_w, eff_h = img.size
-            left = max(0, min(eff_w - 1, round(state.crop.x * eff_w)))
-            top = max(0, min(eff_h - 1, round(state.crop.y * eff_h)))
-            right = max(left + 1, min(eff_w, round((state.crop.x + state.crop.width) * eff_w)))
-            bottom = max(top + 1, min(eff_h, round((state.crop.y + state.crop.height) * eff_h)))
-            img = img.crop((left, top, right, bottom))
+            img = img.crop(_crop_pixel_box(eff_w, eff_h, state.crop))
     img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
     if img.mode == "RGBA":
         bg = Image.new("RGB", img.size, (24, 24, 27))
         bg.paste(img, mask=img.split()[3])
         img = bg
+    if show_mask and state is not None and state.mask_file and output_dir is not None:
+        mask_path = resolve_mask_path(output_dir, state.mask_file)
+        if mask_path is not None:
+            with Image.open(mask_path) as m_raw:
+                mask_l = m_raw.convert("L")
+            mask_transformed = apply_mask_edits(
+                mask_l,
+                state,
+                target_size=img.size,
+                apply_crop_and_resize=True,
+                apply_feather=True,
+            )
+            img = composite_mask_overlay(img, mask_transformed, opacity=mask_opacity)
     buf = BytesIO()
     img.save(buf, format="JPEG", quality=quality)
     return buf.getvalue()
@@ -569,7 +844,43 @@ def resolve_inpaint_path(output_dir: Path, inpainted_file: str | None) -> Path |
     return None
 
 
-ExportMode = Literal["all", "images", "tags"]
+def resolve_mask_path(output_dir: Path, mask_file: str | None) -> Path | None:
+    if not mask_file:
+        return None
+    mask_root = (output_dir / ".mask_cache").resolve()
+    candidate = (output_dir / mask_file).resolve()
+    if candidate.is_relative_to(mask_root) and candidate.is_file():
+        return candidate
+    return None
+
+
+def sanitize_mask_suffix(suffix: str | None) -> str:
+    if not suffix:
+        return "_mask"
+    cleaned = re.sub(r'[\\/:*?"<>|]+', "_", suffix).strip(" \t\r\n")
+    return cleaned or "_mask"
+
+
+def expected_mask_export_path(
+    source_path: Path,
+    output_dir: Path,
+    state: ImageEditState,
+    rel_dir: Path | None = None,
+    override_stem: str | None = None,
+    mask_suffix: str = "_mask",
+) -> Path:
+    out_img_path = expected_export_path(
+        source_path,
+        output_dir,
+        state,
+        rel_dir=rel_dir,
+        override_stem=override_stem,
+    )
+    safe_suffix = sanitize_mask_suffix(mask_suffix)
+    return out_img_path.parent / f"{out_img_path.stem}{safe_suffix}.png"
+
+
+ExportMode = Literal["all", "images", "tags", "masks"]
 
 
 def export_image(
@@ -579,7 +890,8 @@ def export_image(
     rel_dir: Path | None = None,
     override_stem: str | None = None,
     mode: ExportMode = "all",
-) -> tuple[Path | None, Path | None, tuple[int, int] | None]:
+    mask_suffix: str = "_mask",
+) -> tuple[Path | None, Path | None, Path | None, tuple[int, int] | None]:
     out_img_path = expected_export_path(
         source_path,
         output_dir,
@@ -592,11 +904,43 @@ def export_image(
 
     if mode == "tags":
         if not caption_text:
-            return None, None, None
+            return None, None, None, None
         target_dir.mkdir(parents=True, exist_ok=True)
         caption_path = target_dir / f"{out_img_path.stem}.txt"
         caption_path.write_text(caption_text, encoding="utf-8")
-        return None, caption_path, None
+        return None, caption_path, None, None
+
+    mask_src_path = resolve_mask_path(output_dir, state.mask_file)
+
+    if mode == "masks":
+        if mask_src_path is None:
+            return None, None, None, None
+        target_dir.mkdir(parents=True, exist_ok=True)
+        w, h = get_image_size(source_path)
+        eff_w, eff_h = (h, w) if state.rotate90 in (90, 270) else (w, h)
+        if state.crop is not None:
+            left, top, right, bottom = _crop_pixel_box(eff_w, eff_h, state.crop)
+            crop_w, crop_h = right - left, bottom - top
+        else:
+            crop_w, crop_h = eff_w, eff_h
+        final_size = (
+            compute_target_dimensions(crop_w, crop_h, state.target_mp, state.round_to)
+            if state.target_mp is not None
+            else (crop_w, crop_h)
+        )
+        with Image.open(mask_src_path) as raw_m:
+            mask_l = raw_m.convert("L")
+        processed_mask = apply_mask_edits(mask_l, state, target_size=final_size)
+        out_mask_path = expected_mask_export_path(
+            source_path,
+            output_dir,
+            state,
+            rel_dir=rel_dir,
+            override_stem=override_stem,
+            mask_suffix=mask_suffix,
+        )
+        processed_mask.save(out_mask_path, format="PNG")
+        return None, None, out_mask_path, processed_mask.size
 
     target_dir.mkdir(parents=True, exist_ok=True)
     base_path = resolve_inpaint_path(output_dir, state.inpainted_file) or source_path
@@ -619,7 +963,22 @@ def export_image(
         caption_path = target_dir / f"{out_img_path.stem}.txt"
         caption_path.write_text(caption_text, encoding="utf-8")
 
-    return out_img_path, caption_path, processed.size
+    out_mask_path: Path | None = None
+    if mask_src_path is not None:
+        with Image.open(mask_src_path) as raw_m:
+            mask_l = raw_m.convert("L")
+        processed_mask = apply_mask_edits(mask_l, state, target_size=processed.size)
+        out_mask_path = expected_mask_export_path(
+            source_path,
+            output_dir,
+            state,
+            rel_dir=rel_dir,
+            override_stem=override_stem,
+            mask_suffix=mask_suffix,
+        )
+        processed_mask.save(out_mask_path, format="PNG")
+
+    return out_img_path, caption_path, out_mask_path, processed.size
 
 
 def manifest_path(output_dir: Path) -> Path:

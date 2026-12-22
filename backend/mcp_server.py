@@ -30,6 +30,7 @@ class StudioBackend(Protocol):
         subfolder: str | None = None,
         has_tag: str | None = None,
         missing_caption: bool = False,
+        has_mask: bool | None = None,
         offset: int = 0,
         limit: int = 100,
     ) -> dict[str, Any]: ...
@@ -46,6 +47,7 @@ class StudioBackend(Protocol):
         name: str,
         max_size: int = 1024,
         apply_effects: bool = True,
+        show_mask: bool = False,
     ) -> tuple[dict[str, Any], bytes]: ...
     def list_backgrounds(self) -> dict[str, Any]: ...
     def add_background_from_file(self, file_path: str) -> dict[str, Any]: ...
@@ -89,7 +91,21 @@ class StudioBackend(Protocol):
         names: list[str] | None = None,
         auto_rename: bool = False,
         rename_prefix: str = "",
-        mode: Literal["all", "images", "tags"] = "all",
+        mode: Literal["all", "images", "tags", "masks"] = "all",
+        mask_suffix: str | None = None,
+    ) -> dict[str, Any]: ...
+    def update_training_mask(
+        self,
+        name: str,
+        *,
+        shapes: list[dict[str, Any]] | None = None,
+        base: Literal["white", "black", "existing"] = "white",
+        file_path: str | None = None,
+        mask_png_base64: str | None = None,
+        space: Literal["source", "post_orientation", "post_crop"] | None = None,
+        mask_feather: float | None = None,
+        from_chroma_key: bool = False,
+        clear: bool = False,
     ) -> dict[str, Any]: ...
     def patch_caption(
         self,
@@ -164,6 +180,7 @@ class HttpStudioBackend:
         subfolder: str | None = None,
         has_tag: str | None = None,
         missing_caption: bool = False,
+        has_mask: bool | None = None,
         offset: int = 0,
         limit: int = 100,
     ) -> dict[str, Any]:
@@ -177,6 +194,8 @@ class HttpStudioBackend:
             params["subfolder"] = subfolder
         if has_tag is not None:
             params["has_tag"] = has_tag
+        if has_mask is not None:
+            params["has_mask"] = has_mask
         return self._request("GET", "/api/workspace", params=params).json()
 
     def get_tag_summary(
@@ -203,13 +222,18 @@ class HttpStudioBackend:
         name: str,
         max_size: int = 1024,
         apply_effects: bool = True,
+        show_mask: bool = False,
     ) -> tuple[dict[str, Any], bytes]:
         encoded = _encode_rel_path(name)
         meta = self._request("GET", f"/api/image-info/{encoded}").json()
         img_bytes = self._request(
             "GET",
             f"/api/preview/{encoded}",
-            params={"max_size": max_size, "apply_effects": apply_effects},
+            params={
+                "max_size": max_size,
+                "apply_effects": apply_effects,
+                "show_mask": show_mask,
+            },
         ).content
         return meta, img_bytes
 
@@ -301,7 +325,8 @@ class HttpStudioBackend:
         names: list[str] | None = None,
         auto_rename: bool = False,
         rename_prefix: str = "",
-        mode: Literal["all", "images", "tags"] = "all",
+        mode: Literal["all", "images", "tags", "masks"] = "all",
+        mask_suffix: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "names": names,
@@ -309,7 +334,58 @@ class HttpStudioBackend:
             "rename_prefix": rename_prefix,
             "mode": mode,
         }
+        if mask_suffix is not None:
+            payload["mask_suffix"] = mask_suffix
         return self._request("POST", "/api/export-all", json=payload).json()
+
+    def update_training_mask(
+        self,
+        name: str,
+        *,
+        shapes: list[dict[str, Any]] | None = None,
+        base: Literal["white", "black", "existing"] = "white",
+        file_path: str | None = None,
+        mask_png_base64: str | None = None,
+        space: Literal["source", "post_orientation", "post_crop"] | None = None,
+        mask_feather: float | None = None,
+        from_chroma_key: bool = False,
+        clear: bool = False,
+    ) -> dict[str, Any]:
+        encoded = _encode_rel_path(name)
+        if clear:
+            return self._request("DELETE", f"/api/mask/{encoded}").json()
+        if from_chroma_key:
+            res = self._request("POST", f"/api/mask/{encoded}/from-chroma-key").json()
+            if mask_feather is not None:
+                res = self._request(
+                    "PUT",
+                    f"/api/mask/{encoded}",
+                    json={"mask_feather": mask_feather},
+                ).json()
+            return res
+        if shapes is not None:
+            payload: dict[str, Any] = {
+                "shapes": shapes,
+                "base": base,
+                "space": space or "post_crop",
+            }
+            if mask_feather is not None:
+                payload["mask_feather"] = mask_feather
+            return self._request("POST", f"/api/mask/{encoded}/shapes", json=payload).json()
+        if file_path is not None or mask_png_base64 is not None or mask_feather is not None:
+            payload = {
+                "space": space or ("source" if file_path else "post_orientation"),
+            }
+            if file_path is not None:
+                payload["file_path"] = file_path
+            if mask_png_base64 is not None:
+                payload["mask_png_base64"] = mask_png_base64
+            if mask_feather is not None:
+                payload["mask_feather"] = mask_feather
+            return self._request("PUT", f"/api/mask/{encoded}", json=payload).json()
+        raise ValueError(
+            "Provide shapes, file_path, mask_png_base64, from_chroma_key=True, mask_feather, or clear=True."
+        )
 
     def patch_caption(
         self,
@@ -357,8 +433,9 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
         instructions=(
             "Inspect LoRA training dataset images visually alongside their captions/tags and visual effect settings, "
             "audit tag consistency across the dataset, safely edit/merge/remove tags, crop/rotate/flip/straighten "
-            "images non-destructively, adjust relighting/color grading, chroma-keying, and background replacement "
-            "(solid color, transparent, or reusable background images), and export processed images to output/export/ "
+            "images non-destructively, author grayscale masked-training loss masks (via shapes, files, or chroma-key), "
+            "adjust relighting/color grading, chroma-keying, and background replacement "
+            "(solid color, transparent, or reusable background images), and export processed images/masks to output/export/ "
             "without modifying source files."
         ),
     )
@@ -379,15 +456,17 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
         subfolder: str | None = None,
         has_tag: str | None = None,
         missing_caption: bool = False,
+        has_mask: bool | None = None,
         offset: int = 0,
         limit: int = 100,
     ) -> dict[str, Any]:
-        """List images in the currently open workspace with their captions, dimensions, subfolder, and edit flags."""
+        """List images in the currently open workspace with their captions, dimensions, subfolder, mask status, and edit flags."""
         return backend.get_workspace(
             include_excluded=include_excluded,
             subfolder=subfolder,
             has_tag=has_tag,
             missing_caption=missing_caption,
+            has_mask=has_mask,
             offset=offset,
             limit=limit,
         )
@@ -413,10 +492,12 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
         max_size: int = 1024,
         apply_effects: bool = True,
         compare_original: bool = False,
+        show_mask: bool = False,
     ) -> list[TextContent | ImageContent]:
-        """View an image alongside its caption, metadata, and current color/chroma-key settings.
+        """View an image alongside its caption, metadata, mask stats, and current color/chroma-key settings.
 
         - Set apply_effects=False to view only the raw un-keyed/un-graded image.
+        - Set show_mask=True to composite a red Rubylith overlay over masked-out/low-weight training mask regions.
         - Set compare_original=True to return BOTH the raw original and the edited image in one call
           for before/after comparison while tuning relighting, chroma-key, or background replacement.
         """
@@ -426,11 +507,13 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
                 name,
                 max_size=clamped,
                 apply_effects=False,
+                show_mask=False,
             )
             _, edited_bytes = backend.get_image_info_and_preview(
                 name,
                 max_size=clamped,
                 apply_effects=True,
+                show_mask=show_mask,
             )
             return [
                 TextContent(type="text", text=json.dumps(meta, indent=2)),
@@ -452,6 +535,7 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
             name,
             max_size=clamped,
             apply_effects=apply_effects,
+            show_mask=show_mask,
         )
         return [
             TextContent(type="text", text=json.dumps(meta, indent=2)),
@@ -467,8 +551,9 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
         names: list[str],
         max_size: int = 512,
         apply_effects: bool = True,
+        show_mask: bool = False,
     ) -> list[TextContent | ImageContent]:
-        """Inspect a small batch of images (up to 8) alongside their captions and metadata in one call.
+        """Inspect a small batch of images (up to 8) alongside their captions, mask status, and metadata in one call.
 
         Returns interleaved metadata JSON and JPEG preview blocks for each requested image.
         """
@@ -483,6 +568,7 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
                 img_name,
                 max_size=clamped,
                 apply_effects=apply_effects,
+                show_mask=show_mask,
             )
             blocks.append(TextContent(type="text", text=json.dumps(meta, indent=2)))
             blocks.append(
@@ -595,18 +681,61 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
         )
 
     @mcp.tool()
+    def update_training_mask(
+        name: str,
+        shapes: list[dict[str, Any]] | None = None,
+        base: Literal["white", "black", "existing"] = "white",
+        file_path: str | None = None,
+        mask_png_base64: str | None = None,
+        space: Literal["source", "post_orientation", "post_crop"] | None = None,
+        mask_feather: Annotated[float | None, Field(ge=0.0, le=100.0)] = None,
+        from_chroma_key: bool = False,
+        clear: bool = False,
+    ) -> dict[str, Any]:
+        """Create, update, or clear a grayscale (0..255) masked-training loss mask for one image.
+
+        Polarity: white (weight=1.0 / 255) = 100% training weight, black (weight=0.0 / 0) = ignored, gray = partial weight.
+        Masks are stored aligned to source orientation and automatically follow orientation, crop, and resize on export.
+
+        - shapes: list of normalized [0..1] primitives drawn in order onto `base` ('white', 'black', or 'existing'):
+          - {'type': 'rect', 'x': 0..1, 'y': 0..1, 'width': 0..1, 'height': 0..1, 'weight': 0..1, 'feather': px}
+          - {'type': 'ellipse', 'cx': 0..1, 'cy': 0..1, 'rx': 0..1, 'ry': 0..1, 'weight': 0..1, 'feather': px}
+            (or 'x', 'y', 'width', 'height')
+          - {'type': 'polygon', 'points': [[x0, y0], ...], 'weight': 0..1, 'feather': px}
+          - {'type': 'stroke', 'points': [[x0, y0], ...], 'width': 0.05, 'weight': 0..1, 'feather': px}
+        - file_path / mask_png_base64: import an existing grayscale mask PNG from disk or base64.
+        - space: 'post_crop' (default for shapes — matches inspect_image), 'post_orientation', or 'source' (default for file_path).
+        - mask_feather: non-destructive Gaussian blur radius in px (0..100), applied on preview and export.
+        - from_chroma_key: generate the training mask from the image's current chroma-key alpha matte.
+        - clear: delete the training mask for this image.
+        """
+        return backend.update_training_mask(
+            name,
+            shapes=shapes,
+            base=base,
+            file_path=file_path,
+            mask_png_base64=mask_png_base64,
+            space=space,
+            mask_feather=mask_feather,
+            from_chroma_key=from_chroma_key,
+            clear=clear,
+        )
+
+    @mcp.tool()
     def export_images(
         names: list[str] | None = None,
         auto_rename: bool = False,
         rename_prefix: str = "",
-        mode: Literal["all", "images", "tags"] = "all",
+        mode: Literal["all", "images", "tags", "masks"] = "all",
+        mask_suffix: str | None = None,
     ) -> dict[str, Any]:
-        """Export active images and/or sidecar .txt captions into output/export/ (mode: 'all', 'images', or 'tags')."""
+        """Export active images, sidecar .txt captions, and/or training masks into output/export/ (mode: 'all', 'images', 'tags', or 'masks')."""
         return backend.export_images(
             names=names,
             auto_rename=auto_rename,
             rename_prefix=rename_prefix,
             mode=mode,
+            mask_suffix=mask_suffix,
         )
 
     @mcp.tool()

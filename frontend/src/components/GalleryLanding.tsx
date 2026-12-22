@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Clock,
+  Contrast,
   Crop,
   Download,
   Eye,
@@ -26,6 +27,8 @@ type StatusFilter =
   | 'untagged'
   | 'cropped'
   | 'inpainted'
+  | 'masked'
+  | 'unmasked'
   | 'exported'
   | 'excluded';
 
@@ -48,7 +51,9 @@ interface GalleryLandingProps {
   onExportAll: (mode: ExportMode) => void;
   exportAutoRename: boolean;
   exportPrefix: string;
+  exportMaskSuffix: string;
   onExportRenameChange: (autoRename: boolean, prefix: string) => void;
+  onExportMaskSuffixChange: (suffix: string) => void;
   onCreateOrOpenProject: (workspaceDir: string, outputDir?: string, projectName?: string) => void;
   onOpenRecentProject: (project: ProjectRecord) => void;
   onOpenProjectFile: (projectFile: string) => void;
@@ -90,7 +95,9 @@ export function GalleryLanding({
   onExportAll,
   exportAutoRename,
   exportPrefix,
+  exportMaskSuffix,
   onExportRenameChange,
+  onExportMaskSuffixChange,
   onCreateOrOpenProject,
   onOpenRecentProject,
   onOpenProjectFile,
@@ -163,6 +170,7 @@ export function GalleryLanding({
     let tagged = 0;
     let cropped = 0;
     let inpainted = 0;
+    let masked = 0;
     let exported = 0;
     let excluded = 0;
     for (const img of folderScoped) {
@@ -173,6 +181,7 @@ export function GalleryLanding({
       if (img.state.caption.trim()) tagged++;
       if (img.state.crop !== null) cropped++;
       if (img.state.inpainted_file) inpainted++;
+      if (img.state.mask_file) masked++;
       if (img.state.exported) exported++;
     }
     const active = folderScoped.length - excluded;
@@ -182,6 +191,8 @@ export function GalleryLanding({
       untagged: active - tagged,
       cropped,
       inpainted,
+      masked,
+      unmasked: active - masked,
       exported,
       excluded,
     };
@@ -193,6 +204,7 @@ export function GalleryLanding({
       const hasTags = img.state.caption.trim().length > 0;
       const isCropped = img.state.crop !== null;
       const isInpainted = Boolean(img.state.inpainted_file);
+      const isMasked = Boolean(img.state.mask_file);
       const isExported = img.state.exported;
       const isExcluded = img.state.excluded;
 
@@ -203,6 +215,8 @@ export function GalleryLanding({
         if (filter === 'untagged' && (hasTags || isExcluded)) return false;
         if (filter === 'cropped' && (!isCropped || isExcluded)) return false;
         if (filter === 'inpainted' && (!isInpainted || isExcluded)) return false;
+        if (filter === 'masked' && (!isMasked || isExcluded)) return false;
+        if (filter === 'unmasked' && (isMasked || isExcluded)) return false;
         if (filter === 'exported' && (!isExported || isExcluded)) return false;
       }
 
@@ -449,7 +463,8 @@ export function GalleryLanding({
                     Removes <code className="text-zinc-300">project.loraproj.json</code>,{' '}
                     <code className="text-zinc-300">.studio_manifest.json</code>,{' '}
                     <code className="text-zinc-300">.thumb_cache/</code>,{' '}
-                    <code className="text-zinc-300">.inpaint_cache/</code>, and{' '}
+                    <code className="text-zinc-300">.inpaint_cache/</code>,{' '}
+                    <code className="text-zinc-300">.mask_cache/</code>, and{' '}
                     <code className="text-zinc-300">.bg_cache/</code> from{' '}
                     <span className="font-mono text-zinc-300 break-all">{pendingRemove.output_dir}</span>.
                   </span>
@@ -555,6 +570,8 @@ export function GalleryLanding({
               { id: 'untagged', label: 'No Tags', count: counts.untagged },
               { id: 'cropped', label: 'Cropped', count: counts.cropped },
               { id: 'inpainted', label: 'Inpainted', count: counts.inpainted },
+              { id: 'masked', label: 'Masked', count: counts.masked },
+              { id: 'unmasked', label: 'Unmasked', count: counts.unmasked },
               { id: 'exported', label: 'Exported', count: counts.exported },
               { id: 'excluded', label: 'Excluded', count: counts.excluded },
             ] as { id: StatusFilter; label: string; count: number }[]
@@ -599,11 +616,25 @@ export function GalleryLanding({
               />
             )}
           </div>
+          <label
+            className="flex items-center gap-1.5 bg-zinc-900 border border-zinc-800 rounded-md px-2 py-1 text-[11px] text-zinc-400"
+            title="Filename suffix for exported training masks (e.g. 001_mask.png)"
+          >
+            <span className="shrink-0">Mask suffix</span>
+            <input
+              type="text"
+              value={exportMaskSuffix}
+              onChange={(e) => onExportMaskSuffixChange(e.target.value)}
+              placeholder="_mask"
+              aria-label="Mask filename suffix"
+              className="w-16 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5 font-mono text-[11px] text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-rose-500"
+            />
+          </label>
           <div className="inline-flex items-center rounded-md overflow-hidden border border-emerald-700/70 divide-x divide-emerald-800/80">
             <button
               onClick={() => onExportAll('all')}
               disabled={exporting}
-              title="Export both processed images and .txt tags"
+              title="Export processed images, .txt tags, and training masks"
               className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-xs font-semibold text-white"
             >
               <Download className="w-3.5 h-3.5" />
@@ -612,10 +643,18 @@ export function GalleryLanding({
             <button
               onClick={() => onExportAll('images')}
               disabled={exporting}
-              title="Export only processed images (skip .txt tags)"
+              title="Export processed images and training masks (skip .txt tags)"
               className="px-2.5 py-1.5 bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 text-xs font-medium text-emerald-300"
             >
               Images
+            </button>
+            <button
+              onClick={() => onExportAll('masks')}
+              disabled={exporting}
+              title="Export only training mask PNGs"
+              className="px-2.5 py-1.5 bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 text-xs font-medium text-rose-300"
+            >
+              Masks
             </button>
             <button
               onClick={() => onExportAll('tags')}
@@ -662,6 +701,7 @@ export function GalleryLanding({
             const hasTags = img.state.caption.trim().length > 0;
             const isCropped = img.state.crop !== null;
             const isInpainted = Boolean(img.state.inpainted_file);
+            const isMasked = Boolean(img.state.mask_file);
             const isExported = img.state.exported;
             const isExcluded = img.state.excluded;
 
@@ -764,6 +804,15 @@ export function GalleryLanding({
                       }`}
                     >
                       <Sparkles className="w-2.5 h-2.5" /> Inpaint
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium border ${
+                        isMasked
+                          ? 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                          : 'bg-zinc-900 text-zinc-600 border-zinc-800'
+                      }`}
+                    >
+                      <Contrast className="w-2.5 h-2.5" /> Mask
                     </span>
                   </div>
                 </div>
