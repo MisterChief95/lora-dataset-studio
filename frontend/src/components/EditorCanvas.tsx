@@ -210,6 +210,11 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
 
     // Track Spacebar for temporary hand-pan and Alt for BG rotate hint
     useEffect(() => {
+      // Read at focus time: Chromium turns :focus-visible on for a clicked element before keydown fires
+      let keyboardFocus = false;
+      const onFocusIn = (e: FocusEvent) => {
+        keyboardFocus = (e.target as HTMLElement).matches(':focus-visible');
+      };
       const onKeyDown = (e: KeyboardEvent) => {
         if (e.key === 'Alt') {
           setAltHeld(true);
@@ -218,7 +223,7 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
         if (e.code !== 'Space') return;
         const el = e.target as HTMLElement;
         // A control reached by keyboard still needs Space; one that was merely clicked does not
-        if (isTextEntry(el) || (el instanceof HTMLInputElement && el.type !== 'range' && el.matches(':focus-visible')))
+        if (isTextEntry(el) || (el instanceof HTMLInputElement && el.type !== 'range' && keyboardFocus))
           return;
         e.preventDefault();
         setSpaceHeld(true);
@@ -231,10 +236,12 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
         setSpaceHeld(false);
         setAltHeld(false);
       };
+      window.addEventListener('focusin', onFocusIn);
       window.addEventListener('keydown', onKeyDown);
       window.addEventListener('keyup', onKeyUp);
       window.addEventListener('blur', onBlur);
       return () => {
+        window.removeEventListener('focusin', onFocusIn);
         window.removeEventListener('keydown', onKeyDown);
         window.removeEventListener('keyup', onKeyUp);
         window.removeEventListener('blur', onBlur);
