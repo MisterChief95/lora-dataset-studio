@@ -310,6 +310,7 @@ class ProjectPreferencesRequest(BaseModel):
     export_auto_rename: bool | None = None
     export_prefix: str | None = None
     export_mask_suffix: str | None = None
+    export_format: Literal["png", "jpg", "webp"] | None = None
 
 
 class BatchExportRequest(BaseModel):
@@ -452,7 +453,6 @@ class BulkTransformRequest(BaseModel):
     upscaler: Literal["lanczos", "spandrel"] | None = None
     upscale_preset: Literal["4x-ultrasharp", "4x-nmkd-siax", "realesrgan-x4plus", "custom"] | None = None
     upscale_model_path: str | None = None
-    output_format: Literal["png", "jpg", "webp"] | None = None
     reset_transforms: bool = False
 
 
@@ -523,8 +523,8 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
             state = ImageEditState(
                 target_mp=app_settings.default_target_mp,
                 round_to=app_settings.default_round_to,
-                output_format=app_settings.default_output_format,
                 upscaler=app_settings.default_upscaler,
+                output_format=_project_export_format(out),
             )
             exp_root = export_dir(out)
             exp_sidecar = (
@@ -582,6 +582,7 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
         "export_auto_rename": project_record.export_auto_rename,
         "export_prefix": project_record.export_prefix,
         "export_mask_suffix": project_record.export_mask_suffix,
+        "export_format": project_record.export_format,
         "images": images,
     }
 
@@ -597,7 +598,20 @@ def _project_mask_suffix(out_dir: Path) -> str:
     return sanitize_mask_suffix(load_settings().default_mask_suffix)
 
 
+def _project_export_format(out_dir: Path) -> str:
+    proj_file = out_dir / "project.loraproj.json"
+    if proj_file.is_file():
+        try:
+            rec = ProjectRecord.model_validate(json.loads(proj_file.read_text(encoding="utf-8")))
+            if rec.export_format:
+                return rec.export_format
+        except Exception:
+            pass
+    return load_settings().default_output_format
+
+
 @app.put("/api/project/preferences")
+@_locked
 def update_project_preferences(req: ProjectPreferencesRequest) -> dict[str, Any]:
     ws, out = session.require()
     proj_file = out / "project.loraproj.json"
@@ -625,6 +639,7 @@ def update_project_preferences(req: ProjectPreferencesRequest) -> dict[str, Any]
         export_auto_rename=req.export_auto_rename,
         export_prefix=req.export_prefix,
         export_mask_suffix=clean_mask_suffix,
+        export_format=req.export_format,
     )
     return {
         "caption_config": record.caption_config,
@@ -632,6 +647,7 @@ def update_project_preferences(req: ProjectPreferencesRequest) -> dict[str, Any]
         "export_auto_rename": record.export_auto_rename,
         "export_prefix": record.export_prefix,
         "export_mask_suffix": record.export_mask_suffix,
+        "export_format": record.export_format,
     }
 
 
@@ -1069,6 +1085,7 @@ class _ExportJob:
     stems: dict[str, str | None]  # filename stem override per source key
     planned_images: dict[str, str]  # normalized output path -> source key
     claims: dict[str, str]  # normalized output path without extension -> source key
+    export_format: str  # project-wide; stamped onto each state copy before rendering
     planned_masks: dict[str, str] = field(default_factory=dict)
     written: set[str] = field(default_factory=set)  # normalized paths written by this job
     skipped_excluded: int = 0
@@ -1089,8 +1106,15 @@ def _plan_export(
 ) -> _ExportJob:
     paths = [(p, p.relative_to(ws.root).as_posix()) for p in list_images(ws.root, exclude_dir=ws.out_dir)]
     allowed = set(names) if names is not None else None
+    export_format = _project_export_format(ws.out_dir)
+    # "Export All" leaves only what it exports, so excluded images don't linger in the training folder
+    if names is None and mode in ("all", "images"):
+        _remove_excluded_exports(ws)
     with session.lock:
-        states = {rel: ws.states.get(rel, ImageEditState()).model_copy() for _p, rel in paths}
+        states = {
+            rel: ws.states.get(rel, ImageEditState()).model_copy(update={"output_format": export_format})
+            for _p, rel in paths
+        }
 
     targets = [(p, rel) for p, rel in paths if (rel in allowed if allowed is not None else not states[rel].excluded)]
     skipped = sum(1 for _p, rel in paths if states[rel].excluded) if allowed is None else 0
@@ -1159,6 +1183,7 @@ def _plan_export(
         stems=stems,
         planned_images=planned,
         claims=claims,
+        export_format=export_format,
         skipped_excluded=skipped,
     )
 
@@ -1168,6 +1193,7 @@ def _export_one(job: _ExportJob, path: Path, rel: str) -> tuple[Path | None, Pat
     ws, out_dir = job.ws, job.ws.out_dir
     state = ws.snapshot(rel)
     before = state.model_copy(deep=True)
+    state.output_format = job.export_format
     rel_dir = path.relative_to(ws.root).parent
     stem = job.stems.get(rel)
 
@@ -1284,6 +1310,72 @@ def _settle_export(
             path.unlink(missing_ok=True)
 
 
+def _remove_excluded_exports(ws: OpenedWorkspace) -> None:
+    """Delete what the app exported for excluded images: the picture, its caption and its mask."""
+    with session.lock:
+        out_root = ws.out_dir.resolve()
+        exp_root = export_dir(ws.out_dir).resolve()
+
+        def key(file: str) -> str:
+            return os.path.normcase(os.path.normpath(os.path.join(out_root, file)))
+
+        # Never delete what an included image also records
+        kept = {
+            key(f) for s in ws.states.values() if not s.excluded for f in (s.exported_file, s.exported_mask_file) if f
+        }
+        kept |= {f"{os.path.splitext(f)[0]}.txt" for f in kept}
+        # A tags-only export may have put an included image's caption where an excluded record points
+        captions = {s.caption.strip() for s in ws.states.values() if not s.excluded} - {""}
+        changed = False
+        for rel, state in ws.states.items():
+            if not state.excluded:
+                continue
+            own = state.caption.strip()
+            if state.exported_file:
+                sidecar = f"{os.path.splitext(state.exported_file)[0]}.txt"
+            else:
+                # Tags-only exports leave no record, so the caption is only ours if its text matches
+                guess = expected_export_path(Path(rel), ws.out_dir, state, rel_dir=Path(rel).parent)
+                sidecar = str(guess.with_suffix(".txt"))
+            try:
+                # The picture goes last: if anything is locked it stays, and gets reported as left over
+                for file in filter(None, (sidecar, state.exported_mask_file, state.exported_file)):
+                    path = Path(key(file))
+                    if not path.resolve().is_relative_to(exp_root) or key(file) in kept:
+                        continue
+                    if path.suffix == ".txt" and path.is_file():
+                        text = path.read_text(encoding="utf-8", errors="replace").strip()
+                        if text in captions or (not state.exported_file and (not own or text != own)):
+                            continue
+                    path.unlink(missing_ok=True)
+            except OSError:
+                continue  # keep the record so a later export can retry
+            if state.exported or state.exported_file or state.exported_mask_file:
+                state.exported, state.exported_file, state.exported_mask_file = False, None, None
+                changed = True
+        if changed:
+            save_manifest(ws.out_dir, ws.states)
+
+
+def _captions_out_of_sync(job: _ExportJob) -> int:
+    """Exported pictures whose .txt is missing, outdated, or left over from another caption."""
+    with session.lock:
+        exported = [
+            (s.exported_file, s.caption.strip())
+            for s in job.ws.states.values()
+            if s.exported_file and not s.excluded
+        ]
+    count = 0
+    for file, caption in exported:
+        picture = job.ws.out_dir / file
+        if not picture.is_file():
+            continue
+        sidecar = picture.with_suffix(".txt")
+        found = sidecar.read_text(encoding="utf-8", errors="replace") if sidecar.is_file() else ""
+        count += found.strip() != caption
+    return count
+
+
 def _excluded_exports_left(job: _ExportJob) -> int:
     """Excluded images' earlier exports are kept on purpose; count them so the user can be told."""
     with session.lock:
@@ -1388,6 +1480,7 @@ def export_single(
         "output_image": str(out_img) if out_img else None,
         "output_caption": str(out_cap) if out_cap else None,
         "output_mask": str(out_mask) if out_mask else None,
+        "captions_out_of_sync": _captions_out_of_sync(job),
         "width": size[0] if size else None,
         "height": size[1] if size else None,
     }
@@ -1415,6 +1508,7 @@ def export_all(req: BatchExportRequest | None = None) -> dict[str, Any]:
         "mask_suffix": job.mask_suffix,
         "skipped_excluded": job.skipped_excluded,
         "excluded_exports_left": _excluded_exports_left(job),
+        "captions_out_of_sync": _captions_out_of_sync(job),
         "errors": errors,
         "output_dir": str(job.ws.out_dir),
         "export_dir": str(export_dir(job.ws.out_dir)),
@@ -1496,6 +1590,7 @@ async def export_all_ws(websocket: WebSocket) -> None:
                     "masks_exported": masks_exported,
                     "skipped_excluded": job.skipped_excluded,
                     "excluded_exports_left": await anyio.to_thread.run_sync(_excluded_exports_left, job),
+                    "captions_out_of_sync": await anyio.to_thread.run_sync(_captions_out_of_sync, job),
                     "cancelled": cancel_event.is_set(),
                     "errors": errors,
                     "output_dir": str(job.ws.out_dir),
@@ -2058,8 +2153,6 @@ def bulk_transform(req: BulkTransformRequest) -> dict[str, Any]:
                 state.upscale_preset = req.upscale_preset
             if req.upscale_model_path is not None:
                 state.upscale_model_path = req.upscale_model_path
-            if req.output_format is not None:
-                state.output_format = req.output_format
 
         state.exported = False
         session.states[rel] = state

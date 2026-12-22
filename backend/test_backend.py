@@ -4,6 +4,7 @@ import base64
 import io
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -2375,7 +2376,7 @@ def test_reexport_replaces_the_previous_files(tmp_path: Path, monkeypatch):
     # Dropping the first image shifts every number; each file must still belong to the right image
     client.patch("/api/caption/a.png", json={"excluded": True})
     client.patch("/api/caption/c.png", json={"caption": ""})
-    client.post("/api/transforms/bulk", json={"output_format": "webp"})
+    _set_format("webp")
     res = client.post("/api/export-all", json=numbered).json()
     # Numbers are positional: b.png takes 01 and displaces excluded a.png's earlier export
     assert _exported_names(src_dir) == {"01.webp", "01.txt", "02.webp"}
@@ -2470,8 +2471,7 @@ def test_same_stem_different_formats_keep_their_sidecars(tmp_path: Path, monkeyp
     src = _open_dataset(tmp_path, monkeypatch, {"a.jpg": RED, "a.png": BLUE})
     _caption("a.jpg", caption="red")
     _put_mask("a.jpg", 100)
-    _set_state("a.png", output_format="jpg")
-    expected = {"a.png": RED, "a.txt": "red", "a_mask.png": 100, "a_png.jpg": BLUE}
+    expected = {"a.png": RED, "a.txt": "red", "a_mask.png": 100, "a_png.png": BLUE}
     for _ in range(2):
         _export_all()
         assert _exported(src) == expected
@@ -2634,3 +2634,88 @@ def test_accept_lan_allows_local_network_devices_only(tmp_path: Path, monkeypatc
     for address, allowed in (("192.168.1.50", False), ("127.0.0.1", True)):
         peer = TestClient(main.app, base_url="http://127.0.0.1:8000", client=(address, 5000))
         assert (peer.post("/mcp", json={}).status_code != 403) is allowed
+
+
+def _set_format(fmt: str) -> None:
+    assert client.put("/api/project/preferences", json={"export_format": fmt}).status_code == 200
+
+
+def test_project_format_applies_to_every_export(tmp_path: Path, monkeypatch):
+    src = _open_dataset(tmp_path, monkeypatch, {"a.png": RED, "b.png": BLUE})
+    _export_all()
+    _set_format("jpg")
+    _export_all()
+    assert _exported_names(src) == {"a.jpg", "b.jpg"}
+    assert client.post("/api/export/a.png").json()["output_image"].endswith("a.jpg")
+    # Saved with the project, not the image
+    assert client.post("/api/workspace/rescan").json()["export_format"] == "jpg"
+
+
+@pytest.mark.parametrize("mode", ["all", "images"])
+def test_export_all_removes_excluded_images_exports(tmp_path: Path, monkeypatch, mode: str):
+    src = _open_dataset(tmp_path, monkeypatch, {"a.png": RED, "b.png": BLUE})
+    _caption("a.png", caption="red")
+    _put_mask("a.png", 100)
+    _export_all()
+    (src / "output" / "export" / "notes.txt").write_text("mine", encoding="utf-8")
+    _caption("a.png", excluded=True)
+
+    # Partial exports don't clean up
+    assert _export_all(names=["b.png"])["excluded_exports_left"] == 1
+    assert "a.png" in _exported_names(src)
+
+    assert _export_all(mode=mode)["excluded_exports_left"] == 0
+    assert _exported(src) == {"b.png": BLUE, "notes.txt": "mine"}
+
+
+def test_excluded_cleanup_keeps_an_included_images_caption(tmp_path: Path, monkeypatch):
+    src = _open_dataset(tmp_path, monkeypatch, {"a.png": RED, "b.png": BLUE})
+    _caption("a.png", caption="red")
+    _caption("b.png", caption="blue")
+    _export_all(auto_rename=True)
+    _caption("a.png", excluded=True)
+    _export_all(auto_rename=True, mode="tags")
+    _export_all(auto_rename=True, mode="images")
+    assert _exported(src) == {"01.png": BLUE, "01.txt": "blue"}
+
+
+def test_locked_excluded_export_does_not_abort_export_all(tmp_path: Path, monkeypatch):
+    import main
+
+    src = _open_dataset(tmp_path, monkeypatch, {"a.png": RED, "b.png": BLUE, "c.png": GREEN})
+    _export_all()
+    _caption("a.png", excluded=True)
+    _caption("b.png", excluded=True)
+    real_unlink = Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self.name == "a.png":
+            raise PermissionError("in use")
+        real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    assert _export_all()["excluded_exports_left"] == 1
+    assert _exported_names(src) == {"a.png", "c.png"}
+    saved = main.load_manifest(src / "output")
+    assert saved["a.png"].exported_file and saved["b.png"].exported_file is None
+
+
+def test_excluded_cleanup_removes_tags_only_captions(tmp_path: Path, monkeypatch):
+    src = _open_dataset(tmp_path, monkeypatch, {"a.png": RED, "b.png": BLUE})
+    _caption("a.png", caption="red")
+    _caption("b.png", caption="blue")
+    _export_all(mode="tags")
+    (src / "output" / "export" / "b.txt").write_text("mine", encoding="utf-8")
+    _caption("a.png", excluded=True)
+    _caption("b.png", excluded=True)
+    _export_all(mode="images")
+    assert {p.name for p in (src / "output" / "export").iterdir()} == {"b.txt"}
+
+
+def test_export_reports_captions_out_of_sync(tmp_path: Path, monkeypatch):
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED, "b.png": BLUE})
+    _caption("a.png", caption="red")
+    assert _export_all()["captions_out_of_sync"] == 0
+    _caption("a.png", caption="changed")
+    assert _export_all(mode="images")["captions_out_of_sync"] == 1
+    assert _export_all()["captions_out_of_sync"] == 0

@@ -52,6 +52,8 @@ interface GalleryLandingProps {
   exportAutoRename: boolean;
   exportPrefix: string;
   exportMaskSuffix: string;
+  exportFormat: 'png' | 'jpg' | 'webp';
+  onExportFormatChange: (format: 'png' | 'jpg' | 'webp') => void;
   onExportRenameChange: (autoRename: boolean, prefix: string) => void;
   onExportMaskSuffixChange: (suffix: string) => void;
   onCreateOrOpenProject: (workspaceDir: string, outputDir?: string, projectName?: string) => void;
@@ -96,6 +98,8 @@ export function GalleryLanding({
   exportAutoRename,
   exportPrefix,
   exportMaskSuffix,
+  exportFormat,
+  onExportFormatChange,
   onExportRenameChange,
   onExportMaskSuffixChange,
   onCreateOrOpenProject,
@@ -197,6 +201,21 @@ export function GalleryLanding({
       excluded,
     };
   }, [folderScoped]);
+
+  // Images in one folder that would export under one name, e.g. a.jpg and a.png
+  const nameClashes = useMemo(() => {
+    const groups = new Map<string, string[]>();
+    for (const img of images) {
+      if (img.state.excluded) continue;
+      const dir = img.name.slice(0, img.name.lastIndexOf('/') + 1);
+      // Same cleanup as sanitize_export_stem in backend/image_ops.py
+      const custom = img.state.export_stem?.replace(/[\\/:*?"<>|]+/g, '_').replace(/^[. \t\r\n]+|[. \t\r\n]+$/g, '');
+      const stem = custom || img.name.slice(dir.length).replace(/\.[^.]*$/, '');
+      const key = (dir + stem).toLowerCase();
+      groups.set(key, [...(groups.get(key) ?? []), img.name]);
+    }
+    return [...groups.values()].filter((names) => names.length > 1);
+  }, [images]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -618,6 +637,21 @@ export function GalleryLanding({
           </div>
           <label
             className="flex items-center gap-1.5 bg-zinc-900 border border-zinc-800 rounded-md px-2 py-1 text-[11px] text-zinc-400"
+            title="Image format for every export in this project"
+          >
+            <span className="shrink-0">Format</span>
+            <select
+              value={exportFormat}
+              onChange={(e) => onExportFormatChange(e.target.value as 'png' | 'jpg' | 'webp')}
+              className="bg-zinc-950 border border-zinc-800 rounded px-1 py-0.5 text-[11px] text-zinc-200 uppercase"
+            >
+              <option value="png">PNG</option>
+              <option value="jpg">JPG</option>
+              <option value="webp">WEBP</option>
+            </select>
+          </label>
+          <label
+            className="flex items-center gap-1.5 bg-zinc-900 border border-zinc-800 rounded-md px-2 py-1 text-[11px] text-zinc-400"
             title="Filename suffix for exported training masks (e.g. 001_mask.png)"
           >
             <span className="shrink-0">Mask suffix</span>
@@ -667,6 +701,20 @@ export function GalleryLanding({
           </div>
         </div>
       </div>
+
+      {nameClashes.length > 0 && (
+        <div role="alert" className="px-5 py-2 bg-amber-950/50 border-b border-amber-800/60 text-xs text-amber-200">
+          <strong>Images share an export name:</strong>{' '}
+          {nameClashes
+            .slice(0, 3)
+            .map((names) => names.join(' + '))
+            .join('; ')}
+          {nameClashes.length > 3 && ` and ${nameClashes.length - 3} more`}. Extra copies export with their
+          extension added (e.g. a_png). To fix, exclude or delete one, or rename it under its thumbnail (the source
+          file is not changed).
+          {exportAutoRename && ' Auto-number avoids this for batch exports, but not single-image export.'}
+        </div>
+      )}
 
       {orphanCount > 0 && (
         <div className="px-5 py-2 bg-amber-950/50 border-b border-amber-800/60 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
@@ -762,7 +810,7 @@ export function GalleryLanding({
                     <InlineExportName
                       sourceName={img.name}
                       exportStem={img.state.export_stem}
-                      outputFormat={img.state.output_format}
+                      outputFormat={exportFormat}
                       excluded={isExcluded}
                       onCommit={(nextStem) => onRenameImage(img.name, nextStem)}
                     />

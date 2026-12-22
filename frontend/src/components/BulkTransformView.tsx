@@ -60,7 +60,6 @@ export function BulkTransformView({
   const [upscaler, setUpscaler] = useState<UpscalerMode>('lanczos');
   const [upscalePreset, setUpscalePreset] = useState<UpscalePreset>('4x-ultrasharp');
   const [upscalePath, setUpscalePath] = useState('');
-  const [outputFormat, setOutputFormat] = useState<'png' | 'jpg' | 'webp'>('png');
 
   const folderOf = (name: string) =>
     name.includes('/') ? name.slice(0, name.lastIndexOf('/')) : '(root)';
@@ -502,18 +501,6 @@ export function BulkTransformView({
                 <option value={8}>8 px</option>
               </select>
             </label>
-            <label className="space-y-1">
-              <span className="text-[11px] text-zinc-400">Format</span>
-              <select
-                value={outputFormat}
-                onChange={(e) => setOutputFormat(e.target.value as 'png' | 'jpg' | 'webp')}
-                className="w-full bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-zinc-200 uppercase"
-              >
-                <option value="png">PNG</option>
-                <option value="jpg">JPG</option>
-                <option value="webp">WEBP</option>
-              </select>
-            </label>
           </div>
 
           <label className="block space-y-1">
@@ -562,12 +549,11 @@ export function BulkTransformView({
                 upscaler,
                 upscale_preset: upscalePreset,
                 upscale_model_path: upscalePath,
-                output_format: outputFormat,
               })
             }
             className="w-full py-2 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-semibold"
           >
-            Apply Scale, Upscaler & Format
+            Apply Scale & Upscaler
           </button>
         </section>
 

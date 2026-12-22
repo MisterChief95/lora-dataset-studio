@@ -85,6 +85,7 @@ export const api = {
     export_auto_rename?: boolean;
     export_prefix?: string;
     export_mask_suffix?: string;
+    export_format?: 'png' | 'jpg' | 'webp';
   }) =>
     request<{
       caption_config: Partial<CaptionRequest>;
@@ -156,6 +157,7 @@ export const api = {
       output_image: string | null;
       output_caption: string | null;
       output_mask: string | null;
+      captions_out_of_sync?: number;
       width: number | null;
       height: number | null;
     }>(`/api/export/${encodeRelPath(name)}?mode=${encodeURIComponent(mode)}`, { method: 'POST' }),

@@ -362,7 +362,7 @@ export function SettingsView({
             </label>
 
             <label className="space-y-1">
-              <span className="text-zinc-400">Output Format</span>
+              <span className="text-zinc-400">Export Format (new projects)</span>
               <select
                 value={draft.default_output_format}
                 onChange={(e) =>
