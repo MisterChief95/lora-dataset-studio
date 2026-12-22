@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
+  Contrast,
   Cpu,
   Crop,
   FolderOpen,
@@ -31,6 +32,7 @@ import { GalleryLanding } from './components/GalleryLanding';
 import { GallerySidebar } from './components/GallerySidebar';
 import { InlineExportName } from './components/InlineExportName';
 import { InpaintPanel } from './components/InpaintPanel';
+import { MaskPanel } from './components/MaskPanel';
 import { SettingsView } from './components/SettingsView';
 import { TransformPanel } from './components/TransformPanel';
 import {
@@ -75,6 +77,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   default_round_to: 64,
   default_output_format: 'png',
   default_upscaler: 'lanczos',
+  default_mask_suffix: '_mask',
   ui_font_scale: 100,
   thumbnail_fit: 'cover',
 };
@@ -95,6 +98,7 @@ export default function App() {
   const [thumbSize, setThumbSize] = useState(190);
   const [exportAutoRename, setExportAutoRename] = useState(false);
   const [exportPrefix, setExportPrefix] = useState('');
+  const [exportMaskSuffix, setExportMaskSuffix] = useState('_mask');
 
   // Editor state
   const [rightTab, setRightTab] = useState<RightTab>('transform');
@@ -113,6 +117,27 @@ export default function App() {
   const [inpaintRadius, setInpaintRadius] = useState(5);
   const [inpaintPrompt, setInpaintPrompt] = useState('');
   const [inpainting, setInpainting] = useState(false);
+
+  // Training mask state
+  const [maskCacheKeys, setMaskCacheKeys] = useState<Record<string, number>>({});
+  const [trainBrushSize, setTrainBrushSize] = useState(64);
+  const [trainBrushWeight, setTrainBrushWeight] = useState(0); // 0 = exclude/black
+  const [trainBrushSoftness, setTrainBrushSoftness] = useState(15);
+  const [trainMaskOpacity, setTrainMaskOpacity] = useState(0.6);
+  const [trainMaskRawPreview, setTrainMaskRawPreview] = useState(false);
+  const [trainMaskCanUndo, setTrainMaskCanUndo] = useState(false);
+  const [trainMaskCanRedo, setTrainMaskCanRedo] = useState(false);
+  const [savingMask, setSavingMask] = useState(false);
+  const [maskBusy, setMaskBusy] = useState(false);
+  const [maskLoading, setMaskLoading] = useState(false);
+  const [maskSyncingImage, setMaskSyncingImage] = useState<string | null>(null);
+  const maskOpSeqRef = useRef<Record<string, number>>({}); // per image
+  const pendingStateSavesRef = useRef<
+    Record<string, { timer: number; reload: boolean; resolve: () => void }>
+  >({});
+  const maskSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const stateSavePromiseRef = useRef<Promise<void>>(Promise.resolve());
+  const maskSyncSeqRef = useRef(0);
 
   // Caption state
   const [captionCfg, setCaptionCfg] = useState<CaptionRequest>(DEFAULT_CAPTION_CFG);
@@ -133,7 +158,6 @@ export default function App() {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const saveTimerRef = useRef<number | null>(null);
   const prefsTimerRef = useRef<number | null>(null);
 
   const persistProjectPrefsDebounced = useCallback(
@@ -142,6 +166,7 @@ export default function App() {
       nextThumbSize: number,
       nextAutoRename: boolean,
       nextPrefix: string,
+      nextMaskSuffix: string,
     ) => {
       if (!workspaceDir) return;
       if (prefsTimerRef.current) window.clearTimeout(prefsTimerRef.current);
@@ -152,6 +177,7 @@ export default function App() {
             thumb_size: nextThumbSize,
             export_auto_rename: nextAutoRename,
             export_prefix: nextPrefix,
+            export_mask_suffix: nextMaskSuffix,
           })
           .catch(() => {});
       }, 300);
@@ -163,28 +189,36 @@ export default function App() {
     (patch: Partial<CaptionRequest>) => {
       setCaptionCfg((prev) => {
         const next = { ...prev, ...patch };
-        persistProjectPrefsDebounced(next, thumbSize, exportAutoRename, exportPrefix);
+        persistProjectPrefsDebounced(next, thumbSize, exportAutoRename, exportPrefix, exportMaskSuffix);
         return next;
       });
     },
-    [persistProjectPrefsDebounced, thumbSize, exportAutoRename, exportPrefix],
+    [persistProjectPrefsDebounced, thumbSize, exportAutoRename, exportPrefix, exportMaskSuffix],
   );
 
   const updateThumbSize = useCallback(
     (nextSize: number) => {
       setThumbSize(nextSize);
-      persistProjectPrefsDebounced(captionCfg, nextSize, exportAutoRename, exportPrefix);
+      persistProjectPrefsDebounced(captionCfg, nextSize, exportAutoRename, exportPrefix, exportMaskSuffix);
     },
-    [persistProjectPrefsDebounced, captionCfg, exportAutoRename, exportPrefix],
+    [persistProjectPrefsDebounced, captionCfg, exportAutoRename, exportPrefix, exportMaskSuffix],
   );
 
   const updateExportRename = useCallback(
     (nextAuto: boolean, nextPrefix: string) => {
       setExportAutoRename(nextAuto);
       setExportPrefix(nextPrefix);
-      persistProjectPrefsDebounced(captionCfg, thumbSize, nextAuto, nextPrefix);
+      persistProjectPrefsDebounced(captionCfg, thumbSize, nextAuto, nextPrefix, exportMaskSuffix);
     },
-    [persistProjectPrefsDebounced, captionCfg, thumbSize],
+    [persistProjectPrefsDebounced, captionCfg, thumbSize, exportMaskSuffix],
+  );
+
+  const updateExportMaskSuffix = useCallback(
+    (nextSuffix: string) => {
+      setExportMaskSuffix(nextSuffix);
+      persistProjectPrefsDebounced(captionCfg, thumbSize, exportAutoRename, exportPrefix, nextSuffix);
+    },
+    [persistProjectPrefsDebounced, captionCfg, thumbSize, exportAutoRename, exportPrefix],
   );
 
   const refreshHealth = useCallback(async () => {
@@ -253,8 +287,16 @@ export default function App() {
   const selectTab = (tab: RightTab) => {
     setRightTab(tab);
     if (tab === 'inpaint') setTool('mask');
+    else if (tab === 'mask') setTool('train-mask');
     else if (tab === 'transform') setTool('crop');
-    else if (tool === 'mask' || tool === 'eyedropper' || tool === 'bg-adjust') setTool('pan');
+    else if (
+      tool === 'mask' ||
+      tool === 'train-mask' ||
+      tool === 'eyedropper' ||
+      tool === 'bg-adjust'
+    ) {
+      setTool('pan');
+    }
   };
 
   const refreshBackgrounds = useCallback(async () => {
@@ -279,6 +321,8 @@ export default function App() {
     if (typeof data.thumb_size === 'number') setThumbSize(data.thumb_size);
     setExportAutoRename(Boolean(data.export_auto_rename));
     setExportPrefix(data.export_prefix ?? '');
+    setExportMaskSuffix(data.export_mask_suffix ?? '_mask');
+    setMaskCacheKeys({});
     setView('gallery');
     setUndoStack({});
     setStrokes([]);
@@ -342,6 +386,11 @@ export default function App() {
       const data = await api.rescanWorkspace();
       setOrphanCount(data.orphan_count ?? 0);
       setImages(data.images);
+      setMaskCacheKeys((prev) => {
+        const next: Record<string, number> = {};
+        for (const img of data.images) next[img.name] = (prev[img.name] ?? 0) + 1;
+        return next;
+      });
       if (selectedName && !data.images.some((i) => i.name === selectedName)) {
         setSelectedName(data.images[0]?.name ?? null);
       }
@@ -368,18 +417,73 @@ export default function App() {
   };
 
   const persistStateDebounced = useCallback(
-    (name: string, nextState: ImageEditState, refreshThumb = false) => {
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = window.setTimeout(() => {
-        api
-          .saveState(name, nextState)
-          .then(() => {
-            if (refreshThumb) {
-              setCacheKeys((k) => ({ ...k, [name]: (k[name] ?? 0) + 1 }));
-            }
-          })
-          .catch((err) => showError(err));
-      }, 250);
+    (
+      name: string,
+      nextState: ImageEditState,
+      refreshThumb = false,
+      reloadMaskAfterSave = false,
+      immediate = false,
+    ) => {
+      // A newer save for the same image replaces the pending one: settle its promise (mask saves
+      // wait on it) and carry over its pending mask reload. Other images' saves still run.
+      const superseded = pendingStateSavesRef.current[name];
+      if (superseded) {
+        window.clearTimeout(superseded.timer);
+        delete pendingStateSavesRef.current[name];
+        superseded.resolve();
+        reloadMaskAfterSave ||= superseded.reload;
+      }
+
+      let syncSeq = 0;
+      let preFlush: Promise<void> = Promise.resolve();
+      if (reloadMaskAfterSave) {
+        syncSeq = ++maskSyncSeqRef.current;
+        setMaskSyncingImage(name);
+        // Synchronously trigger flush BEFORE updating stateSavePromiseRef so flush commits
+        // under the previous orientation without deadlocking on the new stateSavePromiseRef.
+        // Read the queue right after the flush (which appends synchronously), so later commits
+        // that wait on this state save are not part of what it awaits.
+        const flushed = canvasRef.current?.flushTrainingMask();
+        const queued = maskSaveQueueRef.current;
+        preFlush = (async () => {
+          await flushed;
+          await queued;
+        })();
+      }
+
+      const runSave = async () => {
+        if (reloadMaskAfterSave) {
+          await preFlush;
+        }
+        try {
+          await api.saveState(name, nextState);
+          if (refreshThumb) {
+            setCacheKeys((k) => ({ ...k, [name]: (k[name] ?? 0) + 1 }));
+          }
+          if (reloadMaskAfterSave && maskSyncSeqRef.current === syncSeq) {
+            setMaskCacheKeys((k) => ({ ...k, [name]: (k[name] ?? 0) + 1 }));
+          }
+        } catch (err) {
+          showError(err);
+        } finally {
+          if (reloadMaskAfterSave && maskSyncSeqRef.current === syncSeq) {
+            setMaskSyncingImage((cur) => (cur === name ? null : cur));
+          }
+        }
+      };
+
+      const schedule = new Promise<void>((resolve) => {
+        if (immediate) {
+          void runSave().finally(resolve);
+        } else {
+          const timer = window.setTimeout(() => {
+            delete pendingStateSavesRef.current[name];
+            void runSave().finally(resolve);
+          }, 250);
+          pendingStateSavesRef.current[name] = { timer, reload: reloadMaskAfterSave, resolve };
+        }
+      });
+      stateSavePromiseRef.current = schedule;
     },
     [],
   );
@@ -398,6 +502,13 @@ export default function App() {
         'flip_v' in patch ||
         'chroma_key' in patch ||
         'color_adjust' in patch;
+      const discreteOrientChanged =
+        ('rotate90' in patch && patch.rotate90 !== prev.rotate90) ||
+        ('flip_h' in patch && patch.flip_h !== prev.flip_h) ||
+        ('flip_v' in patch && patch.flip_v !== prev.flip_v);
+      const straightenChanged =
+        'straighten' in patch && patch.straighten !== prev.straighten;
+      const orientationChanged = discreteOrientChanged || straightenChanged;
 
       if (pushUndo) {
         setUndoStack((u) => ({
@@ -409,7 +520,13 @@ export default function App() {
       setImages((list) =>
         list.map((item) => (item.name === name ? { ...item, state: next } : item)),
       );
-      persistStateDebounced(name, next, visualChanged);
+      persistStateDebounced(
+        name,
+        next,
+        visualChanged,
+        orientationChanged,
+        discreteOrientChanged,
+      );
     },
     [selectedImage, persistStateDebounced],
   );
@@ -419,12 +536,29 @@ export default function App() {
     const name = selectedImage.name;
     const history = undoStack[name] ?? [];
     if (history.length === 0) return;
-    const previous = history[history.length - 1];
+    const prevSnapshot = history[history.length - 1];
+    // Preserve live mask pointers so transform Undo never drops a painted mask
+    const restored: ImageEditState = {
+      ...prevSnapshot,
+      mask_file: selectedImage.state.mask_file ?? null,
+      exported_mask_file: selectedImage.state.exported_mask_file ?? null,
+    };
+    const orientChanged =
+      restored.rotate90 !== selectedImage.state.rotate90 ||
+      restored.flip_h !== selectedImage.state.flip_h ||
+      restored.flip_v !== selectedImage.state.flip_v ||
+      restored.straighten !== selectedImage.state.straighten;
     setUndoStack((u) => ({ ...u, [name]: history.slice(0, -1) }));
     setImages((list) =>
-      list.map((item) => (item.name === name ? { ...item, state: previous } : item)),
+      list.map((item) => (item.name === name ? { ...item, state: restored } : item)),
     );
-    persistStateDebounced(name, previous, true);
+    persistStateDebounced(
+      name,
+      restored,
+      true,
+      orientChanged,
+      orientChanged,
+    );
   };
 
   const handleResetEdits = () => {
@@ -434,6 +568,9 @@ export default function App() {
       ...DEFAULT_EDIT_STATE,
       caption: selectedImage.state.caption,
       inpainted_file: selectedImage.state.inpainted_file,
+      mask_file: selectedImage.state.mask_file ?? null,
+      mask_feather: selectedImage.state.mask_feather ?? 0,
+      exported_mask_file: selectedImage.state.exported_mask_file ?? null,
     });
     showStatus(`Reset transform edits for ${selectedImage.name}`);
   };
@@ -565,10 +702,16 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [navigate, view, tool, bgImageActive, selectedImage, handleBgTransformChange]);
 
+  const awaitPendingMaskSaves = useCallback(async () => {
+    await canvasRef.current?.flushTrainingMask();
+    await maskSaveQueueRef.current;
+  }, []);
+
   const handleExportSingle = async () => {
     if (!selectedImage) return;
     setExporting(true);
     try {
+      await awaitPendingMaskSaves();
       await api.saveState(selectedImage.name, selectedImage.state);
       const res = await api.exportSingle(selectedImage.name);
       setImages((list) =>
@@ -578,7 +721,8 @@ export default function App() {
             : item,
         ),
       );
-      showStatus(`Exported ${res.name} (${res.width}×${res.height}) → ${res.output_image}`);
+      const maskNote = res.output_mask ? ' + mask' : '';
+      showStatus(`Exported ${res.name} (${res.width}×${res.height}${maskNote}) → ${res.output_image}`);
     } catch (err) {
       showError(err);
     } finally {
@@ -597,11 +741,26 @@ export default function App() {
 
   const handleExportAll = async (mode: ExportMode = 'all') => {
     if (images.length === 0) return;
+    await awaitPendingMaskSaves();
     if (selectedImage) {
       await api.saveState(selectedImage.name, selectedImage.state).catch(() => {});
     }
-    const modeLabel = mode === 'tags' ? 'Exporting tags' : mode === 'images' ? 'Exporting images' : 'Exporting all';
-    const unitLabel = mode === 'tags' ? 'tags' : mode === 'images' ? 'images' : 'images + tags';
+    const modeLabel =
+      mode === 'tags'
+        ? 'Exporting tags'
+        : mode === 'masks'
+          ? 'Exporting masks'
+          : mode === 'images'
+            ? 'Exporting images'
+            : 'Exporting all';
+    const unitLabel =
+      mode === 'tags'
+        ? 'tags'
+        : mode === 'masks'
+          ? 'masks'
+          : mode === 'images'
+            ? 'images'
+            : 'images + tags';
     return new Promise<void>((resolve) => {
       setExporting(true);
       setErrorMsg(null);
@@ -632,6 +791,7 @@ export default function App() {
             auto_rename: exportAutoRename,
             rename_prefix: exportPrefix,
             mode,
+            mask_suffix: exportMaskSuffix || '_mask',
           }),
         );
       };
@@ -655,7 +815,7 @@ export default function App() {
               current: msg.name ?? '',
               cancelling: prev?.cancelling ?? false,
             }));
-            if (mode !== 'tags' && !msg.error && msg.name) {
+            if ((mode === 'all' || mode === 'images') && !msg.error && msg.name) {
               setImages((list) =>
                 list.map((item) =>
                   item.name === msg.name
@@ -669,10 +829,16 @@ export default function App() {
               msg.skipped_excluded && msg.skipped_excluded > 0
                 ? `, skipped ${msg.skipped_excluded} excluded`
                 : '';
+            const maskNote =
+              mode !== 'masks' && msg.masks_exported && msg.masks_exported > 0
+                ? ` (${msg.masks_exported} masks)`
+                : '';
             const errCount = Array.isArray(msg.errors) ? msg.errors.length : 0;
             const errNote = errCount > 0 ? ` (${errCount} errors)` : '';
             const prefix = msg.cancelled ? 'Cancelled — exported' : 'Batch exported';
-            showStatus(`${prefix} ${msg.exported_count} ${unitLabel}${skipNote} → ${msg.output_dir}${errNote}`);
+            showStatus(
+              `${prefix} ${msg.exported_count} ${unitLabel}${maskNote}${skipNote} → ${msg.output_dir}${errNote}`,
+            );
             finish();
           } else if (msg.type === 'error') {
             showError(msg.detail || 'Batch export failed');
@@ -737,6 +903,89 @@ export default function App() {
       showError(err);
     } finally {
       setInpainting(false);
+    }
+  };
+
+  const handleTrainingMaskCommit = useCallback(
+    (targetName: string, maskPngDataUrl: string): Promise<void> => {
+      const seq = maskOpSeqRef.current[targetName] ?? 0;
+      const cancelled = () => (maskOpSeqRef.current[targetName] ?? 0) !== seq;
+      const pendingStateSave = stateSavePromiseRef.current;
+      const run = maskSaveQueueRef.current.then(async () => {
+        if (cancelled()) return;
+        await pendingStateSave;
+        if (cancelled()) return;
+        setSavingMask(true);
+        try {
+          const res = await api.saveTrainingMask(targetName, maskPngDataUrl, 'post_orientation');
+          if (cancelled()) return;
+          setImages((list) =>
+            list.map((item) =>
+              item.name === targetName
+                ? {
+                    ...item,
+                    state: {
+                      ...item.state,
+                      mask_file: res.state.mask_file,
+                      exported: false,
+                    },
+                  }
+                : item,
+            ),
+          );
+        } catch (err) {
+          showError(err);
+        } finally {
+          setSavingMask(false);
+        }
+      });
+      maskSaveQueueRef.current = run.catch(() => {});
+      return run;
+    },
+    [],
+  );
+
+  const handleGenerateMaskFromChromaKey = async () => {
+    if (!selectedImage) return;
+    const targetName = selectedImage.name;
+    const currentState = selectedImage.state;
+    maskOpSeqRef.current[targetName] = (maskOpSeqRef.current[targetName] ?? 0) + 1;
+    canvasRef.current?.cancelPendingTrainingMaskSave();
+    setMaskBusy(true);
+    try {
+      await maskSaveQueueRef.current;
+      await api.saveState(targetName, currentState);
+      const res = await api.createMaskFromChromaKey(targetName);
+      setImages((list) =>
+        list.map((item) => (item.name === targetName ? { ...item, state: res.state } : item)),
+      );
+      setMaskCacheKeys((k) => ({ ...k, [targetName]: (k[targetName] ?? 0) + 1 }));
+      showStatus(`Generated training mask from chroma key for ${targetName}`);
+    } catch (err) {
+      showError(err);
+    } finally {
+      setMaskBusy(false);
+    }
+  };
+
+  const handleDeleteTrainingMask = async () => {
+    if (!selectedImage) return;
+    const targetName = selectedImage.name;
+    maskOpSeqRef.current[targetName] = (maskOpSeqRef.current[targetName] ?? 0) + 1;
+    canvasRef.current?.cancelPendingTrainingMaskSave();
+    setMaskBusy(true);
+    try {
+      await maskSaveQueueRef.current;
+      const res = await api.deleteTrainingMask(targetName);
+      setImages((list) =>
+        list.map((item) => (item.name === targetName ? { ...item, state: res.state } : item)),
+      );
+      setMaskCacheKeys((k) => ({ ...k, [targetName]: (k[targetName] ?? 0) + 1 }));
+      showStatus(`Deleted training mask for ${targetName}`);
+    } catch (err) {
+      showError(err);
+    } finally {
+      setMaskBusy(false);
     }
   };
 
@@ -1150,7 +1399,9 @@ export default function App() {
           onExportAll={handleExportAll}
           exportAutoRename={exportAutoRename}
           exportPrefix={exportPrefix}
+          exportMaskSuffix={exportMaskSuffix}
           onExportRenameChange={updateExportRename}
+          onExportMaskSuffixChange={updateExportMaskSuffix}
           onCreateOrOpenProject={openProjectFolder}
           onOpenRecentProject={(p) => openProjectFolder(p.workspace_dir, p.output_dir, p.name)}
           onOpenProjectFile={handleOpenProjectFile}
@@ -1214,7 +1465,7 @@ export default function App() {
               <button
                 onClick={() => {
                   setTool('crop');
-                  if (rightTab === 'inpaint') setRightTab('transform');
+                  if (rightTab === 'inpaint' || rightTab === 'mask') setRightTab('transform');
                 }}
                 className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium ${
                   tool === 'crop'
@@ -1246,7 +1497,21 @@ export default function App() {
                     : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800'
                 }`}
               >
-                <Paintbrush className="w-3.5 h-3.5" /> Mask Brush
+                <Paintbrush className="w-3.5 h-3.5" /> Inpaint
+              </button>
+              <button
+                onClick={() => {
+                  setTool('train-mask');
+                  setRightTab('mask');
+                }}
+                title="Paint grayscale training mask for masked loss training"
+                className={`flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium ${
+                  tool === 'train-mask'
+                    ? 'bg-rose-600 text-white'
+                    : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800'
+                }`}
+              >
+                <Contrast className="w-3.5 h-3.5" /> Train Mask
               </button>
               {bgImageActive && (
                 <button
@@ -1287,6 +1552,16 @@ export default function App() {
                     compact
                     onCommit={(nextStem) => updateSelectedState({ export_stem: nextStem })}
                   />
+                  {selectedImage.state.mask_file && (
+                    <button
+                      type="button"
+                      onClick={() => selectTab('mask')}
+                      title="This image has a training mask (click to edit)"
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 text-[10px] font-sans font-medium shrink-0 hover:bg-rose-500/25"
+                    >
+                      <Contrast className="w-2.5 h-2.5" /> Masked
+                    </button>
+                  )}
                 </div>
                 <button
                   onClick={() => navigate(1)}
@@ -1327,6 +1602,32 @@ export default function App() {
               eraser={eraser}
               strokes={strokes}
               onStrokesChange={setStrokes}
+              showTrainingMask={rightTab === 'mask' || tool === 'train-mask'}
+              trainingMaskUrl={
+                selectedImage.state.mask_file
+                  ? api.trainingMaskUrl(
+                      selectedImage.name,
+                      maskCacheKeys[selectedImage.name] ?? 0,
+                      true,
+                      false,
+                      `${selectedImage.state.rotate90}_${selectedImage.state.flip_h ? 1 : 0}_${selectedImage.state.flip_v ? 1 : 0}_${selectedImage.state.straighten}`,
+                    )
+                  : null
+              }
+              trainingMaskVersion={maskCacheKeys[selectedImage.name] ?? 0}
+              trainingMaskSyncing={maskSyncingImage === selectedImage.name}
+              trainBrushSize={trainBrushSize}
+              onTrainBrushSizeChange={setTrainBrushSize}
+              trainBrushWeight={trainBrushWeight}
+              trainBrushSoftness={trainBrushSoftness}
+              trainMaskOpacity={trainMaskOpacity}
+              trainMaskRawPreview={trainMaskRawPreview}
+              onTrainingMaskCommit={handleTrainingMaskCommit}
+              onTrainingMaskHistoryChange={(u, r) => {
+                setTrainMaskCanUndo(u);
+                setTrainMaskCanRedo(r);
+              }}
+              onTrainingMaskLoadingChange={setMaskLoading}
               onCropChange={(crop) => updateSelectedState({ crop })}
               onPickColor={handlePickColor}
               onBgTransformChange={handleBgTransformChange}
@@ -1348,21 +1649,24 @@ export default function App() {
 
         {/* Right Inspector */}
         <aside className="w-80 shrink-0 border-l border-zinc-800 bg-zinc-900/70 flex flex-col h-full">
-          <div className="grid grid-cols-4 border-b border-zinc-800 shrink-0">
+          <div className="grid grid-cols-5 border-b border-zinc-800 shrink-0">
             {(
               [
                 { id: 'transform', label: 'Transform', icon: SlidersHorizontal },
                 { id: 'color', label: 'Color', icon: Palette },
                 { id: 'inpaint', label: 'Inpaint', icon: Paintbrush },
+                { id: 'mask', label: 'Mask', icon: Contrast },
                 { id: 'caption', label: 'Caption', icon: Sparkles },
               ] as const
             ).map(({ id, label, icon: Icon }) => (
               <button
                 key={id}
                 onClick={() => selectTab(id)}
-                className={`flex items-center justify-center gap-1 py-2.5 text-[11px] font-medium border-b-2 transition-colors ${
+                className={`flex flex-col items-center justify-center gap-0.5 py-2 text-[10px] font-medium border-b-2 transition-colors ${
                   rightTab === id
-                    ? 'border-indigo-500 text-indigo-300 bg-zinc-900'
+                    ? id === 'mask'
+                      ? 'border-rose-500 text-rose-300 bg-zinc-900'
+                      : 'border-indigo-500 text-indigo-300 bg-zinc-900'
                     : 'border-transparent text-zinc-400 hover:text-zinc-200'
                 }`}
               >
@@ -1428,6 +1732,34 @@ export default function App() {
                 onRunInpaint={handleRunInpaint}
                 onRevertInpaint={handleRevertInpaint}
                 running={inpainting}
+              />
+            ) : rightTab === 'mask' ? (
+              <MaskPanel
+                state={selectedImage.state}
+                brushSize={trainBrushSize}
+                onBrushSizeChange={setTrainBrushSize}
+                brushWeight={trainBrushWeight}
+                onBrushWeightChange={setTrainBrushWeight}
+                brushSoftness={trainBrushSoftness}
+                onBrushSoftnessChange={setTrainBrushSoftness}
+                overlayOpacity={trainMaskOpacity}
+                onOverlayOpacityChange={setTrainMaskOpacity}
+                rawPreview={trainMaskRawPreview}
+                onRawPreviewChange={setTrainMaskRawPreview}
+                maskFeather={selectedImage.state.mask_feather ?? 0}
+                onMaskFeatherChange={(mask_feather) => updateSelectedState({ mask_feather }, false)}
+                canUndo={trainMaskCanUndo}
+                canRedo={trainMaskCanRedo}
+                onUndo={() => canvasRef.current?.undoTrainingMask()}
+                onRedo={() => canvasRef.current?.redoTrainingMask()}
+                onFillWhite={() => canvasRef.current?.fillTrainingMask(255)}
+                onFillBlack={() => canvasRef.current?.fillTrainingMask(0)}
+                onInvert={() => canvasRef.current?.invertTrainingMask()}
+                onGenerateFromChromaKey={handleGenerateMaskFromChromaKey}
+                onDeleteMask={handleDeleteTrainingMask}
+                saving={savingMask}
+                busy={maskBusy || maskLoading || maskSyncingImage === selectedImage.name}
+                exportMaskSuffix={exportMaskSuffix}
               />
             ) : (
               <CaptionPanel

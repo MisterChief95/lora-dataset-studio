@@ -5,6 +5,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 from collections import Counter
@@ -27,10 +28,16 @@ from image_ops import (
     CropBox,
     ExportMode,
     ImageEditState,
+    MaskSpace,
     apply_edits,
+    apply_mask_edits,
     apply_orientation,
     apply_visual_effects,
+    compute_chroma_key_mask,
+    compute_mask_stats,
     detect_solid_border_crop,
+    expected_export_path,
+    expected_mask_export_path,
     export_dir,
     export_image,
     format_auto_export_stem,
@@ -40,8 +47,12 @@ from image_ops import (
     list_images,
     load_manifest,
     load_oriented_image,
+    map_mask_to_source_space,
+    render_mask_shapes,
     render_thumbnail_bytes,
     resolve_inpaint_path,
+    resolve_mask_path,
+    sanitize_mask_suffix,
     save_manifest,
 )
 from inpaint import InpaintMethod, inpaint_service
@@ -172,6 +183,7 @@ class ProjectPreferencesRequest(BaseModel):
     thumb_size: int | None = Field(None, ge=100, le=400)
     export_auto_rename: bool | None = None
     export_prefix: str | None = None
+    export_mask_suffix: str | None = None
 
 
 class BatchExportRequest(BaseModel):
@@ -179,6 +191,21 @@ class BatchExportRequest(BaseModel):
     auto_rename: bool = False
     rename_prefix: str = ""
     mode: ExportMode = "all"
+    mask_suffix: str | None = None
+
+
+class PutMaskRequest(BaseModel):
+    mask_png_base64: str | None = None
+    file_path: str | None = None
+    space: MaskSpace = "post_orientation"
+    mask_feather: float | None = Field(None, ge=0.0, le=100.0)
+
+
+class MaskShapesRequest(BaseModel):
+    shapes: list[dict[str, Any]] = Field(default_factory=list)
+    base: Literal["white", "black", "existing"] = "white"
+    space: MaskSpace = "post_crop"
+    mask_feather: float | None = Field(None, ge=0.0, le=100.0)
 
 
 class InpaintRequest(BaseModel):
@@ -418,8 +445,20 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
         "thumb_size": project_record.thumb_size,
         "export_auto_rename": project_record.export_auto_rename,
         "export_prefix": project_record.export_prefix,
+        "export_mask_suffix": project_record.export_mask_suffix,
         "images": images,
     }
+
+
+def _project_mask_suffix(out_dir: Path) -> str:
+    proj_file = out_dir / "project.loraproj.json"
+    if proj_file.is_file():
+        try:
+            rec = ProjectRecord.model_validate(json.loads(proj_file.read_text(encoding="utf-8")))
+            return sanitize_mask_suffix(rec.export_mask_suffix)
+        except Exception:
+            pass
+    return sanitize_mask_suffix(load_settings().default_mask_suffix)
 
 
 @app.put("/api/project/preferences")
@@ -435,6 +474,11 @@ def update_project_preferences(req: ProjectPreferencesRequest) -> dict[str, Any]
             image_count = prev.image_count or image_count
         except Exception:
             pass
+    clean_mask_suffix = (
+        re.sub(r'[\\/:*?"<>|]+', "_", req.export_mask_suffix).strip(" \t\r\n")
+        if req.export_mask_suffix is not None
+        else None
+    )
     record = write_and_record_project(
         name=proj_name,
         workspace_dir=ws,
@@ -444,12 +488,14 @@ def update_project_preferences(req: ProjectPreferencesRequest) -> dict[str, Any]
         thumb_size=req.thumb_size,
         export_auto_rename=req.export_auto_rename,
         export_prefix=req.export_prefix,
+        export_mask_suffix=clean_mask_suffix,
     )
     return {
         "caption_config": record.caption_config,
         "thumb_size": record.thumb_size,
         "export_auto_rename": record.export_auto_rename,
         "export_prefix": record.export_prefix,
+        "export_mask_suffix": record.export_mask_suffix,
     }
 
 
@@ -737,17 +783,34 @@ def _cleanup_image_artifacts(
         cached_inpaint.unlink()
         deleted.append(cached_inpaint.relative_to(out_root).as_posix())
 
-    if delete_exports and state.exported_file:
+    cached_mask = resolve_mask_path(out_dir, state.mask_file)
+    if cached_mask is not None:
+        cached_mask.unlink()
+        deleted.append(cached_mask.relative_to(out_root).as_posix())
+
+    if delete_exports:
         exp_root = export_dir(out_dir).resolve()
-        exp_path = (out_dir / state.exported_file).resolve()
-        if exp_path.is_relative_to(exp_root):
-            if exp_path.is_file():
-                exp_path.unlink()
-                deleted.append(exp_path.relative_to(out_root).as_posix())
-            sidecar = exp_path.with_suffix(".txt")
-            if sidecar.is_relative_to(exp_root) and sidecar.is_file():
-                sidecar.unlink()
-                deleted.append(sidecar.relative_to(out_root).as_posix())
+        if state.exported_file:
+            exp_path = (out_dir / state.exported_file).resolve()
+            if exp_path.is_relative_to(exp_root):
+                if exp_path.is_file():
+                    exp_path.unlink()
+                    deleted.append(exp_path.relative_to(out_root).as_posix())
+                sidecar = exp_path.with_suffix(".txt")
+                if sidecar.is_relative_to(exp_root) and sidecar.is_file():
+                    sidecar.unlink()
+                    deleted.append(sidecar.relative_to(out_root).as_posix())
+                if not state.exported_mask_file:
+                    mask_suffix = _project_mask_suffix(out_dir)
+                    exp_mask = (exp_path.parent / f"{exp_path.stem}{mask_suffix}.png").resolve()
+                    if exp_mask.is_relative_to(exp_root) and exp_mask.is_file():
+                        exp_mask.unlink()
+                        deleted.append(exp_mask.relative_to(out_root).as_posix())
+        if state.exported_mask_file:
+            exp_mask = (out_dir / state.exported_mask_file).resolve()
+            if exp_mask.is_relative_to(exp_root) and exp_mask.is_file():
+                exp_mask.unlink()
+                deleted.append(exp_mask.relative_to(out_root).as_posix())
 
     return deleted
 
@@ -785,7 +848,7 @@ def prune_orphans(req: PruneOrphansRequest | None = None) -> dict[str, Any]:
         state = session.states.pop(key, None)
         deleted_files.extend(_cleanup_image_artifacts(out_dir, state, delete_exports=delete_exports))
 
-    # Also remove any unreferenced files in .inpaint_cache
+    # Also remove any unreferenced files in .inpaint_cache and .mask_cache
     inpaint_root = (out_dir / ".inpaint_cache").resolve()
     if inpaint_root.is_dir():
         live_inpaints: set[Path] = set()
@@ -795,6 +858,18 @@ def prune_orphans(req: PruneOrphansRequest | None = None) -> dict[str, Any]:
                 live_inpaints.add(resolved)
         for p in list(inpaint_root.rglob("*")):
             if p.is_file() and p.resolve() not in live_inpaints:
+                p.unlink()
+                deleted_files.append(p.resolve().relative_to(out_root).as_posix())
+
+    mask_root = (out_dir / ".mask_cache").resolve()
+    if mask_root.is_dir():
+        live_masks: set[Path] = set()
+        for state in session.states.values():
+            resolved = resolve_mask_path(out_dir, state.mask_file)
+            if resolved is not None:
+                live_masks.add(resolved)
+        for p in list(mask_root.rglob("*")):
+            if p.is_file() and p.resolve() not in live_masks:
                 p.unlink()
                 deleted_files.append(p.resolve().relative_to(out_root).as_posix())
 
@@ -822,21 +897,186 @@ def purge_thumb_cache() -> dict[str, Any]:
 @app.put("/api/state/{name:path}")
 def update_state(name: str, state: ImageEditState) -> dict[str, Any]:
     session.resolve_source(name)
+    # Preserve server-managed mask & export pointers so stale/undo state saves never drop them
+    existing = session.states.get(name)
+    if existing is not None:
+        state.mask_file = existing.mask_file
+        state.exported_mask_file = existing.exported_mask_file
+        state.exported_file = existing.exported_file
     session.states[name] = state
     session.persist()
     return {"name": name, "state": state.model_dump()}
 
 
+def _norm_path_key(p: Path) -> str:
+    return os.path.normcase(str(p.resolve()))
+
+
+def _planned_image_export_map(
+    ws: Path,
+    out_dir: Path,
+    *,
+    overrides: dict[str, str | None] | None = None,
+) -> dict[str, str]:
+    """Map normalized planned image export paths to their source relative key for collision checks."""
+    ws_root = ws.resolve()
+    planned: dict[str, str] = {}
+    for p in list_images(ws, exclude_dir=out_dir):
+        rel = p.relative_to(ws_root).as_posix()
+        st = session.states.get(rel, ImageEditState())
+        if st.excluded and (overrides is None or rel not in overrides):
+            continue
+        override = overrides.get(rel) if overrides else None
+        exp_p = expected_export_path(
+            p,
+            out_dir,
+            st,
+            rel_dir=p.relative_to(ws_root).parent,
+            override_stem=override,
+        )
+        planned[_norm_path_key(exp_p)] = rel
+    # Excluded images' exports already on disk must not be overwritten or deleted
+    for rel, st in session.states.items():
+        if not st.excluded:
+            continue
+        for exported in (st.exported_file, st.exported_mask_file):
+            if exported and (out_dir / exported).is_file():
+                planned.setdefault(_norm_path_key(out_dir / exported), rel)
+    return planned
+
+
+def _remove_stale_exported_mask(
+    source: Path,
+    out_dir: Path,
+    state: ImageEditState,
+    *,
+    rel_dir: Path,
+    override_stem: str | None,
+    mask_suffix: str,
+    keep_path: Path | None,
+    protected_image_paths: dict[str, str],
+) -> bool:
+    """Remove a previously exported mask file when a mask is deleted or its filename changes."""
+    exp_root = export_dir(out_dir).resolve()
+    keep_key = _norm_path_key(keep_path) if keep_path is not None else None
+    candidates: list[Path] = []
+    if state.exported_mask_file:
+        candidates.append((out_dir / state.exported_mask_file).resolve())
+    if keep_path is None:
+        candidates.append(
+            expected_mask_export_path(
+                source,
+                out_dir,
+                state,
+                rel_dir=rel_dir,
+                override_stem=override_stem,
+                mask_suffix=mask_suffix,
+            ).resolve()
+        )
+
+    source_rel = (rel_dir / source.name).as_posix()
+    removed_any = False
+    # state.exported_file is the picture just written; it can sit at the old mask path after a rename
+    seen: set[str] = {_norm_path_key(out_dir / state.exported_file)} if state.exported_file else set()
+    for cand in candidates:
+        key = _norm_path_key(cand)
+        if key in seen or key == keep_key:
+            continue
+        seen.add(key)
+        # Never delete a file that belongs to another active image's export
+        if protected_image_paths.get(key, source_rel) != source_rel:
+            continue
+        if cand.is_relative_to(exp_root) and cand.is_file():
+            cand.unlink()
+            removed_any = True
+
+    if keep_path is None and state.exported_mask_file is not None:
+        state.exported_mask_file = None
+        removed_any = True
+    return removed_any
+
+
+def _check_mask_collision(
+    rel: str,
+    planned_mask: Path,
+    planned_images: dict[str, str],
+    planned_masks: dict[str, str] | None = None,
+) -> str | None:
+    mask_key = _norm_path_key(planned_mask)
+    img_owner = planned_images.get(mask_key)
+    if img_owner is not None and img_owner != rel:
+        return (
+            f"Mask filename collision: mask '{planned_mask.name}' for '{rel}' "
+            f"collides with exported image for '{img_owner}'. "
+            "Change the project's mask suffix or rename one of the images."
+        )
+    if planned_masks is not None:
+        mask_owner = planned_masks.get(mask_key)
+        if mask_owner is not None and mask_owner != rel:
+            return (
+                f"Mask filename collision: mask '{planned_mask.name}' for '{rel}' "
+                f"collides with mask for '{mask_owner}'."
+            )
+    return None
+
+
 @app.post("/api/export/{name:path}")
-def export_single(name: str, mode: ExportMode = Query("all")) -> dict[str, Any]:
+def export_single(
+    name: str,
+    mode: ExportMode = Query("all"),
+    mask_suffix: str | None = Query(None),
+) -> dict[str, Any]:
     source = session.resolve_source(name)
     ws, out_dir = session.require()
     rel_dir = source.relative_to(ws.resolve()).parent
     state = session.states.get(name, ImageEditState())
-    out_img, out_cap, size = export_image(source, out_dir, state, rel_dir=rel_dir, mode=mode)
+    effective_suffix = sanitize_mask_suffix(mask_suffix) if mask_suffix is not None else _project_mask_suffix(out_dir)
+    planned_images = _planned_image_export_map(ws, out_dir)
+
+    has_mask = resolve_mask_path(out_dir, state.mask_file) is not None
+    if mode != "tags" and has_mask:
+        planned_mask = expected_mask_export_path(
+            source,
+            out_dir,
+            state,
+            rel_dir=rel_dir,
+            mask_suffix=effective_suffix,
+        )
+        collision = _check_mask_collision(name, planned_mask, planned_images)
+        if collision:
+            raise HTTPException(status_code=409, detail=collision)
+
+    out_img, out_cap, out_mask, size = export_image(
+        source,
+        out_dir,
+        state,
+        rel_dir=rel_dir,
+        mode=mode,
+        mask_suffix=effective_suffix,
+    )
+    dirty_state = False
     if out_img is not None:
         state.exported = True
         state.exported_file = out_img.resolve().relative_to(out_dir.resolve()).as_posix()
+        dirty_state = True
+    if mode != "tags":
+        if _remove_stale_exported_mask(
+            source,
+            out_dir,
+            state,
+            rel_dir=rel_dir,
+            override_stem=None,
+            mask_suffix=effective_suffix,
+            keep_path=out_mask,
+            protected_image_paths=planned_images,
+        ):
+            dirty_state = True
+        if out_mask is not None:
+            new_rel_mask = out_mask.resolve().relative_to(out_dir.resolve()).as_posix()
+            if state.exported_mask_file != new_rel_mask:
+                state.exported_mask_file = new_rel_mask
+                dirty_state = True
+    if dirty_state:
         session.states[name] = state
         session.persist()
     return {
@@ -844,6 +1084,7 @@ def export_single(name: str, mode: ExportMode = Query("all")) -> dict[str, Any]:
         "mode": mode,
         "output_image": str(out_img) if out_img else None,
         "output_caption": str(out_cap) if out_cap else None,
+        "output_mask": str(out_mask) if out_mask else None,
         "width": size[0] if size else None,
         "height": size[1] if size else None,
     }
@@ -858,6 +1099,11 @@ def export_all(req: BatchExportRequest | None = None) -> dict[str, Any]:
     auto_rename = bool(req and req.auto_rename)
     rename_prefix = req.rename_prefix if req else ""
     mode: ExportMode = req.mode if req else "all"
+    effective_suffix = (
+        sanitize_mask_suffix(req.mask_suffix)
+        if req and req.mask_suffix is not None
+        else _project_mask_suffix(out_dir)
+    )
 
     targets: list[tuple[Path, str]] = []
     skipped_excluded = 0
@@ -871,36 +1117,89 @@ def export_all(req: BatchExportRequest | None = None) -> dict[str, Any]:
             continue
         targets.append((path, rel))
 
-    exported = 0
-    errors: list[str] = []
     total = len(targets)
+    overrides: dict[str, str | None] = {
+        rel: (format_auto_export_stem(idx, total, rename_prefix) if auto_rename else None)
+        for idx, (_p, rel) in enumerate(targets, start=1)
+    }
+    planned_images = _planned_image_export_map(ws, out_dir, overrides=overrides)
+    planned_masks: dict[str, str] = {}
+
+    exported = 0
+    masks_exported = 0
+    errors: list[str] = []
+    state_dirty = False
+
     for idx, (path, rel) in enumerate(targets, start=1):
         state = session.states.get(rel, ImageEditState())
-        override = format_auto_export_stem(idx, total, rename_prefix) if auto_rename else None
+        rel_dir = path.relative_to(ws_root).parent
+        override = overrides[rel]
         try:
-            out_img, out_cap, _ = export_image(
+            has_mask = resolve_mask_path(out_dir, state.mask_file) is not None
+            if mode != "tags" and has_mask:
+                planned_mask = expected_mask_export_path(
+                    path,
+                    out_dir,
+                    state,
+                    rel_dir=rel_dir,
+                    override_stem=override,
+                    mask_suffix=effective_suffix,
+                )
+                collision = _check_mask_collision(rel, planned_mask, planned_images, planned_masks)
+                if collision:
+                    errors.append(collision)
+                    continue
+                planned_masks[_norm_path_key(planned_mask)] = rel
+
+            out_img, out_cap, out_mask, _ = export_image(
                 path,
                 out_dir,
                 state,
-                rel_dir=path.relative_to(ws_root).parent,
+                rel_dir=rel_dir,
                 override_stem=override,
                 mode=mode,
+                mask_suffix=effective_suffix,
             )
+            item_dirty = False
+            if out_mask is not None:
+                masks_exported += 1
             if out_img is not None:
                 state.exported = True
                 state.exported_file = out_img.resolve().relative_to(out_dir.resolve()).as_posix()
+                item_dirty = True
+                exported += 1
+            elif out_cap is not None or out_mask is not None:
+                exported += 1
+            if mode != "tags":
+                if _remove_stale_exported_mask(
+                    path,
+                    out_dir,
+                    state,
+                    rel_dir=rel_dir,
+                    override_stem=override,
+                    mask_suffix=effective_suffix,
+                    keep_path=out_mask,
+                    protected_image_paths=planned_images,
+                ):
+                    item_dirty = True
+                if out_mask is not None:
+                    new_rel_mask = out_mask.resolve().relative_to(out_dir.resolve()).as_posix()
+                    if state.exported_mask_file != new_rel_mask:
+                        state.exported_mask_file = new_rel_mask
+                        item_dirty = True
+            if item_dirty:
                 session.states[rel] = state
-                exported += 1
-            elif out_cap is not None:
-                exported += 1
+                state_dirty = True
         except Exception as exc:
             errors.append(f"{rel}: {exc}")
 
-    if mode != "tags":
+    if state_dirty:
         session.persist()
     return {
         "mode": mode,
         "exported_count": exported,
+        "masks_exported": masks_exported,
+        "mask_suffix": effective_suffix,
         "skipped_excluded": skipped_excluded,
         "errors": errors,
         "output_dir": str(out_dir),
@@ -956,26 +1255,75 @@ async def export_all_ws(websocket: WebSocket) -> None:
     listener = asyncio.create_task(listen_for_cancel())
     total = len(targets)
     exported = 0
+    masks_exported = 0
     errors: list[str] = []
+    effective_suffix = (
+        sanitize_mask_suffix(req.mask_suffix)
+        if req.mask_suffix is not None
+        else _project_mask_suffix(out_dir)
+    )
+    overrides: dict[str, str | None] = {
+        rel: (format_auto_export_stem(idx, total, req.rename_prefix) if req.auto_rename else None)
+        for idx, (_p, rel) in enumerate(targets, start=1)
+    }
+    planned_images = _planned_image_export_map(ws_dir, out_dir, overrides=overrides)
+    planned_masks: dict[str, str] = {}
 
-    def _export_one(path: Path, rel: str, idx: int) -> bool:
+    def _export_one(path: Path, rel: str, idx: int) -> tuple[bool, bool]:
         state = session.states.get(rel, ImageEditState())
-        override = format_auto_export_stem(idx, total, req.rename_prefix) if req.auto_rename else None
-        out_img, out_cap, _ = export_image(
+        rel_dir = path.relative_to(ws_root).parent
+        override = overrides[rel]
+        has_mask = resolve_mask_path(out_dir, state.mask_file) is not None
+        if req.mode != "tags" and has_mask:
+            planned_mask = expected_mask_export_path(
+                path,
+                out_dir,
+                state,
+                rel_dir=rel_dir,
+                override_stem=override,
+                mask_suffix=effective_suffix,
+            )
+            collision = _check_mask_collision(rel, planned_mask, planned_images, planned_masks)
+            if collision:
+                raise ValueError(collision)
+            planned_masks[_norm_path_key(planned_mask)] = rel
+
+        out_img, out_cap, out_mask, _ = export_image(
             path,
             out_dir,
             state,
-            rel_dir=path.relative_to(ws_root).parent,
+            rel_dir=rel_dir,
             override_stem=override,
             mode=req.mode,
+            mask_suffix=effective_suffix,
         )
+        wrote_mask = out_mask is not None
+        dirty = False
         if out_img is not None:
             state.exported = True
             state.exported_file = out_img.resolve().relative_to(out_dir.resolve()).as_posix()
+            dirty = True
+        if req.mode != "tags":
+            if _remove_stale_exported_mask(
+                path,
+                out_dir,
+                state,
+                rel_dir=rel_dir,
+                override_stem=override,
+                mask_suffix=effective_suffix,
+                keep_path=out_mask,
+                protected_image_paths=planned_images,
+            ):
+                dirty = True
+            if out_mask is not None:
+                new_rel_mask = out_mask.resolve().relative_to(out_dir.resolve()).as_posix()
+                if state.exported_mask_file != new_rel_mask:
+                    state.exported_mask_file = new_rel_mask
+                    dirty = True
+        if dirty:
             session.states[rel] = state
             session.persist()
-            return True
-        return out_cap is not None
+        return (out_img is not None or out_cap is not None or wrote_mask), wrote_mask
 
     try:
         await websocket.send_json({"type": "start", "total": total})
@@ -983,9 +1331,11 @@ async def export_all_ws(websocket: WebSocket) -> None:
             if cancel_event.is_set():
                 break
             try:
-                wrote = await anyio.to_thread.run_sync(_export_one, path, rel, idx)
+                wrote, wrote_mask = await anyio.to_thread.run_sync(_export_one, path, rel, idx)
                 if wrote:
                     exported += 1
+                if wrote_mask:
+                    masks_exported += 1
                 await websocket.send_json(
                     {
                         "type": "progress",
@@ -1013,6 +1363,7 @@ async def export_all_ws(websocket: WebSocket) -> None:
                     "type": "done",
                     "mode": req.mode,
                     "exported_count": exported,
+                    "masks_exported": masks_exported,
                     "skipped_excluded": skipped_excluded,
                     "cancelled": cancel_event.is_set(),
                     "errors": errors,
@@ -1075,6 +1426,215 @@ def clear_inpaint(name: str) -> dict[str, Any]:
         if cached is not None:
             cached.unlink()
         state.inpainted_file = None
+        state.exported = False
+        session.states[name] = state
+        session.persist()
+    return {"name": name, "state": state.model_dump()}
+
+
+# --- Training Masks (Masked Loss Training) ---
+def _load_existing_source_mask(out_dir: Path, state: ImageEditState):
+    from PIL import Image as PILImage
+
+    existing_path = resolve_mask_path(out_dir, state.mask_file)
+    if existing_path is None:
+        return None
+    with PILImage.open(existing_path) as m:
+        return m.convert("L")
+
+
+def _save_training_mask(
+    name: str,
+    source: Path,
+    ws: Path,
+    out_dir: Path,
+    mask_l: Any,
+    *,
+    mask_feather: float | None = None,
+) -> tuple[ImageEditState, dict[str, float]]:
+    state = session.states.get(name, ImageEditState())
+    rel_parent = source.relative_to(ws.resolve()).parent
+    cache_dir = (
+        (out_dir / ".mask_cache" / rel_parent)
+        if str(rel_parent) != "."
+        else (out_dir / ".mask_cache")
+    )
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    # Include the full filename + extension so a.jpg and a.png never collide in .mask_cache
+    out_file = cache_dir / f"{source.name}.png"
+    mask_l.convert("L").save(out_file, format="PNG")
+    rel_path = out_file.relative_to(out_dir).as_posix()
+
+    state.mask_file = rel_path
+    if mask_feather is not None:
+        state.mask_feather = float(max(0.0, min(100.0, mask_feather)))
+    state.exported = False
+    session.states[name] = state
+    session.persist()
+
+    effective = apply_mask_edits(mask_l, state, apply_crop_and_resize=True, apply_feather=True)
+    return state, compute_mask_stats(effective)
+
+
+@app.get("/api/mask/{name:path}")
+def get_training_mask(
+    name: str,
+    orient: bool = Query(True),
+    apply_feather: bool = Query(False),
+    apply_crop: bool = Query(False),
+) -> Response:
+    from PIL import Image as PILImage
+
+    session.resolve_source(name)
+    _, out_dir = session.require()
+    state = session.states.get(name, ImageEditState())
+    mask_path = resolve_mask_path(out_dir, state.mask_file)
+    if mask_path is None:
+        raise HTTPException(status_code=404, detail=f"No training mask for image: {name}")
+
+    with PILImage.open(mask_path) as raw_m:
+        mask_l = raw_m.convert("L")
+
+    if orient:
+        mask_l = apply_mask_edits(
+            mask_l,
+            state,
+            apply_crop_and_resize=apply_crop,
+            apply_feather=apply_feather,
+        )
+    buf = io.BytesIO()
+    mask_l.save(buf, format="PNG")
+    return Response(content=buf.getvalue(), media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@app.put("/api/mask/{name:path}")
+def put_training_mask(name: str, req: PutMaskRequest) -> dict[str, Any]:
+    from PIL import Image as PILImage
+
+    source = session.resolve_source(name)
+    ws, out_dir = session.require()
+    state = session.states.get(name, ImageEditState())
+
+    if req.mask_png_base64:
+        raw_b64 = req.mask_png_base64.split(",", 1)[-1].strip()
+        if len(raw_b64) > (_MAX_UPLOAD_BYTES * 4) // 3 + 4:
+            raise HTTPException(status_code=413, detail="Mask payload exceeds the 50 MB upload limit.")
+        try:
+            raw_bytes = base64.b64decode(raw_b64)
+            with PILImage.open(io.BytesIO(raw_bytes)) as im:
+                incoming = im.convert("L")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid mask image data: {exc}") from exc
+    elif req.file_path:
+        p = Path(req.file_path).expanduser().resolve()
+        if not p.is_file():
+            raise HTTPException(status_code=404, detail=f"Mask file not found: {p}")
+        if p.stat().st_size > _MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Mask file exceeds the 50 MB limit.")
+        try:
+            with PILImage.open(p) as im:
+                incoming = im.convert("L")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Unsupported mask image: {exc}") from exc
+    else:
+        if req.mask_feather is not None and state.mask_file:
+            existing = _load_existing_source_mask(out_dir, state)
+            if existing is None:
+                raise HTTPException(status_code=404, detail=f"No training mask for image: {name}")
+            state.mask_feather = float(req.mask_feather)
+            state.exported = False
+            session.states[name] = state
+            session.persist()
+            effective = apply_mask_edits(existing, state, apply_crop_and_resize=True, apply_feather=True)
+            return {
+                "name": name,
+                "state": state.model_dump(),
+                "stats": compute_mask_stats(effective),
+            }
+        raise HTTPException(
+            status_code=400,
+            detail="Provide mask_png_base64 or file_path (or mask_feather for an existing mask).",
+        )
+
+    nat_size = get_image_size(source)
+    existing = (
+        _load_existing_source_mask(out_dir, state)
+        if req.space in ("post_crop", "post_orientation")
+        else None
+    )
+    source_mask = map_mask_to_source_space(
+        incoming,
+        nat_size,
+        state,
+        space=req.space,
+        existing_source_mask=existing,
+        fallback_fill=255,
+    )
+    saved_state, stats = _save_training_mask(
+        name,
+        source,
+        ws,
+        out_dir,
+        source_mask,
+        mask_feather=req.mask_feather,
+    )
+    return {"name": name, "state": saved_state.model_dump(), "stats": stats}
+
+
+@app.post("/api/mask/{name:path}/shapes")
+def create_training_mask_shapes(name: str, req: MaskShapesRequest) -> dict[str, Any]:
+    source = session.resolve_source(name)
+    ws, out_dir = session.require()
+    state = session.states.get(name, ImageEditState())
+    nat_size = get_image_size(source)
+    existing = _load_existing_source_mask(out_dir, state)
+
+    try:
+        source_mask = render_mask_shapes(
+            nat_size,
+            state,
+            req.shapes,
+            space=req.space,
+            base=req.base,
+            existing_source_mask=existing,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    saved_state, stats = _save_training_mask(
+        name,
+        source,
+        ws,
+        out_dir,
+        source_mask,
+        mask_feather=req.mask_feather,
+    )
+    return {"name": name, "state": saved_state.model_dump(), "stats": stats}
+
+
+@app.post("/api/mask/{name:path}/from-chroma-key")
+def create_training_mask_from_chroma_key(name: str) -> dict[str, Any]:
+    source = session.resolve_source(name)
+    ws, out_dir = session.require()
+    state = session.states.get(name, ImageEditState())
+    base_path = session.active_image_path(name, use_inpaint=True)
+    img = load_oriented_image(base_path)
+    source_mask = compute_chroma_key_mask(img, state.chroma_key)
+    saved_state, stats = _save_training_mask(name, source, ws, out_dir, source_mask)
+    return {"name": name, "state": saved_state.model_dump(), "stats": stats}
+
+
+@app.delete("/api/mask/{name:path}")
+def delete_training_mask(name: str) -> dict[str, Any]:
+    session.resolve_source(name)
+    _, out_dir = session.require()
+    state = session.states.get(name, ImageEditState())
+    if state.mask_file:
+        cached = resolve_mask_path(out_dir, state.mask_file)
+        if cached is not None:
+            cached.unlink()
+        state.mask_file = None
+        state.mask_feather = 0.0
         state.exported = False
         session.states[name] = state
         session.persist()
@@ -1455,6 +2015,7 @@ def _image_summary_dict(
     state: ImageEditState,
     *,
     include_effects: bool = False,
+    out_dir: Path | None = None,
 ) -> dict[str, Any]:
     w, h = get_image_size(path)
     subfolder = name.rsplit("/", 1)[0] if "/" in name else ""
@@ -1471,6 +2032,8 @@ def _image_summary_dict(
         "export_stem": state.export_stem,
         "has_crop": state.crop is not None,
         "has_inpaint": bool(state.inpainted_file),
+        "has_mask": bool(state.mask_file),
+        "mask_feather": state.mask_feather,
         "has_chroma_key": state.chroma_key.enabled,
         "has_bg_replacement": state.chroma_key.bg_enabled,
         "has_color_adjust": not state.color_adjust.is_identity(),
@@ -1483,6 +2046,16 @@ def _image_summary_dict(
         summary["straighten"] = state.straighten
         summary["chroma_key"] = state.chroma_key.model_dump()
         summary["color_adjust"] = state.color_adjust.model_dump()
+        if state.mask_file and out_dir is not None:
+            existing = _load_existing_source_mask(out_dir, state)
+            if existing is not None:
+                eff_mask = apply_mask_edits(
+                    existing,
+                    state,
+                    apply_crop_and_resize=True,
+                    apply_feather=True,
+                )
+                summary["mask_stats"] = compute_mask_stats(eff_mask)
     return summary
 
 
@@ -1492,6 +2065,7 @@ def get_workspace(
     subfolder: str | None = Query(None),
     has_tag: str | None = Query(None),
     missing_caption: bool = Query(False),
+    has_mask: bool | None = Query(None),
     offset: int = Query(0, ge=0),
     limit: int = Query(200, ge=1, le=2000),
 ) -> dict[str, Any]:
@@ -1516,6 +2090,8 @@ def get_workspace(
         if want_sub is not None and rel_sub != want_sub:
             continue
         if missing_caption and state.caption.strip():
+            continue
+        if has_mask is not None and bool(state.mask_file) != has_mask:
             continue
         if want_tag is not None:
             keys = {normalize_tag_key(t) for t in _caption_tags(state.caption)}
@@ -1542,8 +2118,9 @@ def get_workspace(
 @app.get("/api/image-info/{name:path}")
 def get_image_info(name: str) -> dict[str, Any]:
     source = session.resolve_source(name)
+    _, out_dir = session.require()
     state = session.states.get(name, ImageEditState())
-    return _image_summary_dict(name, source, state, include_effects=True)
+    return _image_summary_dict(name, source, state, include_effects=True, out_dir=out_dir)
 
 
 @app.get("/api/preview/{name:path}")
@@ -1552,6 +2129,8 @@ def get_preview(
     max_size: int = Query(1024, ge=128, le=2048),
     quality: int = Query(85, ge=50, le=95),
     apply_effects: bool = Query(True),
+    show_mask: bool = Query(False),
+    mask_opacity: float = Query(0.55, ge=0.0, le=1.0),
 ) -> Response:
     target = session.active_image_path(name, use_inpaint=True)
     _, out_dir = session.require()
@@ -1563,6 +2142,8 @@ def get_preview(
         quality=quality,
         output_dir=out_dir,
         apply_effects=apply_effects,
+        show_mask=show_mask,
+        mask_opacity=mask_opacity,
     )
     return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
@@ -1835,6 +2416,7 @@ class _InProcessStudioBackend:
         subfolder: str | None = None,
         has_tag: str | None = None,
         missing_caption: bool = False,
+        has_mask: bool | None = None,
         offset: int = 0,
         limit: int = 100,
     ) -> dict[str, Any]:
@@ -1843,6 +2425,7 @@ class _InProcessStudioBackend:
             subfolder=subfolder,
             has_tag=has_tag,
             missing_caption=missing_caption,
+            has_mask=has_mask,
             offset=offset,
             limit=limit,
         )
@@ -1867,6 +2450,7 @@ class _InProcessStudioBackend:
         name: str,
         max_size: int = 1024,
         apply_effects: bool = True,
+        show_mask: bool = False,
     ) -> tuple[dict[str, Any], bytes]:
         meta = get_image_info(name)
         target = session.active_image_path(name, use_inpaint=True)
@@ -1879,6 +2463,7 @@ class _InProcessStudioBackend:
             quality=85,
             output_dir=out_dir,
             apply_effects=apply_effects,
+            show_mask=show_mask,
         )
         return meta, jpeg_bytes
 
@@ -1973,6 +2558,7 @@ class _InProcessStudioBackend:
         auto_rename: bool = False,
         rename_prefix: str = "",
         mode: ExportMode = "all",
+        mask_suffix: str | None = None,
     ) -> dict[str, Any]:
         return export_all(
             BatchExportRequest(
@@ -1980,7 +2566,53 @@ class _InProcessStudioBackend:
                 auto_rename=auto_rename,
                 rename_prefix=rename_prefix,
                 mode=mode,
+                mask_suffix=mask_suffix,
             )
+        )
+
+    def update_training_mask(
+        self,
+        name: str,
+        *,
+        shapes: list[dict[str, Any]] | None = None,
+        base: Literal["white", "black", "existing"] = "white",
+        file_path: str | None = None,
+        mask_png_base64: str | None = None,
+        space: MaskSpace | None = None,
+        mask_feather: float | None = None,
+        from_chroma_key: bool = False,
+        clear: bool = False,
+    ) -> dict[str, Any]:
+        if clear:
+            return delete_training_mask(name)
+        if from_chroma_key:
+            res = create_training_mask_from_chroma_key(name)
+            if mask_feather is not None:
+                res = put_training_mask(name, PutMaskRequest(mask_feather=mask_feather))
+            return res
+        if shapes is not None:
+            return create_training_mask_shapes(
+                name,
+                MaskShapesRequest(
+                    shapes=shapes,
+                    base=base,
+                    space=space or "post_crop",
+                    mask_feather=mask_feather,
+                ),
+            )
+        if file_path is not None or mask_png_base64 is not None or mask_feather is not None:
+            return put_training_mask(
+                name,
+                PutMaskRequest(
+                    mask_png_base64=mask_png_base64,
+                    file_path=file_path,
+                    space=space or ("source" if file_path else "post_orientation"),
+                    mask_feather=mask_feather,
+                ),
+            )
+        raise HTTPException(
+            status_code=400,
+            detail="Provide shapes, file_path, mask_png_base64, from_chroma_key=True, mask_feather, or clear=True.",
         )
 
     def patch_caption(

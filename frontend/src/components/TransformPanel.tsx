@@ -596,20 +596,28 @@ export function TransformPanel({
         <button
           onClick={() => onExportAll('all')}
           disabled={exporting}
-          title="Export both processed images and .txt tags"
+          title="Export processed images, .txt tags, and training masks"
           className="w-full flex items-center justify-center gap-2 py-2 rounded-md bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-semibold transition-colors"
         >
           <Download className="w-4 h-4" />
           Export All
         </button>
-        <div className="grid grid-cols-2 gap-1.5">
+        <div className="grid grid-cols-3 gap-1.5">
           <button
             onClick={() => onExportAll('images')}
             disabled={exporting}
-            title="Export only processed images (skip .txt tags)"
+            title="Export processed images and training masks (skip .txt tags)"
             className="py-1.5 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-emerald-700/60 disabled:opacity-50 text-emerald-300 font-medium transition-colors"
           >
-            Export Images
+            Images
+          </button>
+          <button
+            onClick={() => onExportAll('masks')}
+            disabled={exporting}
+            title="Export only training mask PNGs"
+            className="py-1.5 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-rose-700/60 disabled:opacity-50 text-rose-300 font-medium transition-colors"
+          >
+            Masks
           </button>
           <button
             onClick={() => onExportAll('tags')}
@@ -617,7 +625,7 @@ export function TransformPanel({
             title="Export only .txt tags (skip image processing)"
             className="py-1.5 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-emerald-700/60 disabled:opacity-50 text-emerald-300 font-medium transition-colors"
           >
-            Export Tags
+            Tags
           </button>
         </div>
       </section>

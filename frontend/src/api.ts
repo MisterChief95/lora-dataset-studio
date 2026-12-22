@@ -8,6 +8,7 @@ import type {
   HealthInfo,
   ImageEditState,
   InpaintMethod,
+  MaskStats,
   ProjectRecord,
   WorkspaceInfo,
 } from './types';
@@ -83,12 +84,14 @@ export const api = {
     thumb_size?: number;
     export_auto_rename?: boolean;
     export_prefix?: string;
+    export_mask_suffix?: string;
   }) =>
     request<{
       caption_config: Partial<CaptionRequest>;
       thumb_size: number;
       export_auto_rename: boolean;
       export_prefix: string;
+      export_mask_suffix: string;
     }>(
       '/api/project/preferences',
       {
@@ -152,6 +155,7 @@ export const api = {
       mode: ExportMode;
       output_image: string | null;
       output_caption: string | null;
+      output_mask: string | null;
       width: number | null;
       height: number | null;
     }>(`/api/export/${encodeRelPath(name)}?mode=${encodeURIComponent(mode)}`, { method: 'POST' }),
@@ -161,17 +165,64 @@ export const api = {
     auto_rename = false,
     rename_prefix = '',
     mode: ExportMode = 'all',
+    mask_suffix?: string,
   ) =>
     request<{
       mode: ExportMode;
       exported_count: number;
+      masks_exported?: number;
       skipped_excluded?: number;
       errors: string[];
       output_dir: string;
     }>('/api/export-all', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ names: names ?? null, auto_rename, rename_prefix, mode }),
+      body: JSON.stringify({
+        names: names ?? null,
+        auto_rename,
+        rename_prefix,
+        mode,
+        ...(mask_suffix !== undefined ? { mask_suffix } : {}),
+      }),
+    }),
+
+  trainingMaskUrl: (
+    name: string,
+    cacheKey = 0,
+    orient = true,
+    applyFeather = false,
+    orientSig = '',
+  ) =>
+    `/api/mask/${encodeRelPath(name)}?orient=${orient}&apply_feather=${applyFeather}&v=${cacheKey}${orientSig ? `&o=${encodeURIComponent(orientSig)}` : ''}`,
+
+  saveTrainingMask: (
+    name: string,
+    maskPngBase64: string,
+    space: 'post_orientation' | 'post_crop' | 'source' = 'post_orientation',
+    maskFeather?: number,
+  ) =>
+    request<{ name: string; state: ImageEditState; stats: MaskStats }>(
+      `/api/mask/${encodeRelPath(name)}`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mask_png_base64: maskPngBase64,
+          space,
+          ...(maskFeather !== undefined ? { mask_feather: maskFeather } : {}),
+        }),
+      },
+    ),
+
+  createMaskFromChromaKey: (name: string) =>
+    request<{ name: string; state: ImageEditState; stats: MaskStats }>(
+      `/api/mask/${encodeRelPath(name)}/from-chroma-key`,
+      { method: 'POST' },
+    ),
+
+  deleteTrainingMask: (name: string) =>
+    request<{ name: string; state: ImageEditState }>(`/api/mask/${encodeRelPath(name)}`, {
+      method: 'DELETE',
     }),
 
   inpaint: (

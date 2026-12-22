@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { CheckCircle2, EyeOff, FileText, Search, Sparkles } from 'lucide-react';
+import { CheckCircle2, Contrast, EyeOff, FileText, Search, Sparkles } from 'lucide-react';
 import { api } from '../api';
 import type { ThumbnailFit, WorkspaceImage } from '../types';
 
@@ -32,6 +32,7 @@ export function GallerySidebar({
 
   const exportedCount = images.filter((i) => i.state.exported).length;
   const captionedCount = images.filter((i) => i.state.caption.trim().length > 0).length;
+  const maskedCount = images.filter((i) => Boolean(i.state.mask_file)).length;
 
   return (
     <aside className="w-64 shrink-0 border-r border-zinc-800 bg-zinc-900/70 flex flex-col h-full">
@@ -49,7 +50,7 @@ export function GallerySidebar({
         <div className="flex items-center justify-between text-[11px] text-zinc-400 px-0.5">
           <span>{images.length} images</span>
           <span>
-            {captionedCount} cap · {exportedCount} out
+            {captionedCount} cap · {maskedCount} mask · {exportedCount} out
           </span>
         </div>
       </div>
@@ -59,6 +60,7 @@ export function GallerySidebar({
           const isSelected = img.name === selectedName;
           const hasCaption = img.state.caption.trim().length > 0;
           const hasInpaint = Boolean(img.state.inpainted_file);
+          const hasMask = Boolean(img.state.mask_file);
           const isExcluded = img.state.excluded;
           return (
             <button
@@ -88,6 +90,11 @@ export function GallerySidebar({
                   {img.state.exported && (
                     <span title="Exported" className="bg-emerald-600/90 text-white rounded p-0.5">
                       <CheckCircle2 className="w-3 h-3" />
+                    </span>
+                  )}
+                  {hasMask && (
+                    <span title="Has training mask" className="bg-rose-600/90 text-white rounded p-0.5">
+                      <Contrast className="w-3 h-3" />
                     </span>
                   )}
                   {hasInpaint && (

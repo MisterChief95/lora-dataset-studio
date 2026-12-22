@@ -209,8 +209,8 @@ export function SettingsView({
                     Orphaned Project Data{orphanCount > 0 ? ` (${orphanCount} deleted)` : ''}
                   </div>
                   <div className="text-[11px] text-zinc-400">
-                    Remove manifest entries, inpaint caches, and exports for source images that were
-                    deleted outside the app.
+                    Remove manifest entries, inpaint/mask caches, and exports for source images that
+                    were deleted outside the app.
                   </div>
                 </div>
                 <button
@@ -321,7 +321,7 @@ export function SettingsView({
             </p>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
             <label className="space-y-1">
               <span className="text-zinc-400">Default Target MP</span>
               <input
@@ -391,6 +391,19 @@ export function SettingsView({
                 <option value="lanczos">Lanczos (CPU)</option>
                 <option value="spandrel">Spandrel (GPU)</option>
               </select>
+            </label>
+
+            <label className="space-y-1">
+              <span className="text-zinc-400">Default Mask Suffix</span>
+              <input
+                type="text"
+                value={draft.default_mask_suffix ?? '_mask'}
+                placeholder="_mask"
+                onChange={(e) =>
+                  setDraft({ ...draft, default_mask_suffix: e.target.value })
+                }
+                className="w-full bg-zinc-950 border border-zinc-800 rounded-md px-2 py-1.5 font-mono text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-indigo-500"
+              />
             </label>
           </div>
         </section>

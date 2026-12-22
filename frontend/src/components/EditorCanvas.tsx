@@ -6,6 +6,12 @@ import type { ChromaKeySettings, CropBox, EditorTool, ImageEditState, MaskStroke
 
 export interface EditorCanvasHandle {
   exportMaskPng: () => string | null;
+  fillTrainingMask: (value: number) => void;
+  invertTrainingMask: () => void;
+  undoTrainingMask: () => void;
+  redoTrainingMask: () => void;
+  flushTrainingMask: () => Promise<void>;
+  cancelPendingTrainingMaskSave: () => void;
 }
 
 export function screenDeltaToBgOffsetDelta(
@@ -54,6 +60,20 @@ interface EditorCanvasProps {
   eraser: boolean;
   strokes: MaskStroke[];
   onStrokesChange: (strokes: MaskStroke[]) => void;
+  // Training mask painting props
+  showTrainingMask?: boolean;
+  trainingMaskUrl?: string | null;
+  trainingMaskVersion?: number;
+  trainingMaskSyncing?: boolean;
+  trainBrushSize?: number;
+  onTrainBrushSizeChange?: (size: number) => void;
+  trainBrushWeight?: number; // 0..100
+  trainBrushSoftness?: number; // 0..100
+  trainMaskOpacity?: number; // 0.1..1.0
+  trainMaskRawPreview?: boolean;
+  onTrainingMaskCommit?: (imageName: string, maskPngDataUrl: string) => Promise<void> | void;
+  onTrainingMaskHistoryChange?: (canUndo: boolean, canRedo: boolean) => void;
+  onTrainingMaskLoadingChange?: (loading: boolean) => void;
   onCropChange: (crop: CropBox) => void;
   onPickColor?: (hex: string) => void;
   onBgTransformChange?: (
@@ -83,6 +103,19 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
       eraser,
       strokes,
       onStrokesChange,
+      showTrainingMask = false,
+      trainingMaskUrl = null,
+      trainingMaskVersion = 0,
+      trainingMaskSyncing = false,
+      trainBrushSize = 64,
+      onTrainBrushSizeChange,
+      trainBrushWeight = 0,
+      trainBrushSoftness = 15,
+      trainMaskOpacity = 0.6,
+      trainMaskRawPreview = false,
+      onTrainingMaskCommit,
+      onTrainingMaskHistoryChange,
+      onTrainingMaskLoadingChange,
       onCropChange,
       onPickColor,
       onBgTransformChange,
@@ -92,6 +125,7 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
     const containerRef = useRef<HTMLDivElement>(null);
     const [stageSize, setStageSize] = useState({ width: 800, height: 600 });
     const [imgEl, setImgEl] = useState<HTMLImageElement | null>(null);
+    const [imgElName, setImgElName] = useState<string | null>(null);
     const [rawImgEl, setRawImgEl] = useState<HTMLImageElement | null>(null);
     const [drawing, setDrawing] = useState(false);
     const [liveCropPx, setLiveCropPx] = useState<{ w: number; h: number } | null>(null);
@@ -123,11 +157,39 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
     const cropRectRef = useRef<Konva.Rect>(null);
     const transformerRef = useRef<Konva.Transformer>(null);
 
-    // Reset zoom & pan when switching to a different image
+    // Offscreen raster training mask canvases & undo/redo history
+    const maskDataCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const maskOverlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const maskBlurCanvasRef = useRef<HTMLCanvasElement | null>(null);
+    const maskKonvaImgRef = useRef<Konva.Image>(null);
+    const [hasLocalTrainMask, setHasLocalTrainMask] = useState(false);
+    const [maskRenderVersion, setMaskRenderVersion] = useState(0);
+    const trainDrawingRef = useRef(false);
+    const lastTrainPtRef = useRef<{ x: number; y: number } | null>(null);
+    const trainUndoRef = useRef<ImageData[]>([]);
+    const trainRedoRef = useRef<ImageData[]>([]);
+    const maskSaveTimerRef = useRef<number | null>(null);
+    const maskPendingCommitRef = useRef<string | null>(null); // stores imageName pending save
+    const localPaintedKeyRef = useRef<string | null>(null);
+    const loadedCanvasOwnerRef = useRef<string | null>(null);
+    const maskReadyRef = useRef(false);
+    const onTrainingMaskCommitRef = useRef(onTrainingMaskCommit);
+    onTrainingMaskCommitRef.current = onTrainingMaskCommit;
+    const onTrainingMaskHistoryRef = useRef(onTrainingMaskHistoryChange);
+    onTrainingMaskHistoryRef.current = onTrainingMaskHistoryChange;
+    const onTrainingMaskLoadingRef = useRef(onTrainingMaskLoadingChange);
+    onTrainingMaskLoadingRef.current = onTrainingMaskLoadingChange;
+
+    // Reset zoom, pan, and cross-image mask state when switching to a different image
     useEffect(() => {
       setZoomMode('fit');
       setPan({ x: 0, y: 0 });
       setPanning(null);
+      localPaintedKeyRef.current = null;
+      loadedCanvasOwnerRef.current = null;
+      maskReadyRef.current = false;
+      setHasLocalTrainMask(false);
+      onTrainingMaskLoadingRef.current?.(true);
     }, [imageName]);
 
     // Track Spacebar for temporary hand-pan and Alt for BG rotate hint
@@ -183,13 +245,16 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
       const img = new window.Image();
       img.crossOrigin = 'anonymous';
       img.onload = () => {
-        if (!cancelled) setImgEl(img);
+        if (!cancelled) {
+          setImgEl(img);
+          setImgElName(imageName);
+        }
       };
       img.src = imageUrl;
       return () => {
         cancelled = true;
       };
-    }, [imageUrl]);
+    }, [imageUrl, imageName]);
 
     // Lazily load raw un-effected image when eyedropper is active so we sample the true source pixel
     useEffect(() => {
@@ -214,6 +279,333 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
     const swapped = state.rotate90 === 90 || state.rotate90 === 270;
     const effW = swapped ? natH : natW;
     const effH = swapped ? natW : natH;
+    const maskFeather = state.mask_feather ?? 0;
+
+    const notifyHistory = useCallback(() => {
+      onTrainingMaskHistoryRef.current?.(
+        trainUndoRef.current.length > 0,
+        trainRedoRef.current.length > 0,
+      );
+    }, []);
+
+    const ensureTrainCanvases = useCallback(
+      (w: number, h: number) => {
+        if (!maskDataCanvasRef.current) {
+          maskDataCanvasRef.current = document.createElement('canvas');
+        }
+        if (!maskOverlayCanvasRef.current) {
+          maskOverlayCanvasRef.current = document.createElement('canvas');
+        }
+        if (!maskBlurCanvasRef.current) {
+          maskBlurCanvasRef.current = document.createElement('canvas');
+        }
+        const dataCanvas = maskDataCanvasRef.current;
+        const overlayCanvas = maskOverlayCanvasRef.current;
+        const blurCanvas = maskBlurCanvasRef.current;
+        if (dataCanvas.width !== w || dataCanvas.height !== h) {
+          dataCanvas.width = w;
+          dataCanvas.height = h;
+          overlayCanvas.width = w;
+          overlayCanvas.height = h;
+          blurCanvas.width = w;
+          blurCanvas.height = h;
+        }
+        return { dataCanvas, overlayCanvas, blurCanvas };
+      },
+      [],
+    );
+
+    const refreshMaskOverlay = useCallback(
+      (dirtyRect?: { x: number; y: number; w: number; h: number }) => {
+        const dataCanvas = maskDataCanvasRef.current;
+        const overlayCanvas = maskOverlayCanvasRef.current;
+        const blurCanvas = maskBlurCanvasRef.current;
+        if (!dataCanvas || !overlayCanvas || !blurCanvas) return;
+        const W = dataCanvas.width;
+        const H = dataCanvas.height;
+        if (W <= 0 || H <= 0) return;
+
+        const oCtx = overlayCanvas.getContext('2d');
+        if (!oCtx) return;
+
+        const useFeather = maskFeather > 0.05;
+        let sourceCanvas: HTMLCanvasElement = dataCanvas;
+        if (useFeather) {
+          const bCtx = blurCanvas.getContext('2d');
+          if (bCtx) {
+            bCtx.save();
+            bCtx.clearRect(0, 0, W, H);
+            bCtx.filter = `blur(${maskFeather}px)`;
+            bCtx.drawImage(dataCanvas, 0, 0);
+            bCtx.restore();
+            sourceCanvas = blurCanvas;
+          }
+        }
+
+        if (trainMaskRawPreview) {
+          oCtx.clearRect(0, 0, W, H);
+          oCtx.drawImage(sourceCanvas, 0, 0);
+          maskKonvaImgRef.current?.getLayer()?.batchDraw();
+          return;
+        }
+
+        const rx = dirtyRect && !useFeather ? Math.max(0, Math.floor(dirtyRect.x)) : 0;
+        const ry = dirtyRect && !useFeather ? Math.max(0, Math.floor(dirtyRect.y)) : 0;
+        const rw =
+          dirtyRect && !useFeather ? Math.min(W - rx, Math.ceil(dirtyRect.w)) : W;
+        const rh =
+          dirtyRect && !useFeather ? Math.min(H - ry, Math.ceil(dirtyRect.h)) : H;
+        if (rw <= 0 || rh <= 0) return;
+
+        const sCtx = sourceCanvas.getContext('2d', { willReadFrequently: true });
+        if (!sCtx) return;
+        const srcImg = sCtx.getImageData(rx, ry, rw, rh);
+        const dstImg = oCtx.createImageData(rw, rh);
+        const src = srcImg.data;
+        const dst = dstImg.data;
+        const op = trainMaskOpacity;
+
+        for (let i = 0; i < src.length; i += 4) {
+          const gray = src[i];
+          const a = Math.round((255 - gray) * op);
+          dst[i] = 239;
+          dst[i + 1] = 68;
+          dst[i + 2] = 68;
+          dst[i + 3] = a;
+        }
+        oCtx.putImageData(dstImg, rx, ry);
+        maskKonvaImgRef.current?.getLayer()?.batchDraw();
+      },
+      [maskFeather, trainMaskOpacity, trainMaskRawPreview],
+    );
+
+    const orientKey = `${imageName}|${trainingMaskVersion}|${state.rotate90}|${state.flip_h ? 1 : 0}|${state.flip_v ? 1 : 0}|${state.straighten}`;
+    const imgMatchesCurrent = imgEl !== null && imgElName === imageName;
+
+    const cancelPendingMaskSave = useCallback(() => {
+      if (maskSaveTimerRef.current !== null) {
+        window.clearTimeout(maskSaveTimerRef.current);
+        maskSaveTimerRef.current = null;
+      }
+      maskPendingCommitRef.current = null;
+      localPaintedKeyRef.current = null;
+    }, []);
+
+    const flushPendingMaskSave = useCallback(async () => {
+      if (maskSaveTimerRef.current !== null) {
+        window.clearTimeout(maskSaveTimerRef.current);
+        maskSaveTimerRef.current = null;
+      }
+      const targetName = maskPendingCommitRef.current;
+      if (!targetName) return;
+      maskPendingCommitRef.current = null;
+      const dataCanvas = maskDataCanvasRef.current;
+      if (dataCanvas && dataCanvas.width > 0 && dataCanvas.height > 0) {
+        await onTrainingMaskCommitRef.current?.(targetName, dataCanvas.toDataURL('image/png'));
+      }
+    }, []);
+
+    const scheduleMaskSave = useCallback(() => {
+      localPaintedKeyRef.current = orientKey;
+      loadedCanvasOwnerRef.current = imageName;
+      maskPendingCommitRef.current = imageName;
+      if (maskSaveTimerRef.current !== null) {
+        window.clearTimeout(maskSaveTimerRef.current);
+      }
+      const targetName = imageName;
+      maskSaveTimerRef.current = window.setTimeout(() => {
+        maskSaveTimerRef.current = null;
+        if (maskPendingCommitRef.current !== targetName) return;
+        maskPendingCommitRef.current = null;
+        const dataCanvas = maskDataCanvasRef.current;
+        if (dataCanvas && dataCanvas.width > 0 && dataCanvas.height > 0) {
+          void onTrainingMaskCommitRef.current?.(targetName, dataCanvas.toDataURL('image/png'));
+        }
+      }, 350);
+    }, [imageName, orientKey]);
+
+    // Flush pending mask save on unmount or image switch
+    useEffect(() => {
+      return () => {
+        void flushPendingMaskSave();
+      };
+    }, [imageName, flushPendingMaskSave]);
+
+    // Load saved training mask from server when image, orientation, or external mask version changes
+    useEffect(() => {
+      if (!imgMatchesCurrent) {
+        maskReadyRef.current = false;
+        onTrainingMaskLoadingRef.current?.(true);
+        return;
+      }
+
+      if (trainingMaskSyncing) {
+        // Orientation save is in flight; block editing and wait until server has updated orientation
+        localPaintedKeyRef.current = null;
+        maskReadyRef.current = false;
+        onTrainingMaskLoadingRef.current?.(true);
+        return;
+      }
+
+      if (!trainingMaskUrl) {
+        localPaintedKeyRef.current = null;
+        loadedCanvasOwnerRef.current = null;
+        trainUndoRef.current = [];
+        trainRedoRef.current = [];
+        notifyHistory();
+        setHasLocalTrainMask(false);
+        maskReadyRef.current = true;
+        onTrainingMaskLoadingRef.current?.(false);
+        return;
+      }
+
+      // Skip server reload only if this exact orientKey AND canvas owner were just painted locally
+      if (localPaintedKeyRef.current === orientKey && loadedCanvasOwnerRef.current === imageName) {
+        maskReadyRef.current = true;
+        onTrainingMaskLoadingRef.current?.(false);
+        return;
+      }
+
+      // Clear local paint cache and block painting until the server mask finishes loading
+      localPaintedKeyRef.current = null;
+      loadedCanvasOwnerRef.current = null;
+      maskReadyRef.current = false;
+      onTrainingMaskLoadingRef.current?.(true);
+      trainUndoRef.current = [];
+      trainRedoRef.current = [];
+      notifyHistory();
+
+      let cancelled = false;
+      const mImg = new window.Image();
+      mImg.crossOrigin = 'anonymous';
+      mImg.onload = () => {
+        if (cancelled) return;
+        const { dataCanvas } = ensureTrainCanvases(effW, effH);
+        const ctx = dataCanvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return;
+        ctx.clearRect(0, 0, effW, effH);
+        ctx.drawImage(mImg, 0, 0, effW, effH);
+        loadedCanvasOwnerRef.current = imageName;
+        maskReadyRef.current = true;
+        setHasLocalTrainMask(true);
+        refreshMaskOverlay();
+        setMaskRenderVersion((v) => v + 1);
+        onTrainingMaskLoadingRef.current?.(false);
+      };
+      mImg.onerror = () => {
+        if (!cancelled) {
+          // Keep maskReadyRef false on load failure so a click cannot overwrite the saved mask
+          maskReadyRef.current = false;
+          setHasLocalTrainMask(false);
+          onTrainingMaskLoadingRef.current?.(false);
+        }
+      };
+      mImg.src = trainingMaskUrl;
+      return () => {
+        cancelled = true;
+      };
+    }, [
+      imgMatchesCurrent,
+      imageName,
+      trainingMaskUrl,
+      trainingMaskSyncing,
+      orientKey,
+      effW,
+      effH,
+      ensureTrainCanvases,
+      notifyHistory,
+    ]);
+
+    // Re-render overlay whenever display parameters change
+    useEffect(() => {
+      if (hasLocalTrainMask && showTrainingMask) {
+        refreshMaskOverlay();
+        setMaskRenderVersion((v) => v + 1);
+      }
+    }, [hasLocalTrainMask, showTrainingMask, maskFeather, trainMaskOpacity, trainMaskRawPreview, refreshMaskOverlay]);
+
+    const pushTrainUndoSnapshot = useCallback(() => {
+      const dataCanvas = maskDataCanvasRef.current;
+      if (!dataCanvas) return;
+      const ctx = dataCanvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return;
+      const snap = ctx.getImageData(0, 0, dataCanvas.width, dataCanvas.height);
+      trainUndoRef.current = [...trainUndoRef.current.slice(-19), snap];
+      trainRedoRef.current = [];
+      notifyHistory();
+    }, [notifyHistory]);
+
+    const initWhiteMaskIfNeeded = useCallback(() => {
+      if (!maskReadyRef.current || !imgMatchesCurrent) return null;
+      const { dataCanvas } = ensureTrainCanvases(effW, effH);
+      const ctx = dataCanvas.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return null;
+      if (!hasLocalTrainMask || loadedCanvasOwnerRef.current !== imageName) {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, effW, effH);
+        loadedCanvasOwnerRef.current = imageName;
+        setHasLocalTrainMask(true);
+        refreshMaskOverlay();
+        setMaskRenderVersion((v) => v + 1);
+      }
+      return ctx;
+    }, [effW, effH, imageName, imgMatchesCurrent, hasLocalTrainMask, ensureTrainCanvases, refreshMaskOverlay]);
+
+    const paintTrainDab = useCallback(
+      (ctx: CanvasRenderingContext2D, cx: number, cy: number) => {
+        const radius = Math.max(1, trainBrushSize / 2);
+        const byteVal = Math.round((trainBrushWeight / 100) * 255);
+        const soft = Math.max(0, Math.min(1, trainBrushSoftness / 100));
+
+        ctx.save();
+        if (soft < 0.02) {
+          ctx.fillStyle = `rgb(${byteVal},${byteVal},${byteVal})`;
+          ctx.beginPath();
+          ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          const innerR = Math.max(0, radius * (1 - soft));
+          const grad = ctx.createRadialGradient(cx, cy, innerR, cx, cy, radius);
+          grad.addColorStop(0, `rgba(${byteVal},${byteVal},${byteVal},1)`);
+          grad.addColorStop(1, `rgba(${byteVal},${byteVal},${byteVal},0)`);
+          ctx.fillStyle = grad;
+          ctx.beginPath();
+          ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      },
+      [trainBrushSize, trainBrushWeight, trainBrushSoftness],
+    );
+
+    const paintTrainSegment = useCallback(
+      (x0: number, y0: number, x1: number, y1: number) => {
+        const dataCanvas = maskDataCanvasRef.current;
+        if (!dataCanvas) return;
+        const ctx = dataCanvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return;
+
+        const dx = x1 - x0;
+        const dy = y1 - y0;
+        const dist = Math.hypot(dx, dy);
+        const radius = Math.max(1, trainBrushSize / 2);
+        const step = Math.max(1, radius * 0.22);
+        const steps = Math.max(1, Math.ceil(dist / step));
+
+        for (let i = 0; i <= steps; i++) {
+          const t = steps === 0 ? 0 : i / steps;
+          paintTrainDab(ctx, x0 + dx * t, y0 + dy * t);
+        }
+
+        const padPx = radius + 4;
+        const minX = Math.min(x0, x1) - padPx;
+        const minY = Math.min(y0, y1) - padPx;
+        const maxX = Math.max(x0, x1) + padPx;
+        const maxY = Math.max(y0, y1) + padPx;
+        refreshMaskOverlay({ x: minX, y: minY, w: maxX - minX, h: maxY - minY });
+      },
+      [trainBrushSize, paintTrainDab, refreshMaskOverlay],
+    );
 
     // Fit effective image into stage with padding
     const pad = 32;
@@ -274,7 +666,7 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
       }
     }, [tool, state.crop, imgEl, aspectRatio, spaceHeld, scale, pan.x, pan.y]);
 
-    // Export binary white-on-black mask PNG at exact natural post-orientation resolution (effW x effH)
+    // Export masks & expose training mask operations
     useImperativeHandle(
       ref,
       () => ({
@@ -309,8 +701,88 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
 
           return canvas.toDataURL('image/png');
         },
+        fillTrainingMask: (value: number) => {
+          if (!imgMatchesCurrent || !maskReadyRef.current) return;
+          const ctx = initWhiteMaskIfNeeded();
+          if (!ctx) return;
+          pushTrainUndoSnapshot();
+          const v = Math.max(0, Math.min(255, Math.round(value)));
+          ctx.fillStyle = `rgb(${v},${v},${v})`;
+          ctx.fillRect(0, 0, effW, effH);
+          refreshMaskOverlay();
+          setMaskRenderVersion((n) => n + 1);
+          scheduleMaskSave();
+        },
+        invertTrainingMask: () => {
+          if (!imgMatchesCurrent || !maskReadyRef.current) return;
+          const ctx = initWhiteMaskIfNeeded();
+          if (!ctx) return;
+          pushTrainUndoSnapshot();
+          const imgData = ctx.getImageData(0, 0, effW, effH);
+          const d = imgData.data;
+          for (let i = 0; i < d.length; i += 4) {
+            const inv = 255 - d[i];
+            d[i] = inv;
+            d[i + 1] = inv;
+            d[i + 2] = inv;
+            d[i + 3] = 255;
+          }
+          ctx.putImageData(imgData, 0, 0);
+          refreshMaskOverlay();
+          setMaskRenderVersion((n) => n + 1);
+          scheduleMaskSave();
+        },
+        undoTrainingMask: () => {
+          const dataCanvas = maskDataCanvasRef.current;
+          if (!dataCanvas || !maskReadyRef.current || trainUndoRef.current.length === 0) return;
+          const ctx = dataCanvas.getContext('2d', { willReadFrequently: true });
+          if (!ctx) return;
+          const cur = ctx.getImageData(0, 0, dataCanvas.width, dataCanvas.height);
+          const prev = trainUndoRef.current[trainUndoRef.current.length - 1];
+          trainUndoRef.current = trainUndoRef.current.slice(0, -1);
+          trainRedoRef.current = [...trainRedoRef.current.slice(-19), cur];
+          ctx.putImageData(prev, 0, 0);
+          notifyHistory();
+          refreshMaskOverlay();
+          setMaskRenderVersion((n) => n + 1);
+          scheduleMaskSave();
+        },
+        redoTrainingMask: () => {
+          const dataCanvas = maskDataCanvasRef.current;
+          if (!dataCanvas || !maskReadyRef.current || trainRedoRef.current.length === 0) return;
+          const ctx = dataCanvas.getContext('2d', { willReadFrequently: true });
+          if (!ctx) return;
+          const cur = ctx.getImageData(0, 0, dataCanvas.width, dataCanvas.height);
+          const next = trainRedoRef.current[trainRedoRef.current.length - 1];
+          trainRedoRef.current = trainRedoRef.current.slice(0, -1);
+          trainUndoRef.current = [...trainUndoRef.current.slice(-19), cur];
+          ctx.putImageData(next, 0, 0);
+          notifyHistory();
+          refreshMaskOverlay();
+          setMaskRenderVersion((n) => n + 1);
+          scheduleMaskSave();
+        },
+        flushTrainingMask: async () => {
+          await flushPendingMaskSave();
+        },
+        cancelPendingTrainingMaskSave: () => {
+          cancelPendingMaskSave();
+        },
       }),
-      [imgEl, strokes, effW, effH],
+      [
+        imgEl,
+        imgMatchesCurrent,
+        strokes,
+        effW,
+        effH,
+        initWhiteMaskIfNeeded,
+        pushTrainUndoSnapshot,
+        refreshMaskOverlay,
+        scheduleMaskSave,
+        notifyHistory,
+        flushPendingMaskSave,
+        cancelPendingMaskSave,
+      ],
     );
 
     const cropBox: CropBox = state.crop ?? { x: 0, y: 0, width: 1, height: 1 };
@@ -370,11 +842,18 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
       e.evt.preventDefault();
       if (!imgEl) return;
 
-      // Ctrl + Scroll adjusts brush size when in mask mode
+      // Ctrl + Scroll adjusts brush size when in mask or train-mask mode
       if (e.evt.ctrlKey && tool === 'mask' && onBrushSizeChange) {
         const delta = Math.max(2, Math.round(brushSize * 0.12));
         const next = e.evt.deltaY < 0 ? brushSize + delta : brushSize - delta;
         onBrushSizeChange(Math.max(6, Math.min(250, next)));
+        return;
+      }
+
+      if (e.evt.ctrlKey && tool === 'train-mask' && onTrainBrushSizeChange) {
+        const delta = Math.max(2, Math.round(trainBrushSize * 0.12));
+        const next = e.evt.deltaY < 0 ? trainBrushSize + delta : trainBrushSize - delta;
+        onTrainBrushSizeChange(Math.max(4, Math.min(350, next)));
         return;
       }
 
@@ -449,6 +928,20 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
         return;
       }
 
+      if (tool === 'train-mask') {
+        const pt = getNormalizedPointer(stage);
+        if (!pt || !imgMatchesCurrent || !maskReadyRef.current) return;
+        const ctx = initWhiteMaskIfNeeded();
+        if (!ctx) return;
+        pushTrainUndoSnapshot();
+        const px = pt.nx * effW;
+        const py = pt.ny * effH;
+        trainDrawingRef.current = true;
+        lastTrainPtRef.current = { x: px, y: py };
+        paintTrainSegment(px, py, px, py);
+        return;
+      }
+
       if (tool !== 'mask') return;
       const pt = getNormalizedPointer(stage);
       if (!pt) return;
@@ -494,6 +987,17 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
         return;
       }
 
+      if (trainDrawingRef.current && tool === 'train-mask') {
+        const pt = getNormalizedPointer(stage);
+        if (!pt) return;
+        const px = pt.nx * effW;
+        const py = pt.ny * effH;
+        const prev = lastTrainPtRef.current ?? { x: px, y: py };
+        paintTrainSegment(prev.x, prev.y, px, py);
+        lastTrainPtRef.current = { x: px, y: py };
+        return;
+      }
+
       if (!drawing || tool !== 'mask') return;
       const pt = getNormalizedPointer(stage);
       if (!pt) return;
@@ -511,6 +1015,14 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
       if (panning) setPanning(null);
       if (bgDragging) setBgDragging(null);
       if (drawing) setDrawing(false);
+      if (trainDrawingRef.current) {
+        trainDrawingRef.current = false;
+        lastTrainPtRef.current = null;
+        if (maskFeather > 0.05) {
+          refreshMaskOverlay();
+        }
+        scheduleMaskSave();
+      }
     };
 
     const handlePointerLeave = () => {
@@ -519,7 +1031,8 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
     };
 
     const isPanCursor = panning !== null || tool === 'pan' || spaceHeld;
-    const showBrushCircle = tool === 'mask' && !isPanCursor && cursorPos !== null && imgEl !== null;
+    const isAnyBrushTool = tool === 'mask' || tool === 'train-mask';
+    const showBrushCircle = isAnyBrushTool && !isPanCursor && cursorPos !== null && imgEl !== null;
     const cursorClass = panning || bgDragging?.mode === 'pan'
       ? 'cursor-grabbing'
       : bgDragging?.mode === 'rotate'
@@ -532,12 +1045,19 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
               : 'cursor-move'
             : tool === 'eyedropper'
               ? 'cursor-crosshair'
-              : tool === 'mask'
+              : isAnyBrushTool
                 ? 'cursor-none'
                 : 'cursor-default';
 
     const zoomPct = Math.round(scale * 100);
-    const brushScreenRadius = Math.max(2, (brushSize * scale) / 2);
+    const activeBrushPx = tool === 'train-mask' ? trainBrushSize : brushSize;
+    const brushScreenRadius = Math.max(2, (activeBrushPx * scale) / 2);
+    const trainCursorColor =
+      trainBrushWeight >= 75 ? '#34d399' : trainBrushWeight >= 25 ? '#fbbf24' : '#fb7185';
+    const trainInnerRadius =
+      tool === 'train-mask' && trainBrushSoftness > 5
+        ? Math.max(1, brushScreenRadius * (1 - trainBrushSoftness / 100))
+        : 0;
 
     return (
       <div
@@ -588,6 +1108,30 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
               </Group>
             )}
           </Layer>
+
+          {/* Training mask overlay layer */}
+          {imgEl && showTrainingMask && hasLocalTrainMask && maskOverlayCanvasRef.current && (
+            <Layer listening={false}>
+              <Group
+                x={offsetX}
+                y={offsetY}
+                clipX={0}
+                clipY={0}
+                clipWidth={dispW}
+                clipHeight={dispH}
+              >
+                <KonvaImage
+                  ref={maskKonvaImgRef}
+                  key={maskRenderVersion}
+                  image={maskOverlayCanvasRef.current}
+                  x={0}
+                  y={0}
+                  width={dispW}
+                  height={dispH}
+                />
+              </Group>
+            </Layer>
+          )}
 
           {/* Mask strokes layer */}
           {imgEl && strokes.length > 0 && (
@@ -777,10 +1321,25 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
                 />
                 <Circle
                   radius={brushScreenRadius}
-                  stroke={eraser ? '#818cf8' : '#f87171'}
+                  stroke={
+                    tool === 'train-mask'
+                      ? trainCursorColor
+                      : eraser
+                        ? '#818cf8'
+                        : '#f87171'
+                  }
                   strokeWidth={1.5}
-                  dash={eraser ? [4, 3] : undefined}
+                  dash={tool === 'mask' && eraser ? [4, 3] : undefined}
                 />
+                {trainInnerRadius > 2 && (
+                  <Circle
+                    radius={trainInnerRadius}
+                    stroke={trainCursorColor}
+                    strokeWidth={1}
+                    dash={[3, 3]}
+                    opacity={0.75}
+                  />
+                )}
                 <Circle radius={1.5} fill="#ffffff" stroke="rgba(0,0,0,0.8)" strokeWidth={0.75} />
               </Group>
             </Layer>
@@ -869,6 +1428,16 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
                 <span className="hidden md:inline text-zinc-700">|</span>
                 <span className="hidden md:inline text-zinc-400 shrink-0">
                   Brush: <strong className="text-red-300">{brushSize}px</strong> (Ctrl+Scroll)
+                </span>
+              </>
+            )}
+
+            {tool === 'train-mask' && (
+              <>
+                <span className="hidden md:inline text-zinc-700">|</span>
+                <span className="hidden md:inline text-zinc-400 shrink-0">
+                  Weight: <strong className="text-rose-300">{trainBrushWeight}%</strong> · Brush:{' '}
+                  <strong className="text-rose-300">{trainBrushSize}px</strong> (Ctrl+Scroll)
                 </span>
               </>
             )}

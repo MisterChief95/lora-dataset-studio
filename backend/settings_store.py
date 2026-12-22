@@ -28,6 +28,7 @@ class ProjectRecord(BaseModel):
     thumb_size: int = 190
     export_auto_rename: bool = False
     export_prefix: str = ""
+    export_mask_suffix: str = "_mask"
 
 
 class AppSettings(BaseModel):
@@ -37,6 +38,7 @@ class AppSettings(BaseModel):
     default_round_to: Literal[8, 16, 32, 64] = 64
     default_output_format: Literal["png", "jpg", "webp"] = "png"
     default_upscaler: Literal["lanczos", "spandrel"] = "lanczos"
+    default_mask_suffix: str = "_mask"
     ui_font_scale: int = Field(100, ge=80, le=150)
     thumbnail_fit: Literal["cover", "contain"] = "cover"
     recent_projects: list[ProjectRecord] = Field(default_factory=list)
@@ -199,15 +201,19 @@ def write_and_record_project(
     thumb_size: int | None = None,
     export_auto_rename: bool | None = None,
     export_prefix: str | None = None,
+    export_mask_suffix: str | None = None,
 ) -> ProjectRecord:
     output_dir.mkdir(parents=True, exist_ok=True)
     proj_path = (project_file or (output_dir / "project.loraproj.json")).resolve()
+
+    settings = load_settings()
 
     # Preserve previously saved project preferences if caller didn't override them
     existing_cfg: dict[str, object] = {}
     existing_thumb = 190
     existing_auto_rename = False
     existing_prefix = ""
+    existing_mask_suffix = settings.default_mask_suffix or "_mask"
     if proj_path.is_file():
         try:
             prev = ProjectRecord.model_validate(json.loads(proj_path.read_text(encoding="utf-8")))
@@ -215,6 +221,7 @@ def write_and_record_project(
             existing_thumb = prev.thumb_size
             existing_auto_rename = prev.export_auto_rename
             existing_prefix = prev.export_prefix
+            existing_mask_suffix = prev.export_mask_suffix
         except Exception:
             pass
 
@@ -229,10 +236,10 @@ def write_and_record_project(
         thumb_size=existing_thumb if thumb_size is None else thumb_size,
         export_auto_rename=existing_auto_rename if export_auto_rename is None else export_auto_rename,
         export_prefix=existing_prefix if export_prefix is None else export_prefix,
+        export_mask_suffix=existing_mask_suffix if export_mask_suffix is None else export_mask_suffix,
     )
     proj_path.write_text(json.dumps(record.model_dump(), indent=2), encoding="utf-8")
 
-    settings = load_settings()
     ws_key = str(workspace_dir.resolve()).lower()
     out_key = str(output_dir.resolve()).lower()
     remaining = [
@@ -282,7 +289,7 @@ def remove_recent_project(
                 if target.is_file():
                     target.unlink()
                     deleted_files.append(str(target))
-            for dname in (".thumb_cache", ".inpaint_cache", ".bg_cache"):
+            for dname in (".thumb_cache", ".inpaint_cache", ".bg_cache", ".mask_cache"):
                 target = out_dir / dname
                 if target.is_dir():
                     shutil.rmtree(target, ignore_errors=True)

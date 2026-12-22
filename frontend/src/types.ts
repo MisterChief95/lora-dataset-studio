@@ -7,7 +7,15 @@ export interface CropBox {
 
 export type UpscalerMode = 'lanczos' | 'spandrel';
 export type UpscalePreset = '4x-ultrasharp' | '4x-nmkd-siax' | 'realesrgan-x4plus' | 'custom';
-export type ExportMode = 'all' | 'images' | 'tags';
+export type ExportMode = 'all' | 'images' | 'tags' | 'masks';
+
+export interface MaskStats {
+  mean_weight: number;
+  included_fraction: number;
+  excluded_fraction: number;
+  full_weight_fraction: number;
+  zero_weight_fraction: number;
+}
 
 export interface ChromaKeySettings {
   enabled: boolean;
@@ -93,10 +101,13 @@ export interface ImageEditState {
   export_stem?: string | null;
   caption: string;
   inpainted_file: string | null;
+  mask_file?: string | null;
+  mask_feather?: number;
   chroma_key?: ChromaKeySettings;
   color_adjust?: ColorAdjustments;
   exported: boolean;
   exported_file?: string | null;
+  exported_mask_file?: string | null;
   excluded: boolean;
 }
 
@@ -128,6 +139,7 @@ export interface WorkspaceInfo {
   thumb_size?: number;
   export_auto_rename?: boolean;
   export_prefix?: string;
+  export_mask_suffix?: string;
   images: WorkspaceImage[];
 }
 
@@ -139,8 +151,8 @@ export interface HealthInfo {
   loaded_models: string[];
 }
 
-export type EditorTool = 'crop' | 'mask' | 'pan' | 'eyedropper' | 'bg-adjust';
-export type RightTab = 'transform' | 'color' | 'inpaint' | 'caption';
+export type EditorTool = 'crop' | 'mask' | 'train-mask' | 'pan' | 'eyedropper' | 'bg-adjust';
+export type RightTab = 'transform' | 'color' | 'inpaint' | 'mask' | 'caption';
 export type AppView = 'gallery' | 'editor' | 'bulk-transform' | 'bulk-tags' | 'settings';
 
 export type BulkTagAction = 'add_prefix' | 'add_suffix' | 'remove_tags' | 'strip_banned';
@@ -184,6 +196,7 @@ export interface AppSettings {
   default_round_to: 8 | 16 | 32 | 64;
   default_output_format: 'png' | 'jpg' | 'webp';
   default_upscaler: UpscalerMode;
+  default_mask_suffix?: string;
   ui_font_scale: number;
   thumbnail_fit: ThumbnailFit;
   recent_projects?: ProjectRecord[];
@@ -238,9 +251,12 @@ export const DEFAULT_EDIT_STATE: ImageEditState = {
   export_stem: null,
   caption: '',
   inpainted_file: null,
+  mask_file: null,
+  mask_feather: 0,
   chroma_key: { ...DEFAULT_CHROMA_KEY },
   color_adjust: { ...DEFAULT_COLOR_ADJUST },
   exported: false,
   exported_file: null,
+  exported_mask_file: null,
   excluded: false,
 };
