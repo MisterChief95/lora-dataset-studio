@@ -97,6 +97,7 @@ class ImageEditState(BaseModel):
     color_adjust: ColorAdjustments = Field(default_factory=ColorAdjustments)
     exported: bool = False
     exported_file: str | None = None
+    exported_mask_file: str | None = None
     excluded: bool = False
 
 
@@ -628,6 +629,32 @@ def map_mask_to_source_space(
     unoriented = unorient_image(post_mask, state, resample=Image.Resampling.BILINEAR, fillcolor=0)
     if unoriented.size != (nat_w, nat_h):
         unoriented = unoriented.resize((nat_w, nat_h), Image.Resampling.BILINEAR)
+
+    if abs(state.straighten) > 1e-3:
+        # Preserve pixels outside the rotated straighten frame so saving never blacks out source corners
+        valid = unorient_image(
+            Image.new("L", post_mask.size, 255),
+            state,
+            resample=Image.Resampling.BILINEAR,
+            fillcolor=0,
+        )
+        if valid.size != (nat_w, nat_h):
+            valid = valid.resize((nat_w, nat_h), Image.Resampling.BILINEAR)
+        valid_alpha = np.asarray(valid, dtype=np.float32) / 255.0
+        unoriented_arr = np.asarray(unoriented, dtype=np.float32)
+
+        if existing_source_mask is not None:
+            ex = existing_source_mask.convert("L")
+            if ex.size != (nat_w, nat_h):
+                ex = ex.resize((nat_w, nat_h), Image.Resampling.BILINEAR)
+            outside_arr = np.asarray(ex, dtype=np.float32)
+        else:
+            outside_arr = np.full((nat_h, nat_w), float(np.clip(fallback_fill, 0, 255)), dtype=np.float32)
+
+        # unoriented_arr is already premultiplied by valid_alpha near the rotated edge (fillcolor=0)
+        blended = unoriented_arr + outside_arr * (1.0 - valid_alpha)
+        return Image.fromarray(np.round(np.clip(blended, 0.0, 255.0)).astype(np.uint8), mode="L")
+
     return unoriented
 
 

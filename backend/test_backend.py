@@ -1736,7 +1736,7 @@ def test_training_mask_lifecycle_transforms_export_and_cleanup(tmp_path: Path, m
     )
     assert r_shapes.status_code == 200
     body = r_shapes.json()
-    assert body["state"]["mask_file"] == ".mask_cache/hero.png"
+    assert body["state"]["mask_file"] == ".mask_cache/hero.png.png"
     assert body["state"]["mask_feather"] == 2.0
     assert 0.0 < body["stats"]["excluded_fraction"] < 0.5
 
@@ -1792,7 +1792,7 @@ def test_training_mask_lifecycle_transforms_export_and_cleanup(tmp_path: Path, m
     )
     r_ck = client.post("/api/mask/hero.png/from-chroma-key")
     assert r_ck.status_code == 200
-    with Image.open(src_dir / "output" / ".mask_cache" / "hero.png") as ck_mask:
+    with Image.open(src_dir / "output" / ".mask_cache" / "hero.png.png") as ck_mask:
         assert ck_mask.size == (400, 200)
         assert ck_mask.getpixel((200, 100)) > 240  # foreground red square
         assert ck_mask.getpixel((10, 10)) < 15     # green backdrop
@@ -1813,7 +1813,7 @@ def test_training_mask_lifecycle_transforms_export_and_cleanup(tmp_path: Path, m
     r_del = client.delete("/api/mask/hero.png")
     assert r_del.status_code == 200
     assert r_del.json()["state"]["mask_file"] is None
-    assert not (src_dir / "output" / ".mask_cache" / "hero.png").exists()
+    assert not (src_dir / "output" / ".mask_cache" / "hero.png.png").exists()
 
     # Recreate a mask, then verify remove_recent_project(delete_files=True) cleans .mask_cache/
     assert (
@@ -1832,7 +1832,7 @@ def test_training_mask_lifecycle_transforms_export_and_cleanup(tmp_path: Path, m
     assert any(".mask_cache" in p for p in removed["deleted_files"])
     # Exports and source images remain untouched
     assert (src_dir / "hero.png").is_file()
-    assert hero_mask_path.is_file()
+    assert (export_root / "hero_m.png").is_file()
 
 
 def test_mcp_training_mask_tools_and_stdio_bridge(tmp_path: Path, monkeypatch):
@@ -1892,7 +1892,7 @@ def test_mcp_training_mask_tools_and_stdio_bridge(tmp_path: Path, monkeypatch):
         res_payload = r_tool.json()["result"]
         assert res_payload.get("isError") is not True
         tool_data = res_payload.get("structuredContent") or _json.loads(res_payload["content"][0]["text"])
-        assert tool_data["state"]["mask_file"] == ".mask_cache/char.png"
+        assert tool_data["state"]["mask_file"] == ".mask_cache/char.png.png"
         assert tool_data["state"]["mask_feather"] == 1.5
         assert tool_data["stats"]["excluded_fraction"] > 0.2
 
@@ -1929,6 +1929,103 @@ def test_mcp_training_mask_tools_and_stdio_bridge(tmp_path: Path, monkeypatch):
 
         cleared = bridge.update_training_mask("char.png", clear=True)
         assert cleared["state"]["mask_file"] is None
+
+
+def test_training_mask_review_regressions(tmp_path: Path, monkeypatch):
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / "reg_ds"
+    src_dir.mkdir()
+    _make_image(src_dir / "same.png", (200, 200), color=(20, 40, 200))
+    Image.new("RGB", (200, 200), (200, 40, 20)).save(src_dir / "same.jpg", format="JPEG")
+    _make_image(src_dir / "hero.png", (200, 200), color=(40, 180, 40))
+    _make_image(src_dir / "hero_mask.png", (200, 200), color=(220, 220, 40))
+
+    assert client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)}).status_code == 200
+    export_root = src_dir / "output" / "export"
+
+    # #7: same.png and same.jpg get distinct .mask_cache files and never overwrite each other
+    r_png = client.post(
+        "/api/mask/same.png/shapes",
+        json={"base": "white", "shapes": [{"type": "rect", "x": 0.0, "y": 0.0, "width": 0.5, "height": 1.0, "weight": 0.0}]},
+    )
+    r_jpg = client.post(
+        "/api/mask/same.jpg/shapes",
+        json={"base": "black", "shapes": [{"type": "rect", "x": 0.0, "y": 0.0, "width": 0.5, "height": 1.0, "weight": 1.0}]},
+    )
+    assert r_png.status_code == 200 and r_jpg.status_code == 200
+    assert r_png.json()["state"]["mask_file"] == ".mask_cache/same.png.png"
+    assert r_jpg.json()["state"]["mask_file"] == ".mask_cache/same.jpg.png"
+    with Image.open(io.BytesIO(client.get("/api/mask/same.png").content)) as m_png:
+        assert m_png.getpixel((25, 100)) < 10 and m_png.getpixel((175, 100)) > 245
+    with Image.open(io.BytesIO(client.get("/api/mask/same.jpg").content)) as m_jpg:
+        assert m_jpg.getpixel((25, 100)) > 245 and m_jpg.getpixel((175, 100)) < 10
+
+    # #3: PUT /api/state/{name} with stale mask_file=None preserves server's mask_file
+    stale_state = ImageEditState(mask_file=None, caption="kept")
+    r_put = client.put("/api/state/same.png", json=stale_state.model_dump())
+    assert r_put.status_code == 200
+    assert r_put.json()["state"]["mask_file"] == ".mask_cache/same.png.png"
+    assert r_put.json()["state"]["caption"] == "kept"
+
+    # #6: Straighten preserves existing source mask corners outside the rotated frame
+    all_white_buf = io.BytesIO()
+    Image.new("L", (200, 200), 255).save(all_white_buf, format="PNG")
+    all_white_b64 = "data:image/png;base64," + base64.b64encode(all_white_buf.getvalue()).decode("ascii")
+    assert client.put("/api/mask/hero.png", json={"mask_png_base64": all_white_b64, "space": "source"}).status_code == 200
+    assert client.patch("/api/transform/hero.png", json={"straighten": 20.0}).status_code == 200
+    # Re-save an all-white mask in post_orientation space while straightened 20 deg
+    assert client.put("/api/mask/hero.png", json={"mask_png_base64": all_white_b64, "space": "post_orientation"}).status_code == 200
+    # Un-straighten and verify the source corners are still white (not blacked out)
+    assert client.patch("/api/transform/hero.png", json={"straighten": 0.0}).status_code == 200
+    with Image.open(io.BytesIO(client.get("/api/mask/hero.png", params={"orient": False}).content)) as m_hero:
+        assert m_hero.getpixel((0, 0)) > 240
+        assert m_hero.getpixel((199, 0)) > 240
+        assert m_hero.getpixel((0, 199)) > 240
+        assert m_hero.getpixel((199, 199)) > 240
+
+    # #9: Name collision (hero.png mask -> hero_mask.png collides with source hero_mask.png)
+    r_col_single = client.post("/api/export/hero.png")
+    assert r_col_single.status_code == 409
+    assert "collision" in r_col_single.json()["detail"].lower()
+
+    r_col_batch = client.post("/api/export-all", json={"mode": "all", "names": ["hero.png", "hero_mask.png"]}).json()
+    assert len(r_col_batch["errors"]) == 1
+    assert "collision" in r_col_batch["errors"][0].lower()
+    # hero_mask.png must be the real yellow RGB image, NOT overwritten by hero.png's grayscale mask!
+    with Image.open(export_root / "hero_mask.png") as real_img:
+        assert real_img.mode == "RGB"
+        r, g, b = real_img.getpixel((10, 10))
+        assert r > 200 and g > 200 and b < 80
+
+    # #8 & #10: Suffix change removes old exported mask, deleting mask removes stale export,
+    # and prune-orphans cleans exported_mask_file even after suffix changed or exported via mode="masks"
+    r_m1 = client.post("/api/export/hero.png", params={"mode": "masks", "mask_suffix": "_v1"})
+    assert r_m1.status_code == 200
+    assert (export_root / "hero_v1.png").is_file()
+
+    r_m2 = client.post("/api/export/hero.png", params={"mode": "masks", "mask_suffix": "_v2"})
+    assert r_m2.status_code == 200
+    assert not (export_root / "hero_v1.png").exists()
+    assert (export_root / "hero_v2.png").is_file()
+
+    # Delete mask and re-export -> stale hero_v2.png must be removed
+    assert client.delete("/api/mask/hero.png").status_code == 200
+    assert client.post("/api/export/hero.png", params={"mode": "images", "mask_suffix": "_v2"}).status_code == 200
+    assert not (export_root / "hero_v2.png").exists()
+
+    # Export mask with mode="masks", change project suffix, delete source file, then prune orphans
+    assert client.put("/api/mask/hero.png", json={"mask_png_base64": all_white_b64, "space": "source"}).status_code == 200
+    assert client.post("/api/export/hero.png", params={"mode": "masks", "mask_suffix": "_old"}).status_code == 200
+    assert (export_root / "hero_old.png").is_file()
+    assert client.put("/api/project/preferences", json={"export_mask_suffix": "_new"}).status_code == 200
+    (src_dir / "hero.png").unlink()
+    pruned = client.post("/api/project/prune-orphans").json()
+    assert "hero.png" in pruned["pruned_entries"]
+    assert not (export_root / "hero_old.png").exists()
+    assert not (src_dir / "output" / ".mask_cache" / "hero.png.png").exists()
+
 
 
 

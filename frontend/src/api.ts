@@ -186,8 +186,14 @@ export const api = {
       }),
     }),
 
-  trainingMaskUrl: (name: string, cacheKey = 0, orient = true, applyFeather = false) =>
-    `/api/mask/${encodeRelPath(name)}?orient=${orient}&apply_feather=${applyFeather}&v=${cacheKey}`,
+  trainingMaskUrl: (
+    name: string,
+    cacheKey = 0,
+    orient = true,
+    applyFeather = false,
+    orientSig = '',
+  ) =>
+    `/api/mask/${encodeRelPath(name)}?orient=${orient}&apply_feather=${applyFeather}&v=${cacheKey}${orientSig ? `&o=${encodeURIComponent(orientSig)}` : ''}`,
 
   saveTrainingMask: (
     name: string,

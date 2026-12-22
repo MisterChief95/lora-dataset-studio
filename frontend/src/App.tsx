@@ -129,6 +129,12 @@ export default function App() {
   const [trainMaskCanRedo, setTrainMaskCanRedo] = useState(false);
   const [savingMask, setSavingMask] = useState(false);
   const [maskBusy, setMaskBusy] = useState(false);
+  const [maskLoading, setMaskLoading] = useState(false);
+  const [maskSyncingImage, setMaskSyncingImage] = useState<string | null>(null);
+  const maskOpSeqRef = useRef(0);
+  const maskSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const stateSavePromiseRef = useRef<Promise<void>>(Promise.resolve());
+  const maskSyncSeqRef = useRef(0);
 
   // Caption state
   const [captionCfg, setCaptionCfg] = useState<CaptionRequest>(DEFAULT_CAPTION_CFG);
@@ -409,18 +415,60 @@ export default function App() {
   };
 
   const persistStateDebounced = useCallback(
-    (name: string, nextState: ImageEditState, refreshThumb = false) => {
+    (
+      name: string,
+      nextState: ImageEditState,
+      refreshThumb = false,
+      reloadMaskAfterSave = false,
+      immediate = false,
+    ) => {
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = window.setTimeout(() => {
-        api
-          .saveState(name, nextState)
-          .then(() => {
-            if (refreshThumb) {
-              setCacheKeys((k) => ({ ...k, [name]: (k[name] ?? 0) + 1 }));
-            }
-          })
-          .catch((err) => showError(err));
-      }, 250);
+
+      let syncSeq = 0;
+      let preFlush: Promise<void> = Promise.resolve();
+      if (reloadMaskAfterSave) {
+        syncSeq = ++maskSyncSeqRef.current;
+        setMaskSyncingImage(name);
+        // Synchronously trigger flush BEFORE updating stateSavePromiseRef so flush commits
+        // under the previous orientation without deadlocking on the new stateSavePromiseRef.
+        preFlush = (async () => {
+          await canvasRef.current?.flushTrainingMask();
+          await maskSaveQueueRef.current;
+        })();
+      }
+
+      const runSave = async () => {
+        if (reloadMaskAfterSave) {
+          await preFlush;
+        }
+        try {
+          await api.saveState(name, nextState);
+          if (refreshThumb) {
+            setCacheKeys((k) => ({ ...k, [name]: (k[name] ?? 0) + 1 }));
+          }
+          if (reloadMaskAfterSave && maskSyncSeqRef.current === syncSeq) {
+            setMaskCacheKeys((k) => ({ ...k, [name]: (k[name] ?? 0) + 1 }));
+          }
+        } catch (err) {
+          showError(err);
+        } finally {
+          if (reloadMaskAfterSave && maskSyncSeqRef.current === syncSeq) {
+            setMaskSyncingImage((cur) => (cur === name ? null : cur));
+          }
+        }
+      };
+
+      const schedule = new Promise<void>((resolve) => {
+        if (immediate) {
+          void runSave().finally(resolve);
+        } else {
+          saveTimerRef.current = window.setTimeout(() => {
+            saveTimerRef.current = null;
+            void runSave().finally(resolve);
+          }, 250);
+        }
+      });
+      stateSavePromiseRef.current = schedule;
     },
     [],
   );
@@ -439,6 +487,14 @@ export default function App() {
         'flip_v' in patch ||
         'chroma_key' in patch ||
         'color_adjust' in patch;
+      const discreteOrientChanged =
+        ('rotate90' in patch && patch.rotate90 !== prev.rotate90) ||
+        ('flip_h' in patch && patch.flip_h !== prev.flip_h) ||
+        ('flip_v' in patch && patch.flip_v !== prev.flip_v);
+      const straightenChanged =
+        'straighten' in patch && patch.straighten !== prev.straighten;
+      const orientationChanged = discreteOrientChanged || straightenChanged;
+      const reloadMaskAfterSave = orientationChanged && Boolean(prev.mask_file);
 
       if (pushUndo) {
         setUndoStack((u) => ({
@@ -450,7 +506,13 @@ export default function App() {
       setImages((list) =>
         list.map((item) => (item.name === name ? { ...item, state: next } : item)),
       );
-      persistStateDebounced(name, next, visualChanged);
+      persistStateDebounced(
+        name,
+        next,
+        visualChanged,
+        reloadMaskAfterSave,
+        discreteOrientChanged && Boolean(prev.mask_file),
+      );
     },
     [selectedImage, persistStateDebounced],
   );
@@ -460,12 +522,29 @@ export default function App() {
     const name = selectedImage.name;
     const history = undoStack[name] ?? [];
     if (history.length === 0) return;
-    const previous = history[history.length - 1];
+    const prevSnapshot = history[history.length - 1];
+    // Preserve live mask pointers so transform Undo never drops a painted mask
+    const restored: ImageEditState = {
+      ...prevSnapshot,
+      mask_file: selectedImage.state.mask_file ?? null,
+      exported_mask_file: selectedImage.state.exported_mask_file ?? null,
+    };
+    const orientChanged =
+      restored.rotate90 !== selectedImage.state.rotate90 ||
+      restored.flip_h !== selectedImage.state.flip_h ||
+      restored.flip_v !== selectedImage.state.flip_v ||
+      restored.straighten !== selectedImage.state.straighten;
     setUndoStack((u) => ({ ...u, [name]: history.slice(0, -1) }));
     setImages((list) =>
-      list.map((item) => (item.name === name ? { ...item, state: previous } : item)),
+      list.map((item) => (item.name === name ? { ...item, state: restored } : item)),
     );
-    persistStateDebounced(name, previous, true);
+    persistStateDebounced(
+      name,
+      restored,
+      true,
+      orientChanged && Boolean(restored.mask_file),
+      orientChanged && Boolean(restored.mask_file),
+    );
   };
 
   const handleResetEdits = () => {
@@ -477,6 +556,7 @@ export default function App() {
       inpainted_file: selectedImage.state.inpainted_file,
       mask_file: selectedImage.state.mask_file ?? null,
       mask_feather: selectedImage.state.mask_feather ?? 0,
+      exported_mask_file: selectedImage.state.exported_mask_file ?? null,
     });
     showStatus(`Reset transform edits for ${selectedImage.name}`);
   };
@@ -608,11 +688,16 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [navigate, view, tool, bgImageActive, selectedImage, handleBgTransformChange]);
 
+  const awaitPendingMaskSaves = useCallback(async () => {
+    await canvasRef.current?.flushTrainingMask();
+    await maskSaveQueueRef.current;
+  }, []);
+
   const handleExportSingle = async () => {
     if (!selectedImage) return;
-    canvasRef.current?.flushTrainingMask();
     setExporting(true);
     try {
+      await awaitPendingMaskSaves();
       await api.saveState(selectedImage.name, selectedImage.state);
       const res = await api.exportSingle(selectedImage.name);
       setImages((list) =>
@@ -642,7 +727,7 @@ export default function App() {
 
   const handleExportAll = async (mode: ExportMode = 'all') => {
     if (images.length === 0) return;
-    canvasRef.current?.flushTrainingMask();
+    await awaitPendingMaskSaves();
     if (selectedImage) {
       await api.saveState(selectedImage.name, selectedImage.state).catch(() => {});
     }
@@ -808,44 +893,59 @@ export default function App() {
   };
 
   const handleTrainingMaskCommit = useCallback(
-    async (targetName: string, maskPngDataUrl: string) => {
-      setSavingMask(true);
-      try {
-        const res = await api.saveTrainingMask(targetName, maskPngDataUrl, 'post_orientation');
-        setImages((list) =>
-          list.map((item) =>
-            item.name === targetName
-              ? {
-                  ...item,
-                  state: {
-                    ...item.state,
-                    mask_file: res.state.mask_file,
-                    exported: false,
-                  },
-                }
-              : item,
-          ),
-        );
-      } catch (err) {
-        showError(err);
-      } finally {
-        setSavingMask(false);
-      }
+    (targetName: string, maskPngDataUrl: string): Promise<void> => {
+      const seq = maskOpSeqRef.current;
+      const pendingStateSave = stateSavePromiseRef.current;
+      const run = maskSaveQueueRef.current.then(async () => {
+        if (maskOpSeqRef.current !== seq) return;
+        await pendingStateSave;
+        if (maskOpSeqRef.current !== seq) return;
+        setSavingMask(true);
+        try {
+          const res = await api.saveTrainingMask(targetName, maskPngDataUrl, 'post_orientation');
+          if (maskOpSeqRef.current !== seq) return;
+          setImages((list) =>
+            list.map((item) =>
+              item.name === targetName
+                ? {
+                    ...item,
+                    state: {
+                      ...item.state,
+                      mask_file: res.state.mask_file,
+                      exported: false,
+                    },
+                  }
+                : item,
+            ),
+          );
+        } catch (err) {
+          showError(err);
+        } finally {
+          setSavingMask(false);
+        }
+      });
+      maskSaveQueueRef.current = run.catch(() => {});
+      return run;
     },
     [],
   );
 
   const handleGenerateMaskFromChromaKey = async () => {
     if (!selectedImage) return;
+    const targetName = selectedImage.name;
+    const currentState = selectedImage.state;
+    maskOpSeqRef.current += 1;
+    canvasRef.current?.cancelPendingTrainingMaskSave();
     setMaskBusy(true);
     try {
-      await api.saveState(selectedImage.name, selectedImage.state);
-      const res = await api.createMaskFromChromaKey(selectedImage.name);
+      await maskSaveQueueRef.current;
+      await api.saveState(targetName, currentState);
+      const res = await api.createMaskFromChromaKey(targetName);
       setImages((list) =>
-        list.map((item) => (item.name === selectedImage.name ? { ...item, state: res.state } : item)),
+        list.map((item) => (item.name === targetName ? { ...item, state: res.state } : item)),
       );
-      setMaskCacheKeys((k) => ({ ...k, [selectedImage.name]: (k[selectedImage.name] ?? 0) + 1 }));
-      showStatus(`Generated training mask from chroma key for ${selectedImage.name}`);
+      setMaskCacheKeys((k) => ({ ...k, [targetName]: (k[targetName] ?? 0) + 1 }));
+      showStatus(`Generated training mask from chroma key for ${targetName}`);
     } catch (err) {
       showError(err);
     } finally {
@@ -855,14 +955,18 @@ export default function App() {
 
   const handleDeleteTrainingMask = async () => {
     if (!selectedImage) return;
+    const targetName = selectedImage.name;
+    maskOpSeqRef.current += 1;
+    canvasRef.current?.cancelPendingTrainingMaskSave();
     setMaskBusy(true);
     try {
-      const res = await api.deleteTrainingMask(selectedImage.name);
+      await maskSaveQueueRef.current;
+      const res = await api.deleteTrainingMask(targetName);
       setImages((list) =>
-        list.map((item) => (item.name === selectedImage.name ? { ...item, state: res.state } : item)),
+        list.map((item) => (item.name === targetName ? { ...item, state: res.state } : item)),
       );
-      setMaskCacheKeys((k) => ({ ...k, [selectedImage.name]: (k[selectedImage.name] ?? 0) + 1 }));
-      showStatus(`Deleted training mask for ${selectedImage.name}`);
+      setMaskCacheKeys((k) => ({ ...k, [targetName]: (k[targetName] ?? 0) + 1 }));
+      showStatus(`Deleted training mask for ${targetName}`);
     } catch (err) {
       showError(err);
     } finally {
@@ -1491,10 +1595,12 @@ export default function App() {
                       maskCacheKeys[selectedImage.name] ?? 0,
                       true,
                       false,
+                      `${selectedImage.state.rotate90}_${selectedImage.state.flip_h ? 1 : 0}_${selectedImage.state.flip_v ? 1 : 0}_${selectedImage.state.straighten}`,
                     )
                   : null
               }
               trainingMaskVersion={maskCacheKeys[selectedImage.name] ?? 0}
+              trainingMaskSyncing={maskSyncingImage === selectedImage.name}
               trainBrushSize={trainBrushSize}
               onTrainBrushSizeChange={setTrainBrushSize}
               trainBrushWeight={trainBrushWeight}
@@ -1506,6 +1612,7 @@ export default function App() {
                 setTrainMaskCanUndo(u);
                 setTrainMaskCanRedo(r);
               }}
+              onTrainingMaskLoadingChange={setMaskLoading}
               onCropChange={(crop) => updateSelectedState({ crop })}
               onPickColor={handlePickColor}
               onBgTransformChange={handleBgTransformChange}
@@ -1636,7 +1743,7 @@ export default function App() {
                 onGenerateFromChromaKey={handleGenerateMaskFromChromaKey}
                 onDeleteMask={handleDeleteTrainingMask}
                 saving={savingMask}
-                busy={maskBusy}
+                busy={maskBusy || maskLoading || maskSyncingImage === selectedImage.name}
                 exportMaskSuffix={exportMaskSuffix}
               />
             ) : (

@@ -107,6 +107,7 @@ export interface ImageEditState {
   color_adjust?: ColorAdjustments;
   exported: boolean;
   exported_file?: string | null;
+  exported_mask_file?: string | null;
   excluded: boolean;
 }
 
@@ -256,5 +257,6 @@ export const DEFAULT_EDIT_STATE: ImageEditState = {
   color_adjust: { ...DEFAULT_COLOR_ADJUST },
   exported: false,
   exported_file: null,
+  exported_mask_file: null,
   excluded: false,
 };
