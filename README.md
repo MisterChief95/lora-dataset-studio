@@ -14,7 +14,7 @@ A local-first, **non-destructive** image pre-processing, inpainting, upscaling, 
 - **Rescan & Exclude:** Pick up newly added source images anytime with **Rescan**, and exclude unwanted images (one, or many from Bulk Transforms) from exports and bulk operations without deleting them.
 - **Keyboard Review:** In the editor, `←`/`→` move, `X` excludes, `Del` moves to the Recycle Bin, `Ctrl+Z`/`Ctrl+Y` undo and redo, and `1`–`5` switch tabs.
 - **Bulk Undo:** The last bulk edit (tags, captions, transforms, effects, exclusion), from the UI or an agent, can be reverted from the status bar.
-- **Masked-Training Export:** Masks go beside each image with a suffix, or into `output/export_masks/` under the image's own name (kohya `conditioning_data_dir`).
+- **Masked-Training Export:** Masks go beside each image with a suffix (set it to `-masklabel` for Fizgig or OneTrainer), or into `output/export_masks/` under the image's own name (kohya `conditioning_data_dir`).
 - **JSON-Level Renaming & Auto-Numbering:** Set a custom `Export Name` per image (click-to-rename inline in the Gallery, Editor header, or Inspector) or enable **Auto-number** on batch export for zero-padded sequential filenames with an optional prefix (e.g. `test_001.png` + `test_001.txt`).
 
 ### Single-Image & Bulk Transforms

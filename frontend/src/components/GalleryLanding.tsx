@@ -485,7 +485,7 @@ export function GalleryLanding({
           </label>
           <label
             className="flex items-center gap-1.5 bg-zinc-900 border border-zinc-800 rounded-md px-2 py-1 text-[11px] text-zinc-400"
-            title="Filename suffix for exported training masks (e.g. 001_mask.png)"
+            title="Filename suffix for exported training masks. Use -masklabel for Fizgig or OneTrainer (001-masklabel.png)"
           >
             <span className="shrink-0">Mask suffix</span>
             <input

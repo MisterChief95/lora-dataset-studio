@@ -396,7 +396,7 @@ export function SettingsView({
               </select>
             </label>
 
-            <label className="space-y-1">
+            <label className="space-y-1" title="For new projects. Use -masklabel for Fizgig or OneTrainer">
               <span className="text-zinc-400">Default Mask Suffix</span>
               <input
                 type="text"
