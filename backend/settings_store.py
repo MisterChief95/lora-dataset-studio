@@ -83,6 +83,7 @@ class ProjectRecord(BaseModel):
     export_auto_rename: bool = False
     export_prefix: str = ""
     export_mask_suffix: str = "_mask"
+    export_format: Literal["png", "jpg", "webp"] | None = None  # None: app default
 
 
 class AppSettings(BaseModel):
@@ -257,6 +258,7 @@ def write_and_record_project(
     export_auto_rename: bool | None = None,
     export_prefix: str | None = None,
     export_mask_suffix: str | None = None,
+    export_format: Literal["png", "jpg", "webp"] | None = None,
 ) -> ProjectRecord:
     output_dir.mkdir(parents=True, exist_ok=True)
     proj_path = (project_file or (output_dir / "project.loraproj.json")).resolve()
@@ -269,6 +271,7 @@ def write_and_record_project(
     existing_auto_rename = False
     existing_prefix = ""
     existing_mask_suffix = settings.default_mask_suffix or "_mask"
+    existing_format = settings.default_output_format
     if proj_path.is_file():
         try:
             prev = ProjectRecord.model_validate(json.loads(proj_path.read_text(encoding="utf-8")))
@@ -277,6 +280,7 @@ def write_and_record_project(
             existing_auto_rename = prev.export_auto_rename
             existing_prefix = prev.export_prefix
             existing_mask_suffix = prev.export_mask_suffix
+            existing_format = prev.export_format or existing_format
         except Exception:
             pass
 
@@ -292,6 +296,7 @@ def write_and_record_project(
         export_auto_rename=existing_auto_rename if export_auto_rename is None else export_auto_rename,
         export_prefix=existing_prefix if export_prefix is None else export_prefix,
         export_mask_suffix=existing_mask_suffix if export_mask_suffix is None else export_mask_suffix,
+        export_format=export_format or existing_format,
     )
     atomic_write_text(proj_path, json.dumps(record.model_dump(), indent=2))
 

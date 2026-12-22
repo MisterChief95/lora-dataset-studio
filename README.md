@@ -18,7 +18,7 @@ A local-first, **non-destructive** image pre-processing, inpainting, upscaling, 
 - **Single-Image Editor:** Rotate (`±90°`), flip H/V, fine straighten (`-45°` to `+45°`), and interactive Konva crop box with aspect-locked handles (`Free`, `1:1`, `2:3`, `3:2`, `3:4`, `4:3`, `3:5`, `5:3`, `9:16`, `16:9`, plus custom `W:H`) and live cropped resolution readout.
 - **Megapixel Normalization & Snapping:** Resize to a target megapixel budget (`Orig`, `0.25`, `0.5`, `1.0`, `1.5`, `2.0` MP, or custom) rounded to multiples of `8`, `16`, `32`, or `64` pixels.
 - **AI Upscaling (Spandrel):** Automatic warning when target dimensions exceed the cropped source size, with tiled GPU upscaling via `spandrel` (`4x-UltraSharp`, `4x_NMKD-Siax_200k`, `RealESRGAN_x4plus`, or any local `.pth`/`.safetensors` model).
-- **Bulk Transform Tab:** Select multiple images (or all active) to batch-rotate, flip, straighten, inset-crop borders (`px` or `%`), auto-detect & trim solid borders, or apply megapixel/upscaler/output format settings (`png`, `jpg`, `webp`).
+- **Bulk Transform Tab:** Select multiple images (or all active) to batch-rotate, flip, straighten, inset-crop borders (`px` or `%`), auto-detect & trim solid borders, or apply megapixel/upscaler settings.
 
 ### Tiered Inpainting
 Paint masks directly on the canvas (brush, eraser, adjustable size) to remove watermarks, UI overlays, or unwanted objects:
@@ -120,10 +120,10 @@ python start.py --accept-lan  # or start.bat / ./start.sh, then open http://<PC'
 
 1. **Open a Dataset:** On the **Projects Home** screen, paste or pick a source image folder (and optionally a custom output directory), or click a recent project.
 2. **Cull & Organize (Gallery):** Toggle **Exclude** on unusable images, adjust thumbnail size with the slider, and optionally click any image's filename to set a custom non-destructive export name.
-3. **Bulk Cleanup (Bulk Transform):** Fix shared rotation/flip issues, trim uniform borders (or use **Auto-Trim Solid Borders**), and set target MP / output format across selected images.
+3. **Bulk Cleanup (Bulk Transform):** Fix shared rotation/flip issues, trim uniform borders (or use **Auto-Trim Solid Borders**), and set target MP across selected images.
 4. **Fine-Tune Individual Images (Editor):** Click any thumbnail to crop with locked aspect ratios, straighten, or paint a mask and run **LaMa** / **OpenCV** / **SDXL** inpainting.
 5. **Caption & Audit Tags (Editor / Bulk Tags):** Run **PixAI v1.0** or **WD14 v3** for booru tags, optionally append **Florence-2** / **JoyCaption** on a new line, and use **Bulk Tags** to add trigger words (`prefix`), normalize tags, and strip banned tags.
-6. **Export:** Click **Export All** in the Gallery (enable **Auto-number** + optional prefix if you want `prefix_001.png` / `prefix_001.txt`), or export individual images from the Editor.
+6. **Export:** Pick the project's **Format** (PNG by default), then click **Export All** in the Gallery (enable **Auto-number** + optional prefix if you want `prefix_001.png` / `prefix_001.txt`), or export individual images from the Editor.
 
 ---
 

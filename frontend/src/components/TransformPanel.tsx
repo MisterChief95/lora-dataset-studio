@@ -89,6 +89,7 @@ interface TransformPanelProps {
   onExportSingle: () => void;
   onExportAll: (mode: ExportMode) => void;
   exportAutoRename: boolean;
+  exportFormat: 'png' | 'jpg' | 'webp';
   exportPrefix: string;
   onExportRenameChange: (autoRename: boolean, prefix: string) => void;
   exporting: boolean;
@@ -107,6 +108,7 @@ export function TransformPanel({
   onExportSingle,
   onExportAll,
   exportAutoRename,
+  exportFormat,
   exportPrefix,
   onExportRenameChange,
   exporting,
@@ -423,25 +425,6 @@ export function TransformPanel({
           )}
         </div>
 
-        <div className="flex items-center justify-between pt-1">
-          <span className="text-zinc-400">Export Format</span>
-          <div className="flex gap-1">
-            {(['png', 'jpg', 'webp'] as const).map((fmt) => (
-              <button
-                key={fmt}
-                onClick={() => onChange({ output_format: fmt })}
-                className={`px-2.5 py-1 rounded uppercase text-[10px] font-semibold ${
-                  state.output_format === fmt
-                    ? 'bg-indigo-600 text-white'
-                    : 'bg-zinc-800 text-zinc-400 hover:text-zinc-200'
-                }`}
-              >
-                {fmt}
-              </button>
-            ))}
-          </div>
-        </div>
-
         <div className="space-y-1">
           <div className="flex items-center justify-between text-zinc-400">
             <span>Export Name</span>
@@ -463,7 +446,7 @@ export function TransformPanel({
               placeholder={sourceStem}
               className="flex-1 min-w-0 bg-zinc-950 border border-zinc-800 rounded px-2 py-1 text-xs text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-indigo-500"
             />
-            <span className="text-[11px] text-zinc-500 font-mono">.{state.output_format}</span>
+            <span className="text-[11px] text-zinc-500 font-mono">.{exportFormat}</span>
           </div>
         </div>
       </section>

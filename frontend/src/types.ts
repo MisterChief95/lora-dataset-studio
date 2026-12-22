@@ -140,6 +140,7 @@ export interface WorkspaceInfo {
   export_auto_rename?: boolean;
   export_prefix?: string;
   export_mask_suffix?: string;
+  export_format?: 'png' | 'jpg' | 'webp';
   images: WorkspaceImage[];
 }
 
@@ -183,7 +184,6 @@ export interface BulkTransformRequest {
   upscaler?: UpscalerMode | null;
   upscale_preset?: UpscalePreset | null;
   upscale_model_path?: string | null;
-  output_format?: 'png' | 'jpg' | 'webp' | null;
   reset_transforms?: boolean;
 }
 

@@ -82,6 +82,12 @@ const DEFAULT_SETTINGS: AppSettings = {
   thumbnail_fit: 'cover',
 };
 
+function captionSyncNote(count?: number) {
+  return count
+    ? `. Warning: ${count} exported image(s) have a missing or outdated caption. Run "Export All" with captions to resync`
+    : '';
+}
+
 export default function App() {
   const [workspaceInput, setWorkspaceInput] = useState('');
   const [outputInput, setOutputInput] = useState('');
@@ -99,6 +105,7 @@ export default function App() {
   const [exportAutoRename, setExportAutoRename] = useState(false);
   const [exportPrefix, setExportPrefix] = useState('');
   const [exportMaskSuffix, setExportMaskSuffix] = useState('_mask');
+  const [exportFormat, setExportFormat] = useState<'png' | 'jpg' | 'webp'>('png');
 
   // Editor state
   const [rightTab, setRightTab] = useState<RightTab>('transform');
@@ -228,6 +235,17 @@ export default function App() {
     [persistProjectPrefsDebounced, captionCfg, thumbSize, exportAutoRename, exportPrefix],
   );
 
+  // Saved at once, not debounced: exports read the format from the project file
+  const updateExportFormat = useCallback(async (format: 'png' | 'jpg' | 'webp') => {
+    try {
+      await api.saveProjectPreferences({ export_format: format });
+      setExportFormat(format);
+      setImages((list) => list.map((item) => ({ ...item, state: { ...item.state, exported: false } })));
+    } catch (err) {
+      showError(err);
+    }
+  }, []);
+
   const refreshHealth = useCallback(async () => {
     try {
       const h = await api.health();
@@ -329,6 +347,7 @@ export default function App() {
     setExportAutoRename(Boolean(data.export_auto_rename));
     setExportPrefix(data.export_prefix ?? '');
     setExportMaskSuffix(data.export_mask_suffix ?? '_mask');
+    setExportFormat(data.export_format ?? 'png');
     setMaskCacheKeys({});
     setView('gallery');
     setUndoStack({});
@@ -756,7 +775,9 @@ export default function App() {
         ),
       );
       const maskNote = res.output_mask ? ' + mask' : '';
-      showStatus(`Exported ${res.name} (${res.width}×${res.height}${maskNote}) → ${res.output_image}`);
+      showStatus(
+        `Exported ${res.name} (${res.width}×${res.height}${maskNote}) → ${res.output_image}${captionSyncNote(res.captions_out_of_sync)}`,
+      );
     } catch (err) {
       showError(err);
     } finally {
@@ -859,6 +880,16 @@ export default function App() {
               );
             }
           } else if (msg.type === 'done') {
+            if (mode === 'all' || mode === 'images') {
+              // The server deleted excluded images' earlier exports
+              setImages((list) =>
+                list.map((item) =>
+                  item.state.excluded
+                    ? { ...item, state: { ...item.state, exported: false } }
+                    : item,
+                ),
+              );
+            }
             const skipNote =
               msg.skipped_excluded && msg.skipped_excluded > 0
                 ? `, skipped ${msg.skipped_excluded} excluded`
@@ -875,7 +906,7 @@ export default function App() {
                 : '';
             const prefix = msg.cancelled ? 'Cancelled — exported' : 'Batch exported';
             showStatus(
-              `${prefix} ${msg.exported_count} ${unitLabel}${maskNote}${skipNote} → ${msg.output_dir}${errNote}${leftNote}`,
+              `${prefix} ${msg.exported_count} ${unitLabel}${maskNote}${skipNote} → ${msg.output_dir}${errNote}${leftNote}${captionSyncNote(msg.captions_out_of_sync)}`,
             );
             finish();
           } else if (msg.type === 'error') {
@@ -1262,7 +1293,7 @@ export default function App() {
       list.map((item) => (item.name === name ? { ...item, state: nextState } : item)),
     );
     api.saveState(name, nextState).catch((err) => showError(err));
-    showStatus(exportStem ? `Set export name → ${exportStem}.${nextState.output_format}` : `Reset export name for ${name}`);
+    showStatus(exportStem ? `Set export name → ${exportStem}.${exportFormat}` : `Reset export name for ${name}`);
   };
 
   const handleToggleExclude = (name: string) => {
@@ -1461,6 +1492,8 @@ export default function App() {
           exportPrefix={exportPrefix}
           exportMaskSuffix={exportMaskSuffix}
           onExportRenameChange={updateExportRename}
+          exportFormat={exportFormat}
+          onExportFormatChange={updateExportFormat}
           onExportMaskSuffixChange={updateExportMaskSuffix}
           onCreateOrOpenProject={openProjectFolder}
           onOpenRecentProject={(p) => openProjectFolder(p.workspace_dir, p.output_dir, p.name)}
@@ -1607,7 +1640,7 @@ export default function App() {
                   <InlineExportName
                     sourceName={selectedImage.name}
                     exportStem={selectedImage.state.export_stem}
-                    outputFormat={selectedImage.state.output_format}
+                    outputFormat={exportFormat}
                     excluded={selectedImage.state.excluded}
                     compact
                     onCommit={(nextStem) => updateSelectedState({ export_stem: nextStem })}
@@ -1757,6 +1790,7 @@ export default function App() {
                 exportAutoRename={exportAutoRename}
                 exportPrefix={exportPrefix}
                 onExportRenameChange={updateExportRename}
+                exportFormat={exportFormat}
                 exporting={exporting}
               />
             ) : rightTab === 'color' ? (
