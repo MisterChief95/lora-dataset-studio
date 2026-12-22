@@ -101,6 +101,19 @@ Runs FastAPI (`:8000`) and Vite (`:5173`) concurrently with `/api` and WebSocket
 - **Linux/macOS:** `./start.sh`
 - **Or directly:** `python start.py`
 
+### Using the App from Another Device (LAN)
+By default only this computer can reach the app. To use it from a laptop or phone on the same network, add `--accept-lan` to any launcher:
+
+```bash
+run.bat --accept-lan          # or ./run.sh --accept-lan, then open http://<PC's IP address>:8000
+python start.py --accept-lan  # or start.bat / ./start.sh, then open http://<PC's IP address>:5173
+```
+
+- **There is no password.** Anyone on the network can open folders on this PC, view their images, and edit or delete them. Use it only on networks you trust, and never forward the port to the internet.
+- Your firewall may ask to allow the connection the first time. On Windows, allow private networks only.
+- **Browse...** buttons open the dialog on the PC, not on your device. From another device, choose a recent project or type the folder path.
+- The `/mcp` endpoint still accepts connections from this computer only.
+
 ---
 
 ## Typical Workflow

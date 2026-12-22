@@ -83,6 +83,13 @@ interface EditorCanvasProps {
 
 const MIN_ZOOM = 0.05;
 const MAX_ZOOM = 16;
+// Per undo/redo stack; a 12 MP mask snapshot is ~48 MB.
+const MASK_HISTORY_BYTES = 256 * 1024 * 1024;
+
+function pushSnapshot(stack: ImageData[], snap: ImageData): ImageData[] {
+  const limit = Math.max(1, Math.min(20, Math.floor(MASK_HISTORY_BYTES / snap.data.byteLength)));
+  return [...stack, snap].slice(-limit);
+}
 
 function rgbToHex(r: number, g: number, b: number): string {
   const toHex = (n: number) => Math.max(0, Math.min(255, n)).toString(16).padStart(2, '0');
@@ -530,7 +537,7 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
       const ctx = dataCanvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) return;
       const snap = ctx.getImageData(0, 0, dataCanvas.width, dataCanvas.height);
-      trainUndoRef.current = [...trainUndoRef.current.slice(-19), snap];
+      trainUndoRef.current = pushSnapshot(trainUndoRef.current, snap);
       trainRedoRef.current = [];
       notifyHistory();
     }, [notifyHistory]);
@@ -740,7 +747,7 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
           const cur = ctx.getImageData(0, 0, dataCanvas.width, dataCanvas.height);
           const prev = trainUndoRef.current[trainUndoRef.current.length - 1];
           trainUndoRef.current = trainUndoRef.current.slice(0, -1);
-          trainRedoRef.current = [...trainRedoRef.current.slice(-19), cur];
+          trainRedoRef.current = pushSnapshot(trainRedoRef.current, cur);
           ctx.putImageData(prev, 0, 0);
           notifyHistory();
           refreshMaskOverlay();
@@ -755,7 +762,7 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
           const cur = ctx.getImageData(0, 0, dataCanvas.width, dataCanvas.height);
           const next = trainRedoRef.current[trainRedoRef.current.length - 1];
           trainRedoRef.current = trainRedoRef.current.slice(0, -1);
-          trainUndoRef.current = [...trainUndoRef.current.slice(-19), cur];
+          trainUndoRef.current = pushSnapshot(trainUndoRef.current, cur);
           ctx.putImageData(next, 0, 0);
           notifyHistory();
           refreshMaskOverlay();

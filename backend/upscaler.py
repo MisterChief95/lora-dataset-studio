@@ -116,7 +116,10 @@ class UpscaleService:
             .cpu()
             .numpy()
         )
-        return Image.fromarray(out_np)
+        result = Image.fromarray(out_np)
+        if image.mode == "RGBA":
+            result.putalpha(image.getchannel("A").resize(result.size, Image.Resampling.LANCZOS))
+        return result
 
     def _run_tiled(self, descriptor, img_t, scale: int, tile_size: int, overlap: int):
         import torch

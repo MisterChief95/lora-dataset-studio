@@ -11,6 +11,8 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 from pydantic import BaseModel, Field, model_validator
 
+from settings_store import atomic_write_text, backup_damaged_file, validate_salvaging
+
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".jfif", ".webp", ".bmp", ".tif", ".tiff"}
 
 
@@ -101,7 +103,7 @@ class ImageEditState(BaseModel):
     excluded: bool = False
 
 
-def list_images(workspace_dir: Path, exclude_dir: Path | None = None) -> list[Path]:
+def list_images(workspace_dir: Path, exclude_dir: Path | None = None, *, strict: bool = False) -> list[Path]:
     if not workspace_dir.is_dir():
         return []
     ws_resolved = workspace_dir.resolve()
@@ -109,7 +111,13 @@ def list_images(workspace_dir: Path, exclude_dir: Path | None = None) -> list[Pa
     found: list[Path] = []
 
     def _walk(directory: Path) -> None:
-        for entry in directory.iterdir():
+        try:
+            entries = list(directory.iterdir())
+        except OSError:
+            if strict:
+                raise
+            return
+        for entry in entries:
             if entry.name.startswith("."):
                 continue
             if entry.is_dir():
@@ -766,6 +774,18 @@ def render_mask_shapes(
     )
 
 
+def flatten_alpha(img: Image.Image) -> Image.Image:
+    """Composite transparency onto the preview backdrop for formats without alpha.
+
+    A plain convert("RGB") would expose the hidden pixels, e.g. a keyed-out green screen.
+    """
+    if img.mode != "RGBA":
+        return img
+    bg = Image.new("RGB", img.size, (24, 24, 27))
+    bg.paste(img, mask=img.getchannel("A"))
+    return bg
+
+
 def render_thumbnail_bytes(
     path: Path,
     max_size: int = 320,
@@ -785,10 +805,7 @@ def render_thumbnail_bytes(
             eff_w, eff_h = img.size
             img = img.crop(_crop_pixel_box(eff_w, eff_h, state.crop))
     img.thumbnail((max_size, max_size), Image.Resampling.LANCZOS)
-    if img.mode == "RGBA":
-        bg = Image.new("RGB", img.size, (24, 24, 27))
-        bg.paste(img, mask=img.split()[3])
-        img = bg
+    img = flatten_alpha(img)
     if show_mask and state is not None and state.mask_file and output_dir is not None:
         mask_path = resolve_mask_path(output_dir, state.mask_file)
         if mask_path is not None:
@@ -977,8 +994,7 @@ def export_image(
 
     ext = state.output_format
     if ext == "jpg":
-        if processed.mode == "RGBA":
-            processed = processed.convert("RGB")
+        processed = flatten_alpha(processed)
         processed.save(out_img_path, format="JPEG", quality=95, subsampling=0)
     elif ext == "webp":
         processed.save(out_img_path, format="WEBP", quality=95)
@@ -1016,17 +1032,29 @@ def load_manifest(output_dir: Path) -> dict[str, ImageEditState]:
     path = manifest_path(output_dir)
     if not path.is_file():
         return {}
+    # An unreadable file (OSError) propagates: returning {} would let the next save erase every edit.
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        return {k: ImageEditState.model_validate(v) for k, v in raw.items()}
-    except Exception:
+    except ValueError:
+        raw = None
+    if not isinstance(raw, dict):
+        backup_damaged_file(path)
         return {}
+
+    states: dict[str, ImageEditState] = {}
+    any_damaged = False
+    for key, value in raw.items():
+        states[key], damaged = validate_salvaging(ImageEditState, value)
+        any_damaged = any_damaged or damaged
+    if any_damaged:
+        backup_damaged_file(path)
+    return states
 
 
 def save_manifest(output_dir: Path, states: dict[str, ImageEditState]) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     payload = {k: v.model_dump() for k, v in states.items()}
-    manifest_path(output_dir).write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    atomic_write_text(manifest_path(output_dir), json.dumps(payload, indent=2))
 
 
 def inset_crop_box(

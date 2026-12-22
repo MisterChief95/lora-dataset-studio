@@ -2,16 +2,23 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
+import threading
 from collections import Counter
-from contextlib import asynccontextmanager
+from collections.abc import Iterator
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import anyio
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -108,11 +115,109 @@ app.add_middleware(
 )
 
 
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_ACCEPT_LAN = bool(os.environ.get("LORA_STUDIO_ACCEPT_LAN"))  # set by the launchers' --accept-lan flag
+
+
+def _is_trusted_host(host: str | None) -> bool:
+    """This machine, or with --accept-lan any private IP address or this machine's own name.
+
+    Other domain names are always refused: DNS rebinding needs a name the attacker controls.
+    """
+    if not host:
+        return False
+    if host in _LOCAL_HOSTS:
+        return True
+    if not _ACCEPT_LAN:
+        return False
+    try:
+        return not ipaddress.ip_address(host).is_global
+    except ValueError:
+        return host.removesuffix(".local") == socket.gethostname().lower().removesuffix(".local")
+
+
+def _hostname(url: str) -> str | None:
+    try:
+        return urlsplit(url).hostname
+    except ValueError:
+        return None
+
+
+class _TrustedAccessMiddleware:
+    """Refuse unknown Host headers, plus WebSockets and writes sent by other websites (CORS covers neither)."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        headers = {k: v.decode("latin-1") for k, v in scope["headers"]}
+        writes = scope["type"] == "websocket" or scope["method"] not in ("GET", "HEAD", "OPTIONS")
+        if not _is_trusted_host(_hostname("//" + headers.get(b"host", ""))):
+            error = Response("Host not allowed. To use the app from another device, start it with --accept-lan.", 400)
+        elif writes and b"origin" in headers and not _is_trusted_host(_hostname(headers[b"origin"])):
+            error = Response("Cross-origin request rejected.", 403)
+        elif _ACCEPT_LAN and scope["path"].startswith("/mcp") and (scope["client"] or ("",))[0] not in _LOCAL_HOSTS:
+            # Checked by address: a LAN device can put any name in its Host header
+            error = Response("MCP is only available on the computer running the app.", 403)
+        else:
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+        else:
+            await error(scope, receive, send)
+
+
+app.add_middleware(_TrustedAccessMiddleware)
+
+
+@dataclass(frozen=True)
+class OpenedWorkspace:
+    """One opened project. Slow work holds on to this so opening another project can't redirect its writes."""
+
+    root: Path
+    out_dir: Path
+    states: dict[str, ImageEditState]
+
+    def snapshot(self, name: str) -> ImageEditState:
+        """Private copy to read from during slow work (model inference, rendering)."""
+        with session.lock:
+            return self.states.get(name, ImageEditState()).model_copy(deep=True)
+
+    @contextmanager
+    def edit(self, name: str) -> Iterator[ImageEditState]:
+        """Change fields on the *current* state and save. Never hold this across slow work."""
+        with session.lock:
+            if name not in self.states and not (self.root / name).is_file():
+                raise HTTPException(status_code=404, detail=f"Image was deleted while it was being processed: {name}")
+            yield self.states.setdefault(name, ImageEditState())
+            save_manifest(self.out_dir, self.states)
+
+
 class WorkspaceSession:
     def __init__(self) -> None:
+        self.lock = threading.RLock()
         self.workspace_dir: Path | None = None
         self.output_dir: Path | None = None
         self.states: dict[str, ImageEditState] = {}
+        # One dict per output dir for the process lifetime, so a batch still running on a project
+        # keeps sharing state with the UI after that project is rescanned or reopened.
+        self._states_by_output: dict[Path, dict[str, ImageEditState]] = {}
+
+    def open(self, workspace_dir: Path, output_dir: Path) -> None:
+        loaded = load_manifest(output_dir)
+        states = self._states_by_output.setdefault(output_dir, {})
+        states.clear()
+        states.update(loaded)
+        self.workspace_dir, self.output_dir, self.states = workspace_dir, output_dir, states
+
+    def current(self) -> OpenedWorkspace:
+        with self.lock:
+            workspace_dir, out_dir = self.require()
+            return OpenedWorkspace(workspace_dir.resolve(), out_dir, self.states)
 
     def require(self) -> tuple[Path, Path]:
         if self.workspace_dir is None or self.output_dir is None:
@@ -152,6 +257,27 @@ class WorkspaceSession:
 
 
 session = WorkspaceSession()
+
+
+def _locked(endpoint):
+    """Serialize quick read-modify-write handlers; FastAPI runs them on concurrent worker threads."""
+
+    @functools.wraps(endpoint)
+    def wrapper(*args, **kwargs):
+        with session.lock:
+            return endpoint(*args, **kwargs)
+
+    return wrapper
+
+
+def _canonical_name(endpoint):
+    """Rewrite `name` to the on-disk relative path, so `A.PNG` or `sub/../a.png` share a.png's state."""
+
+    @functools.wraps(endpoint)
+    def wrapper(name: str, *args, **kwargs):
+        return endpoint(session.rel_key(session.resolve_source(name)), *args, **kwargs)
+
+    return wrapper
 
 
 class OpenWorkspaceRequest(BaseModel):
@@ -362,6 +488,7 @@ def health() -> dict[str, Any]:
 
 
 @app.post("/api/workspace/open")
+@_locked
 def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
     ws = Path(req.workspace_dir).expanduser().resolve()
     if not ws.is_dir():
@@ -374,11 +501,13 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
             detail="Output directory cannot be the same as or an ancestor of the source workspace directory.",
         )
 
-    session.workspace_dir = ws
-    session.output_dir = out
-    session.states = load_manifest(out)
+    try:
+        session.open(ws, out)
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Could not read the project's saved edits: {exc}") from exc
     app_settings = load_settings()
 
+    claimed_exports = {os.path.normcase(st.exported_file) for st in session.states.values() if st.exported_file}
     live_keys: set[str] = set()
     images = []
     for path in list_images(ws, exclude_dir=out):
@@ -404,12 +533,19 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
                 else (exp_root / f"{path.stem}.txt")
             )
             out_sidecar = (out / rel_dir / f"{path.stem}.txt") if str(rel_dir) != "." else (out / f"{path.stem}.txt")
+            # An exported caption next to another image's export (a.png's, when a.jpg is new) is not ours
+            exported_stem = os.path.normcase(exp_sidecar.relative_to(out).with_suffix("").as_posix())
+            taken = any(os.path.splitext(claimed)[0] == exported_stem for claimed in claimed_exports)
             for sidecar in (exp_sidecar, out_sidecar, path.with_suffix(".txt")):
-                if sidecar.is_file():
+                if sidecar.is_file() and not (taken and sidecar == exp_sidecar):
                     state.caption = sidecar.read_text(encoding="utf-8", errors="replace").strip()
                     break
             session.states[rel] = state
         actual_exported = is_actually_exported(path, out, state, rel_dir=rel_dir)
+        if actual_exported and not state.exported_file:
+            # a.png must not count as exported just because a.jpg's export has the same name
+            expected = expected_export_path(path, out, state, rel_dir=rel_dir).relative_to(out)
+            actual_exported = os.path.normcase(expected.as_posix()) not in claimed_exports
         if state.exported != actual_exported:
             state.exported = actual_exported
             if not actual_exported:
@@ -619,6 +755,7 @@ async def pick_file(req: DialogPickRequest | None = None) -> dict[str, Any]:
 
 
 @app.get("/api/image/{name:path}")
+@_canonical_name
 def get_image(
     name: str,
     use_inpaint: bool = Query(True),
@@ -661,6 +798,7 @@ def _thumb_cache_key(rel: str, target: Path, state: ImageEditState | None) -> st
 
 
 @app.get("/api/thumbnail/{name:path}")
+@_canonical_name
 def get_thumbnail(name: str) -> Response:
     target = session.active_image_path(name, use_inpaint=True)
     _, out_dir = session.require()
@@ -708,11 +846,12 @@ def _save_background_bytes(out_dir: Path, raw_bytes: bytes, filename: str) -> di
         raise HTTPException(status_code=413, detail="Background image exceeds the 50 MB upload limit.")
 
     from PIL import Image as PILImage
+    from PIL import ImageOps
 
     try:
         with PILImage.open(io.BytesIO(raw_bytes)) as im:
             im.load()
-            rgb = im.convert("RGB")
+            rgb = ImageOps.exif_transpose(im).convert("RGB")
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Unsupported background image: {exc}") from exc
 
@@ -816,6 +955,8 @@ def _cleanup_image_artifacts(
 
 
 @app.delete("/api/image/{name:path}")
+@_locked
+@_canonical_name
 def delete_image(name: str) -> dict[str, Any]:
     source = session.resolve_source(name)
     _, out_dir = session.require()
@@ -834,13 +975,15 @@ def delete_image(name: str) -> dict[str, Any]:
 
 
 @app.post("/api/project/prune-orphans")
+@_locked
 def prune_orphans(req: PruneOrphansRequest | None = None) -> dict[str, Any]:
     ws, out_dir = session.require()
     ws_root = ws.resolve()
     out_root = out_dir.resolve()
     delete_exports = True if req is None else req.delete_exports
 
-    live_keys = {p.relative_to(ws_root).as_posix() for p in list_images(ws, exclude_dir=out_dir)}
+    # Strict scan: an unreadable folder must abort, not orphan (and delete) its images' edits
+    live_keys = {p.relative_to(ws_root).as_posix() for p in list_images(ws, exclude_dir=out_dir, strict=True)}
     orphan_keys = [k for k in list(session.states.keys()) if k not in live_keys]
 
     deleted_files: list[str] = []
@@ -895,11 +1038,14 @@ def purge_thumb_cache() -> dict[str, Any]:
 
 
 @app.put("/api/state/{name:path}")
+@_locked
+@_canonical_name
 def update_state(name: str, state: ImageEditState) -> dict[str, Any]:
     session.resolve_source(name)
-    # Preserve server-managed mask & export pointers so stale/undo state saves never drop them
+    # Preserve server-managed inpaint, mask & export pointers so stale/undo state saves never drop them
     existing = session.states.get(name)
     if existing is not None:
+        state.inpainted_file = existing.inpainted_file
         state.mask_file = existing.mask_file
         state.exported_mask_file = existing.exported_mask_file
         state.exported_file = existing.exported_file
@@ -912,37 +1058,240 @@ def _norm_path_key(p: Path) -> str:
     return os.path.normcase(str(p.resolve()))
 
 
-def _planned_image_export_map(
-    ws: Path,
-    out_dir: Path,
+@dataclass
+class _ExportJob:
+    """Everything one export run needs, resolved up front against a fixed project."""
+
+    ws: OpenedWorkspace
+    mode: ExportMode
+    mask_suffix: str
+    targets: list[tuple[Path, str]]
+    stems: dict[str, str | None]  # filename stem override per source key
+    planned_images: dict[str, str]  # normalized output path -> source key
+    claims: dict[str, str]  # normalized output path without extension -> source key
+    planned_masks: dict[str, str] = field(default_factory=dict)
+    written: set[str] = field(default_factory=set)  # normalized paths written by this job
+    skipped_excluded: int = 0
+
+
+class ExportCollisionError(ValueError):
+    pass
+
+
+def _plan_export(
+    ws: OpenedWorkspace,
     *,
-    overrides: dict[str, str | None] | None = None,
-) -> dict[str, str]:
-    """Map normalized planned image export paths to their source relative key for collision checks."""
-    ws_root = ws.resolve()
+    mode: ExportMode,
+    mask_suffix: str | None,
+    names: list[str] | None = None,
+    auto_rename: bool = False,
+    rename_prefix: str = "",
+) -> _ExportJob:
+    paths = [(p, p.relative_to(ws.root).as_posix()) for p in list_images(ws.root, exclude_dir=ws.out_dir)]
+    allowed = set(names) if names is not None else None
+    with session.lock:
+        states = {rel: ws.states.get(rel, ImageEditState()).model_copy() for _p, rel in paths}
+
+    targets = [(p, rel) for p, rel in paths if (rel in allowed if allowed is not None else not states[rel].excluded)]
+    skipped = sum(1 for _p, rel in paths if states[rel].excluded) if allowed is None else 0
+    stems: dict[str, str | None] = {
+        rel: (format_auto_export_stem(idx, len(targets), rename_prefix) if auto_rename else None)
+        for idx, (_p, rel) in enumerate(targets, start=1)
+    }
+
+    out_root = ws.out_dir.resolve()
+    target_rels = {rel for _p, rel in targets}
     planned: dict[str, str] = {}
-    for p in list_images(ws, exclude_dir=out_dir):
-        rel = p.relative_to(ws_root).as_posix()
-        st = session.states.get(rel, ImageEditState())
-        if st.excluded and (overrides is None or rel not in overrides):
-            continue
-        override = overrides.get(rel) if overrides else None
-        exp_p = expected_export_path(
-            p,
-            out_dir,
-            st,
-            rel_dir=p.relative_to(ws_root).parent,
-            override_stem=override,
+    claims: dict[str, str] = {}
+
+    def out_path(path: Path, rel: str, stem: str | None) -> str:
+        rel_dir = path.relative_to(ws.root).parent
+        return _norm_path_key(expected_export_path(path, ws.out_dir, states[rel], rel_dir=rel_dir, override_stem=stem))
+
+    def exported_stem(rel: str) -> str | None:
+        """Extension-less path of the export this image already has on disk."""
+        exported = states[rel].exported_file
+        if not exported or not (out_root / exported).is_file():
+            return None
+        return os.path.splitext(_norm_path_key(out_root / exported))[0]
+
+    def claim(path: Path, rel: str, stem: str | None) -> None:
+        key = out_path(path, rel, stem)
+        claims[os.path.splitext(key)[0]] = rel
+        planned[key] = rel
+
+    # One owner per (folder, stem): the image, its caption and its mask are all named after it.
+    # Auto-numbers are positional, so they come first and may displace anything.
+    for path, rel in paths:
+        if stems.get(rel):
+            claim(path, rel, stems[rel])
+    # Excluded images keep the names they already exported under
+    for _path, rel in paths:
+        if states[rel].excluded and rel not in target_rels and (held := exported_stem(rel)):
+            claims.setdefault(held, rel)
+    # Then images already holding the name they want, then everyone else in path order
+    others = [(p, rel) for p, rel in paths if not stems.get(rel) and (rel in target_rels or not states[rel].excluded)]
+    others.sort(key=lambda item: exported_stem(item[1]) != os.path.splitext(out_path(*item, None))[0])
+    for path, rel in others:
+        stem = None
+        wanted = states[rel].export_stem or path.stem
+        base, n = f"{wanted}_{path.suffix[1:].lower()}", 1
+        while os.path.splitext(out_path(path, rel, stem))[0] in claims:
+            stem = base if n == 1 else f"{base}_{n}"
+            n += 1
+        if stem:
+            stems[rel] = stem
+        claim(path, rel, stem)
+
+    # Files excluded images exported earlier are not ours to overwrite with a mask or delete
+    # (except by auto-numbers, which are positional)
+    for rel, state in states.items():
+        if state.excluded and not auto_rename:
+            for exported in (state.exported_file, state.exported_mask_file):
+                if exported and (ws.out_dir / exported).is_file():
+                    planned.setdefault(_norm_path_key(ws.out_dir / exported), rel)
+
+    return _ExportJob(
+        ws=ws,
+        mode=mode,
+        mask_suffix=sanitize_mask_suffix(mask_suffix) if mask_suffix is not None else _project_mask_suffix(ws.out_dir),
+        targets=targets,
+        stems=stems,
+        planned_images=planned,
+        claims=claims,
+        skipped_excluded=skipped,
+    )
+
+
+def _export_one(job: _ExportJob, path: Path, rel: str) -> tuple[Path | None, Path | None, Path | None, Any]:
+    """Export one image, then settle what it replaced and record the result."""
+    ws, out_dir = job.ws, job.ws.out_dir
+    state = ws.snapshot(rel)
+    before = state.model_copy(deep=True)
+    rel_dir = path.relative_to(ws.root).parent
+    stem = job.stems.get(rel)
+
+    if job.mode != "tags" and resolve_mask_path(out_dir, state.mask_file) is not None:
+        planned_mask = expected_mask_export_path(
+            path, out_dir, state, rel_dir=rel_dir, override_stem=stem, mask_suffix=job.mask_suffix
         )
-        planned[_norm_path_key(exp_p)] = rel
-    # Excluded images' exports already on disk must not be overwritten or deleted
-    for rel, st in session.states.items():
-        if not st.excluded:
-            continue
-        for exported in (st.exported_file, st.exported_mask_file):
-            if exported and (out_dir / exported).is_file():
-                planned.setdefault(_norm_path_key(out_dir / exported), rel)
-    return planned
+        collision = _check_mask_collision(rel, planned_mask, job.planned_images, job.planned_masks)
+        if collision:
+            raise ExportCollisionError(collision)
+        job.planned_masks[_norm_path_key(planned_mask)] = rel
+
+    out_img, out_cap, out_mask, size = export_image(
+        path, out_dir, state, rel_dir=rel_dir, override_stem=stem, mode=job.mode, mask_suffix=job.mask_suffix
+    )
+    try:
+        with ws.edit(rel) as live:
+            target = expected_export_path(path, out_dir, state, rel_dir=rel_dir, override_stem=stem)
+            # Edits made while rendering are not in the exported file
+            ignored = {"exported", "exported_file", "exported_mask_file"}
+            unchanged = live.model_dump(exclude=ignored) == before.model_dump(exclude=ignored)
+            _settle_export(job, rel, live, target, out_img, out_cap, out_mask)
+            if out_img is not None:
+                live.exported = unchanged
+                live.exported_file = out_img.resolve().relative_to(out_dir.resolve()).as_posix()
+            if job.mode != "tags":
+                live.exported_mask_file = (
+                    out_mask.resolve().relative_to(out_dir.resolve()).as_posix() if out_mask else None
+                )
+    except HTTPException:
+        # The image was deleted while rendering
+        for written in (out_img, out_cap, out_mask):
+            if written is not None:
+                written.unlink(missing_ok=True)
+        raise
+    return out_img, out_cap, out_mask, size
+
+
+def _settle_export(
+    job: _ExportJob,
+    rel: str,
+    live: ImageEditState,
+    target: Path,
+    out_img: Path | None,
+    out_cap: Path | None,
+    out_mask: Path | None,
+) -> None:
+    """After writing `rel`, delete what that made stale and forget records that no longer hold.
+
+    Call under session.lock, with `live` still holding the previous export's records.
+    """
+    out_root = job.ws.out_dir.resolve()
+
+    # String joins only: resolving every state's paths would be O(n^2) disk access across a batch
+    def key(file: str) -> str:
+        return os.path.normcase(os.path.normpath(os.path.join(out_root, file)))
+
+    def stem_of(file: str) -> str:
+        return os.path.splitext(key(file))[0]
+
+    def has_text(file: str, caption: str) -> bool:
+        path = Path(file)
+        return path.is_file() and path.read_text(encoding="utf-8", errors="replace") == caption.strip()
+
+    new_stem = os.path.splitext(_norm_path_key(target))[0]
+    written = {_norm_path_key(p) for p in (out_img, out_cap, out_mask) if p}
+    job.written |= written
+    others = [state for other_rel, state in job.ws.states.items() if other_rel != rel]
+    stale: list[str | None] = []
+
+    displaced = False
+    for other in others:
+        if out_img and other.exported_file and stem_of(other.exported_file) == new_stem:
+            stale += [other.exported_file, other.exported_mask_file]
+            other.exported, other.exported_file, other.exported_mask_file = False, None, None
+            displaced = True
+        if other.exported_file and key(other.exported_file) in written:
+            other.exported, other.exported_file = False, None
+        if other.exported_mask_file and key(other.exported_mask_file) in written:
+            other.exported_mask_file = None
+
+    if job.mode != "tags":
+        stale.append(live.exported_mask_file)
+        if out_mask is None:
+            stale.append(f"{new_stem}{job.mask_suffix}.png")
+
+    caption = f"{new_stem}.txt"
+    if (job.mode in ("all", "tags") and out_cap is None) or (
+        job.mode == "images" and displaced and not has_text(caption, live.caption)
+    ):
+        stale.append(caption)
+
+    if out_img and live.exported_file:
+        stale.append(live.exported_file)
+        old_stem = stem_of(live.exported_file)
+        claimant = job.claims.get(old_stem, rel)
+        if (
+            old_stem != new_stem
+            and not any(o.exported_file and stem_of(o.exported_file) == old_stem for o in others)
+            # A tags-only export may already have written the new owner's caption there
+            and not (
+                claimant != rel
+                and has_text(f"{old_stem}.txt", job.ws.states.get(claimant, ImageEditState()).caption)
+            )
+        ):
+            stale.append(f"{old_stem}.txt")
+
+    recorded = {key(f) for o in others for f in (o.exported_file, o.exported_mask_file) if f}
+    exp_root = export_dir(job.ws.out_dir).resolve()
+    for file in filter(None, stale):
+        path = (out_root / file).resolve()
+        path_key = os.path.normcase(str(path))
+        if path.is_relative_to(exp_root) and path_key not in job.written and path_key not in recorded:
+            path.unlink(missing_ok=True)
+
+
+def _excluded_exports_left(job: _ExportJob) -> int:
+    """Excluded images' earlier exports are kept on purpose; count them so the user can be told."""
+    with session.lock:
+        return sum(
+            1
+            for state in job.ws.states.values()
+            if state.excluded and state.exported_file and (job.ws.out_dir / state.exported_file).is_file()
+        )
 
 
 def _remove_stale_exported_mask(
@@ -1021,64 +1370,18 @@ def _check_mask_collision(
 
 
 @app.post("/api/export/{name:path}")
+@_canonical_name
 def export_single(
     name: str,
     mode: ExportMode = Query("all"),
     mask_suffix: str | None = Query(None),
 ) -> dict[str, Any]:
     source = session.resolve_source(name)
-    ws, out_dir = session.require()
-    rel_dir = source.relative_to(ws.resolve()).parent
-    state = session.states.get(name, ImageEditState())
-    effective_suffix = sanitize_mask_suffix(mask_suffix) if mask_suffix is not None else _project_mask_suffix(out_dir)
-    planned_images = _planned_image_export_map(ws, out_dir)
-
-    has_mask = resolve_mask_path(out_dir, state.mask_file) is not None
-    if mode != "tags" and has_mask:
-        planned_mask = expected_mask_export_path(
-            source,
-            out_dir,
-            state,
-            rel_dir=rel_dir,
-            mask_suffix=effective_suffix,
-        )
-        collision = _check_mask_collision(name, planned_mask, planned_images)
-        if collision:
-            raise HTTPException(status_code=409, detail=collision)
-
-    out_img, out_cap, out_mask, size = export_image(
-        source,
-        out_dir,
-        state,
-        rel_dir=rel_dir,
-        mode=mode,
-        mask_suffix=effective_suffix,
-    )
-    dirty_state = False
-    if out_img is not None:
-        state.exported = True
-        state.exported_file = out_img.resolve().relative_to(out_dir.resolve()).as_posix()
-        dirty_state = True
-    if mode != "tags":
-        if _remove_stale_exported_mask(
-            source,
-            out_dir,
-            state,
-            rel_dir=rel_dir,
-            override_stem=None,
-            mask_suffix=effective_suffix,
-            keep_path=out_mask,
-            protected_image_paths=planned_images,
-        ):
-            dirty_state = True
-        if out_mask is not None:
-            new_rel_mask = out_mask.resolve().relative_to(out_dir.resolve()).as_posix()
-            if state.exported_mask_file != new_rel_mask:
-                state.exported_mask_file = new_rel_mask
-                dirty_state = True
-    if dirty_state:
-        session.states[name] = state
-        session.persist()
+    job = _plan_export(session.current(), mode=mode, mask_suffix=mask_suffix, names=[name])
+    try:
+        out_img, out_cap, out_mask, size = _export_one(job, source, name)
+    except ExportCollisionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {
         "name": name,
         "mode": mode,
@@ -1092,118 +1395,29 @@ def export_single(
 
 @app.post("/api/export-all")
 def export_all(req: BatchExportRequest | None = None) -> dict[str, Any]:
-    ws, out_dir = session.require()
-    ws_root = ws.resolve()
-    paths = list_images(ws, exclude_dir=out_dir)
-    allowed = set(req.names) if req and req.names else None
-    auto_rename = bool(req and req.auto_rename)
-    rename_prefix = req.rename_prefix if req else ""
-    mode: ExportMode = req.mode if req else "all"
-    effective_suffix = (
-        sanitize_mask_suffix(req.mask_suffix)
-        if req and req.mask_suffix is not None
-        else _project_mask_suffix(out_dir)
-    )
-
-    targets: list[tuple[Path, str]] = []
-    skipped_excluded = 0
-    for path in paths:
-        rel = path.relative_to(ws_root).as_posix()
-        if allowed is not None and rel not in allowed:
-            continue
-        state = session.states.get(rel, ImageEditState())
-        if state.excluded and allowed is None:
-            skipped_excluded += 1
-            continue
-        targets.append((path, rel))
-
-    total = len(targets)
-    overrides: dict[str, str | None] = {
-        rel: (format_auto_export_stem(idx, total, rename_prefix) if auto_rename else None)
-        for idx, (_p, rel) in enumerate(targets, start=1)
-    }
-    planned_images = _planned_image_export_map(ws, out_dir, overrides=overrides)
-    planned_masks: dict[str, str] = {}
-
+    req = req or BatchExportRequest()
+    job = _plan_export(session.current(), **req.model_dump())
     exported = 0
     masks_exported = 0
     errors: list[str] = []
-    state_dirty = False
-
-    for idx, (path, rel) in enumerate(targets, start=1):
-        state = session.states.get(rel, ImageEditState())
-        rel_dir = path.relative_to(ws_root).parent
-        override = overrides[rel]
+    for path, rel in job.targets:
         try:
-            has_mask = resolve_mask_path(out_dir, state.mask_file) is not None
-            if mode != "tags" and has_mask:
-                planned_mask = expected_mask_export_path(
-                    path,
-                    out_dir,
-                    state,
-                    rel_dir=rel_dir,
-                    override_stem=override,
-                    mask_suffix=effective_suffix,
-                )
-                collision = _check_mask_collision(rel, planned_mask, planned_images, planned_masks)
-                if collision:
-                    errors.append(collision)
-                    continue
-                planned_masks[_norm_path_key(planned_mask)] = rel
-
-            out_img, out_cap, out_mask, _ = export_image(
-                path,
-                out_dir,
-                state,
-                rel_dir=rel_dir,
-                override_stem=override,
-                mode=mode,
-                mask_suffix=effective_suffix,
-            )
-            item_dirty = False
-            if out_mask is not None:
-                masks_exported += 1
-            if out_img is not None:
-                state.exported = True
-                state.exported_file = out_img.resolve().relative_to(out_dir.resolve()).as_posix()
-                item_dirty = True
-                exported += 1
-            elif out_cap is not None or out_mask is not None:
-                exported += 1
-            if mode != "tags":
-                if _remove_stale_exported_mask(
-                    path,
-                    out_dir,
-                    state,
-                    rel_dir=rel_dir,
-                    override_stem=override,
-                    mask_suffix=effective_suffix,
-                    keep_path=out_mask,
-                    protected_image_paths=planned_images,
-                ):
-                    item_dirty = True
-                if out_mask is not None:
-                    new_rel_mask = out_mask.resolve().relative_to(out_dir.resolve()).as_posix()
-                    if state.exported_mask_file != new_rel_mask:
-                        state.exported_mask_file = new_rel_mask
-                        item_dirty = True
-            if item_dirty:
-                session.states[rel] = state
-                state_dirty = True
+            out_img, out_cap, out_mask, _ = _export_one(job, path, rel)
         except Exception as exc:
             errors.append(f"{rel}: {exc}")
-
-    if state_dirty:
-        session.persist()
+            continue
+        exported += any((out_img, out_cap, out_mask))
+        masks_exported += out_mask is not None
     return {
-        "mode": mode,
+        "mode": job.mode,
         "exported_count": exported,
         "masks_exported": masks_exported,
-        "mask_suffix": effective_suffix,
-        "skipped_excluded": skipped_excluded,
+        "mask_suffix": job.mask_suffix,
+        "skipped_excluded": job.skipped_excluded,
+        "excluded_exports_left": _excluded_exports_left(job),
         "errors": errors,
-        "output_dir": str(out_dir),
-        "export_dir": str(export_dir(out_dir)),
+        "output_dir": str(job.ws.out_dir),
+        "export_dir": str(export_dir(job.ws.out_dir)),
     }
 
 
@@ -1220,27 +1434,12 @@ async def export_all_ws(websocket: WebSocket) -> None:
         await websocket.close()
         return
 
-    if session.workspace_dir is None or session.output_dir is None:
-        await websocket.send_json({"type": "error", "detail": "No workspace is currently open."})
+    try:
+        job = await anyio.to_thread.run_sync(lambda: _plan_export(session.current(), **req.model_dump()))
+    except Exception as exc:
+        await websocket.send_json({"type": "error", "detail": getattr(exc, "detail", None) or str(exc)})
         await websocket.close()
         return
-
-    ws_dir, out_dir = session.workspace_dir, session.output_dir
-    ws_root = ws_dir.resolve()
-    paths = list_images(ws_dir, exclude_dir=out_dir)
-    allowed = set(req.names) if req.names else None
-
-    targets: list[tuple[Path, str]] = []
-    skipped_excluded = 0
-    for path in paths:
-        rel = path.relative_to(ws_root).as_posix()
-        if allowed is not None and rel not in allowed:
-            continue
-        state = session.states.get(rel, ImageEditState())
-        if state.excluded and allowed is None:
-            skipped_excluded += 1
-            continue
-        targets.append((path, rel))
 
     async def listen_for_cancel() -> None:
         try:
@@ -1253,89 +1452,20 @@ async def export_all_ws(websocket: WebSocket) -> None:
             cancel_event.set()
 
     listener = asyncio.create_task(listen_for_cancel())
-    total = len(targets)
+    total = len(job.targets)
     exported = 0
     masks_exported = 0
     errors: list[str] = []
-    effective_suffix = (
-        sanitize_mask_suffix(req.mask_suffix)
-        if req.mask_suffix is not None
-        else _project_mask_suffix(out_dir)
-    )
-    overrides: dict[str, str | None] = {
-        rel: (format_auto_export_stem(idx, total, req.rename_prefix) if req.auto_rename else None)
-        for idx, (_p, rel) in enumerate(targets, start=1)
-    }
-    planned_images = _planned_image_export_map(ws_dir, out_dir, overrides=overrides)
-    planned_masks: dict[str, str] = {}
-
-    def _export_one(path: Path, rel: str, idx: int) -> tuple[bool, bool]:
-        state = session.states.get(rel, ImageEditState())
-        rel_dir = path.relative_to(ws_root).parent
-        override = overrides[rel]
-        has_mask = resolve_mask_path(out_dir, state.mask_file) is not None
-        if req.mode != "tags" and has_mask:
-            planned_mask = expected_mask_export_path(
-                path,
-                out_dir,
-                state,
-                rel_dir=rel_dir,
-                override_stem=override,
-                mask_suffix=effective_suffix,
-            )
-            collision = _check_mask_collision(rel, planned_mask, planned_images, planned_masks)
-            if collision:
-                raise ValueError(collision)
-            planned_masks[_norm_path_key(planned_mask)] = rel
-
-        out_img, out_cap, out_mask, _ = export_image(
-            path,
-            out_dir,
-            state,
-            rel_dir=rel_dir,
-            override_stem=override,
-            mode=req.mode,
-            mask_suffix=effective_suffix,
-        )
-        wrote_mask = out_mask is not None
-        dirty = False
-        if out_img is not None:
-            state.exported = True
-            state.exported_file = out_img.resolve().relative_to(out_dir.resolve()).as_posix()
-            dirty = True
-        if req.mode != "tags":
-            if _remove_stale_exported_mask(
-                path,
-                out_dir,
-                state,
-                rel_dir=rel_dir,
-                override_stem=override,
-                mask_suffix=effective_suffix,
-                keep_path=out_mask,
-                protected_image_paths=planned_images,
-            ):
-                dirty = True
-            if out_mask is not None:
-                new_rel_mask = out_mask.resolve().relative_to(out_dir.resolve()).as_posix()
-                if state.exported_mask_file != new_rel_mask:
-                    state.exported_mask_file = new_rel_mask
-                    dirty = True
-        if dirty:
-            session.states[rel] = state
-            session.persist()
-        return (out_img is not None or out_cap is not None or wrote_mask), wrote_mask
 
     try:
         await websocket.send_json({"type": "start", "total": total})
-        for idx, (path, rel) in enumerate(targets, start=1):
+        for idx, (path, rel) in enumerate(job.targets, start=1):
             if cancel_event.is_set():
                 break
             try:
-                wrote, wrote_mask = await anyio.to_thread.run_sync(_export_one, path, rel, idx)
-                if wrote:
-                    exported += 1
-                if wrote_mask:
-                    masks_exported += 1
+                out_img, out_cap, out_mask, _ = await anyio.to_thread.run_sync(_export_one, job, path, rel)
+                exported += any((out_img, out_cap, out_mask))
+                masks_exported += out_mask is not None
                 await websocket.send_json(
                     {
                         "type": "progress",
@@ -1364,10 +1494,11 @@ async def export_all_ws(websocket: WebSocket) -> None:
                     "mode": req.mode,
                     "exported_count": exported,
                     "masks_exported": masks_exported,
-                    "skipped_excluded": skipped_excluded,
+                    "skipped_excluded": job.skipped_excluded,
+                    "excluded_exports_left": await anyio.to_thread.run_sync(_excluded_exports_left, job),
                     "cancelled": cancel_event.is_set(),
                     "errors": errors,
-                    "output_dir": str(out_dir),
+                    "output_dir": str(job.ws.out_dir),
                 }
             )
         except Exception:
@@ -1382,13 +1513,12 @@ async def export_all_ws(websocket: WebSocket) -> None:
 
 # --- Phase 2: Inpainting ---
 @app.post("/api/inpaint/{name:path}")
+@_canonical_name
 def run_inpaint(name: str, req: InpaintRequest) -> dict[str, Any]:
     source = session.resolve_source(name)
-    ws, out_dir = session.require()
-    state = session.states.get(name, ImageEditState())
-
-    base_path = session.active_image_path(name, use_inpaint=True)
-    base_img = load_oriented_image(base_path)
+    ws = session.current()
+    state = ws.snapshot(name)
+    base_img = load_oriented_image(resolve_inpaint_path(ws.out_dir, state.inpainted_file) or source)
     raw_b64 = req.mask_png_base64.split(",", 1)[-1].strip()
     if len(raw_b64) > (_MAX_UPLOAD_BYTES * 4) // 3 + 4:
         raise HTTPException(status_code=413, detail="Mask payload exceeds the 50 MB upload limit.")
@@ -1402,21 +1532,19 @@ def run_inpaint(name: str, req: InpaintRequest) -> dict[str, Any]:
         prompt=req.prompt,
     )
 
-    rel_parent = source.relative_to(ws.resolve()).parent
-    cache_dir = (out_dir / ".inpaint_cache" / rel_parent) if str(rel_parent) != "." else (out_dir / ".inpaint_cache")
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    out_file = cache_dir / f"{source.stem}.png"
+    # Full filename + extension so a.jpg and a.png never share a cache entry
+    out_file = ws.out_dir / ".inpaint_cache" / f"{name}.png"
+    out_file.parent.mkdir(parents=True, exist_ok=True)
     result.save(out_file, format="PNG")
-    rel_path = out_file.relative_to(out_dir).as_posix()
-
-    state.inpainted_file = rel_path
-    state.exported = False
-    session.states[name] = state
-    session.persist()
-    return {"name": name, "state": state.model_dump()}
+    with ws.edit(name) as live:
+        live.inpainted_file = out_file.relative_to(ws.out_dir).as_posix()
+        live.exported = False
+        return {"name": name, "state": live.model_dump()}
 
 
 @app.delete("/api/inpaint/{name:path}")
+@_locked
+@_canonical_name
 def clear_inpaint(name: str) -> dict[str, Any]:
     session.resolve_source(name)
     _, out_dir = session.require()
@@ -1477,6 +1605,7 @@ def _save_training_mask(
 
 
 @app.get("/api/mask/{name:path}")
+@_canonical_name
 def get_training_mask(
     name: str,
     orient: bool = Query(True),
@@ -1508,6 +1637,8 @@ def get_training_mask(
 
 
 @app.put("/api/mask/{name:path}")
+@_locked
+@_canonical_name
 def put_training_mask(name: str, req: PutMaskRequest) -> dict[str, Any]:
     from PIL import Image as PILImage
 
@@ -1582,6 +1713,8 @@ def put_training_mask(name: str, req: PutMaskRequest) -> dict[str, Any]:
 
 
 @app.post("/api/mask/{name:path}/shapes")
+@_locked
+@_canonical_name
 def create_training_mask_shapes(name: str, req: MaskShapesRequest) -> dict[str, Any]:
     source = session.resolve_source(name)
     ws, out_dir = session.require()
@@ -1613,6 +1746,8 @@ def create_training_mask_shapes(name: str, req: MaskShapesRequest) -> dict[str, 
 
 
 @app.post("/api/mask/{name:path}/from-chroma-key")
+@_locked
+@_canonical_name
 def create_training_mask_from_chroma_key(name: str) -> dict[str, Any]:
     source = session.resolve_source(name)
     ws, out_dir = session.require()
@@ -1625,6 +1760,8 @@ def create_training_mask_from_chroma_key(name: str) -> dict[str, Any]:
 
 
 @app.delete("/api/mask/{name:path}")
+@_locked
+@_canonical_name
 def delete_training_mask(name: str) -> dict[str, Any]:
     session.resolve_source(name)
     _, out_dir = session.require()
@@ -1642,70 +1779,53 @@ def delete_training_mask(name: str) -> dict[str, Any]:
 
 
 # --- Phase 3: Auto-Captioning & Batch Caption Utilities ---
-@app.post("/api/caption/{name:path}")
-def caption_single(name: str, cfg: CaptionConfig) -> dict[str, Any]:
-    target = session.active_image_path(name, use_inpaint=True)
-    _, out_dir = session.require()
-    state = session.states.get(name, ImageEditState())
-    img = load_oriented_image(target)
+def _caption_image(ws: OpenedWorkspace, path: Path, rel: str, cfg: CaptionConfig) -> dict[str, str]:
+    """Caption one image and merge the result into its current state."""
+    state = ws.snapshot(rel)
+    img = load_oriented_image(resolve_inpaint_path(ws.out_dir, state.inpainted_file) or path)
     if cfg.use_edited:
-        img = apply_edits(img, state, allow_ai_upscale=False, output_dir=out_dir)
+        img = apply_edits(img, state, allow_ai_upscale=False, output_dir=ws.out_dir)
 
     result = caption_service.generate(img, cfg)
-    app_settings = load_settings()
-    if app_settings.auto_filter_banned:
-        banned_keys = get_banned_tag_keys()
-        if banned_keys:
-            result["caption"] = filter_tags_from_caption(
-                result["caption"], (), precomputed_keys=banned_keys
-            )
-    merged = merge_caption(state.caption, result["caption"], cfg.write_mode)
-    state.caption = merged
-    result["caption"] = merged
-    session.states[name] = state
-    session.persist()
-    return {"name": name, **result}
+    if load_settings().auto_filter_banned:
+        result["caption"] = filter_tags_from_caption(result["caption"], (), precomputed_keys=get_banned_tag_keys())
+    with ws.edit(rel) as live:
+        live.caption = merge_caption(live.caption, result["caption"], cfg.write_mode)
+        result["caption"] = live.caption
+    return result
+
+
+def _caption_targets(ws: OpenedWorkspace, req: BatchCaptionRequest) -> list[tuple[Path, str]]:
+    allowed = set(req.names) if req.names is not None else None
+    targets = []
+    for path in list_images(ws.root, exclude_dir=ws.out_dir):
+        rel = path.relative_to(ws.root).as_posix()
+        state = ws.snapshot(rel)
+        if rel not in allowed if allowed is not None else state.excluded:
+            continue
+        if req.write_mode == "replace" and not req.overwrite and state.caption.strip():
+            continue
+        targets.append((path, rel))
+    return targets
+
+
+@app.post("/api/caption/{name:path}")
+@_canonical_name
+def caption_single(name: str, cfg: CaptionConfig) -> dict[str, Any]:
+    return {"name": name, **_caption_image(session.current(), session.resolve_source(name), name, cfg)}
 
 
 @app.post("/api/caption-batch")
 def caption_batch(req: BatchCaptionRequest) -> dict[str, Any]:
-    ws, out_dir = session.require()
-    paths = list_images(ws, exclude_dir=out_dir)
-    allowed = set(req.names) if req.names else None
-    app_settings = load_settings()
-    banned_keys = get_banned_tag_keys() if app_settings.auto_filter_banned else frozenset()
-    captioned = 0
+    ws = session.current()
     errors: list[str] = []
     captions: dict[str, str] = {}
-
-    for path in paths:
-        rel = path.relative_to(ws.resolve()).as_posix()
-        if allowed is not None and rel not in allowed:
-            continue
-        state = session.states.get(rel, ImageEditState())
-        if state.excluded and allowed is None:
-            continue
-        if req.write_mode == "replace" and not req.overwrite and state.caption.strip():
-            continue
+    for path, rel in _caption_targets(ws, req):
         try:
-            target = session.active_image_path(rel, use_inpaint=True)
-            img = load_oriented_image(target)
-            if req.use_edited:
-                img = apply_edits(img, state, allow_ai_upscale=False, output_dir=out_dir)
-            result = caption_service.generate(img, req)
-            if banned_keys:
-                result["caption"] = filter_tags_from_caption(
-                    result["caption"], (), precomputed_keys=banned_keys
-                )
-            state.caption = merge_caption(state.caption, result["caption"], req.write_mode)
-            session.states[rel] = state
-            captions[rel] = state.caption
-            captioned += 1
+            captions[rel] = _caption_image(ws, path, rel, req)["caption"]
         except Exception as exc:
             errors.append(f"{rel}: {exc}")
-
-    session.persist()
-    return {"captioned_count": captioned, "errors": errors, "captions": captions}
+    return {"captioned_count": len(captions), "errors": errors, "captions": captions}
 
 
 @app.websocket("/api/ws/caption-batch")
@@ -1721,29 +1841,13 @@ async def caption_batch_ws(websocket: WebSocket) -> None:
         await websocket.close()
         return
 
-    if session.workspace_dir is None or session.output_dir is None:
-        await websocket.send_json({"type": "error", "detail": "No workspace is currently open."})
+    try:
+        ws = await anyio.to_thread.run_sync(session.current)
+        targets = await anyio.to_thread.run_sync(_caption_targets, ws, req)
+    except Exception as exc:
+        await websocket.send_json({"type": "error", "detail": getattr(exc, "detail", None) or str(exc)})
         await websocket.close()
         return
-
-    ws_dir, out_dir = session.workspace_dir, session.output_dir
-    ws_root = ws_dir.resolve()
-    paths = list_images(ws_dir, exclude_dir=out_dir)
-    allowed = set(req.names) if req.names else None
-    app_settings = load_settings()
-    banned_keys = get_banned_tag_keys() if app_settings.auto_filter_banned else frozenset()
-
-    targets: list[tuple[Path, str]] = []
-    for path in paths:
-        rel = path.relative_to(ws_root).as_posix()
-        if allowed is not None and rel not in allowed:
-            continue
-        state = session.states.get(rel, ImageEditState())
-        if state.excluded and allowed is None:
-            continue
-        if req.write_mode == "replace" and not req.overwrite and state.caption.strip():
-            continue
-        targets.append((path, rel))
 
     async def listen_for_cancel() -> None:
         try:
@@ -1760,30 +1864,13 @@ async def caption_batch_ws(websocket: WebSocket) -> None:
     captioned = 0
     errors: list[str] = []
 
-    def _caption_one(rel: str) -> str:
-        state = session.states.get(rel, ImageEditState())
-        target = session.active_image_path(rel, use_inpaint=True)
-        img = load_oriented_image(target)
-        if req.use_edited:
-            img = apply_edits(img, state, allow_ai_upscale=False, output_dir=out_dir)
-        result = caption_service.generate(img, req)
-        if banned_keys:
-            result["caption"] = filter_tags_from_caption(
-                result["caption"], (), precomputed_keys=banned_keys
-            )
-        merged = merge_caption(state.caption, result["caption"], req.write_mode)
-        state.caption = merged
-        session.states[rel] = state
-        session.persist()
-        return merged
-
     try:
         await websocket.send_json({"type": "start", "total": total})
-        for idx, (_path, rel) in enumerate(targets, start=1):
+        for idx, (path, rel) in enumerate(targets, start=1):
             if cancel_event.is_set():
                 break
             try:
-                caption = await anyio.to_thread.run_sync(_caption_one, rel)
+                caption = (await anyio.to_thread.run_sync(_caption_image, ws, path, rel, req))["caption"]
                 captioned += 1
                 await websocket.send_json(
                     {
@@ -1827,13 +1914,14 @@ async def caption_batch_ws(websocket: WebSocket) -> None:
 
 
 @app.post("/api/captions/find-replace")
+@_locked
 def find_replace_captions(req: FindReplaceRequest) -> dict[str, Any]:
     ws, _ = session.require()
     ws_root = ws.resolve()
     if not req.find:
         raise HTTPException(status_code=400, detail="Search text cannot be empty.")
 
-    allowed = set(req.names) if req.names else None
+    allowed = set(req.names) if req.names is not None else None
     flags = 0 if req.case_sensitive else re.IGNORECASE
     pattern = re.compile(re.escape(req.find), flags)
     updated = 0
@@ -1848,7 +1936,7 @@ def find_replace_captions(req: FindReplaceRequest) -> dict[str, Any]:
             continue
         if not state.caption:
             continue
-        new_caption, count = pattern.subn(req.replace, state.caption)
+        new_caption, count = pattern.subn(lambda _m: req.replace, state.caption)
         if count > 0:
             state.caption = new_caption
             captions[name] = new_caption
@@ -1860,10 +1948,11 @@ def find_replace_captions(req: FindReplaceRequest) -> dict[str, Any]:
 
 
 @app.post("/api/captions/bulk-edit")
+@_locked
 def bulk_edit_captions(req: BulkTagRequest) -> dict[str, Any]:
     ws, _ = session.require()
     ws_root = ws.resolve()
-    allowed = set(req.names) if req.names else None
+    allowed = set(req.names) if req.names is not None else None
     remove_keys = (
         get_banned_tag_keys()
         if req.action == "strip_banned"
@@ -1898,10 +1987,11 @@ def bulk_edit_captions(req: BulkTagRequest) -> dict[str, Any]:
 
 
 @app.post("/api/transforms/bulk")
+@_locked
 def bulk_transform(req: BulkTransformRequest) -> dict[str, Any]:
     ws, out_dir = session.require()
     paths = list_images(ws, exclude_dir=out_dir)
-    allowed = set(req.names) if req.names else None
+    allowed = set(req.names) if req.names is not None else None
     updated = 0
     updated_states: dict[str, Any] = {}
 
@@ -1920,10 +2010,14 @@ def bulk_transform(req: BulkTransformRequest) -> dict[str, Any]:
             state.flip_v = False
             state.crop = None
         else:
+            prev_rotate90 = state.rotate90
             if req.set_rotate90 is not None:
                 state.rotate90 = req.set_rotate90
             elif req.rotate_delta:
                 state.rotate90 = ((state.rotate90 + req.rotate_delta) % 360)  # type: ignore[assignment]
+            if state.rotate90 != prev_rotate90:
+                # Crops are post-orientation, so an old one would select a different region
+                state.crop = None
             if req.flip_h is not None:
                 state.flip_h = req.flip_h
             if req.flip_v is not None:
@@ -2116,6 +2210,7 @@ def get_workspace(
 
 
 @app.get("/api/image-info/{name:path}")
+@_canonical_name
 def get_image_info(name: str) -> dict[str, Any]:
     source = session.resolve_source(name)
     _, out_dir = session.require()
@@ -2124,6 +2219,7 @@ def get_image_info(name: str) -> dict[str, Any]:
 
 
 @app.get("/api/preview/{name:path}")
+@_canonical_name
 def get_preview(
     name: str,
     max_size: int = Query(1024, ge=128, le=2048),
@@ -2202,6 +2298,8 @@ def get_tag_summary(
 
 
 @app.patch("/api/caption/{name:path}")
+@_locked
+@_canonical_name
 def patch_caption(name: str, req: PatchCaptionRequest) -> dict[str, Any]:
     session.resolve_source(name)
     state = session.states.get(name, ImageEditState())
@@ -2229,6 +2327,7 @@ def patch_caption(name: str, req: PatchCaptionRequest) -> dict[str, Any]:
 
 
 @app.post("/api/captions/merge-tags")
+@_locked
 def merge_tags(req: MergeTagsRequest) -> dict[str, Any]:
     ws, _ = session.require()
     ws_root = ws.resolve()
@@ -2237,7 +2336,7 @@ def merge_tags(req: MergeTagsRequest) -> dict[str, Any]:
     if not mapping:
         raise HTTPException(status_code=400, detail="Provide a non-empty mapping or source_tags.")
 
-    allowed = set(req.names) if req.names else None
+    allowed = set(req.names) if req.names is not None else None
     updated = 0
     captions: dict[str, str] = {}
 
@@ -2312,6 +2411,8 @@ def _apply_visual_effects_patch(
 
 
 @app.patch("/api/effects/{name:path}")
+@_locked
+@_canonical_name
 def patch_visual_effects(name: str, req: PatchVisualEffectsRequest) -> dict[str, Any]:
     session.resolve_source(name)
     _, out_dir = session.require()
@@ -2327,11 +2428,12 @@ def patch_visual_effects(name: str, req: PatchVisualEffectsRequest) -> dict[str,
 
 
 @app.post("/api/effects/bulk")
+@_locked
 def bulk_update_visual_effects(req: BulkVisualEffectsRequest) -> dict[str, Any]:
     ws, out_dir = session.require()
     ws_root = ws.resolve()
     paths = list_images(ws, exclude_dir=out_dir)
-    allowed = set(req.names) if req.names else None
+    allowed = set(req.names) if req.names is not None else None
     updated = 0
     updated_names: list[str] = []
 
@@ -2354,6 +2456,8 @@ def bulk_update_visual_effects(req: BulkVisualEffectsRequest) -> dict[str, Any]:
 
 
 @app.patch("/api/transform/{name:path}")
+@_locked
+@_canonical_name
 def patch_transform(name: str, req: PatchTransformRequest) -> dict[str, Any]:
     session.resolve_source(name)
     state = session.states.get(name, ImageEditState())
@@ -2453,6 +2557,7 @@ class _InProcessStudioBackend:
         show_mask: bool = False,
     ) -> tuple[dict[str, Any], bytes]:
         meta = get_image_info(name)
+        name = meta["name"]
         target = session.active_image_path(name, use_inpaint=True)
         _, out_dir = session.require()
         state = session.states.get(name)

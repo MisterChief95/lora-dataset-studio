@@ -1,2 +1,2 @@
 @echo off
-python "%~dp0start.py"
+python "%~dp0start.py" %*
