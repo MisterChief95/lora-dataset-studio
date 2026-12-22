@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import shutil
+import time
+import uuid
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 SETTINGS_PATH = Path.home() / ".lora-dataset-studio-settings.json"
 
@@ -15,6 +19,56 @@ SETTINGS_PATH = Path.home() / ".lora-dataset-studio-settings.json"
 _CACHE_KEY: tuple[Path, int] | None = None
 _CACHE_SETTINGS: AppSettings | None = None
 _CACHE_BANNED_KEYS: frozenset[str] = frozenset()
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write via a temp file + rename so a crash mid-write can never leave a truncated file."""
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                # Windows: antivirus or another reader can hold the destination open briefly
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def backup_damaged_file(path: Path) -> Path:
+    """Copy a damaged JSON file aside before it gets overwritten (one copy per distinct content)."""
+    digest = hashlib.sha1(path.read_bytes()).hexdigest()[:8]
+    dest = path.with_name(f"{path.name}.{digest}.bak")
+    if not dest.exists():
+        shutil.copy2(path, dest)
+    return dest
+
+
+def validate_salvaging[M: BaseModel](model: type[M], data: object) -> tuple[M, bool]:
+    """Validate `data`, dropping invalid list items and resetting other invalid fields. Returns (model, was_damaged)."""
+    try:
+        return model.model_validate(data), False
+    except ValidationError as exc:
+        if not isinstance(data, dict):
+            return model(), True
+        clean = dict(data)
+        bad_items: dict[object, set[int]] = {}
+        for err in exc.errors():
+            if not err["loc"]:
+                continue
+            name, *rest = err["loc"]
+            if rest and isinstance(rest[0], int) and isinstance(data.get(name), list):
+                bad_items.setdefault(name, set()).add(rest[0])
+            else:
+                clean.pop(name, None)
+        for name, indexes in bad_items.items():
+            if name in clean:
+                clean[name] = [v for i, v in enumerate(data[name]) if i not in indexes]
+        return model.model_validate(clean), True
 
 
 class ProjectRecord(BaseModel):
@@ -82,10 +136,11 @@ def load_settings(path: Path | None = None) -> AppSettings:
         settings = AppSettings()
     else:
         try:
-            raw = json.loads(target.read_text(encoding="utf-8"))
-            settings = AppSettings.model_validate(raw)
-        except Exception:
-            settings = AppSettings()
+            settings, damaged = validate_salvaging(AppSettings, json.loads(target.read_text(encoding="utf-8")))
+        except ValueError:
+            settings, damaged = AppSettings(), True
+        if damaged:
+            backup_damaged_file(target)
 
     _update_cache(target, settings)
     return settings.model_copy(deep=True)
@@ -99,7 +154,7 @@ def get_banned_tag_keys(path: Path | None = None) -> frozenset[str]:
 def save_settings(settings: AppSettings, path: Path | None = None) -> AppSettings:
     target = (path or SETTINGS_PATH).resolve()
     settings.banned_tags = clean_tag_list(settings.banned_tags)
-    target.write_text(json.dumps(settings.model_dump(), indent=2), encoding="utf-8")
+    atomic_write_text(target, json.dumps(settings.model_dump(), indent=2))
     _update_cache(target, settings)
     return settings.model_copy(deep=True)
 
@@ -238,7 +293,7 @@ def write_and_record_project(
         export_prefix=existing_prefix if export_prefix is None else export_prefix,
         export_mask_suffix=existing_mask_suffix if export_mask_suffix is None else export_mask_suffix,
     )
-    proj_path.write_text(json.dumps(record.model_dump(), indent=2), encoding="utf-8")
+    atomic_write_text(proj_path, json.dumps(record.model_dump(), indent=2))
 
     ws_key = str(workspace_dir.resolve()).lower()
     out_key = str(output_dir.resolve()).lower()
@@ -284,7 +339,8 @@ def remove_recent_project(
             seen_dirs.add(out_dir)
 
             # Remove only app-specific metadata & cache entries inside output_dir
-            for fname in ("project.loraproj.json", ".studio_manifest.json"):
+            backups = [p.name for p in out_dir.glob(".studio_manifest.json.*.bak")]
+            for fname in ("project.loraproj.json", ".studio_manifest.json", *backups):
                 target = out_dir / fname
                 if target.is_file():
                     target.unlink()

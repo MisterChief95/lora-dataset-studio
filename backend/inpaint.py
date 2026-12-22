@@ -91,12 +91,16 @@ class InpaintService:
     ) -> Image.Image:
         rgb = image.convert("RGB")
         if method in ("opencv_telea", "opencv_ns"):
-            return self._run_opencv(rgb, mask, method, radius)
-        if method == "lama":
-            return self._run_lama(rgb, mask)
-        if method == "sdxl":
-            return self._run_sdxl(rgb, mask, prompt)
-        raise ValueError(f"Unsupported inpaint method: {method}")
+            result = self._run_opencv(rgb, mask, method, radius)
+        elif method == "lama":
+            result = self._run_lama(rgb, mask)
+        elif method == "sdxl":
+            result = self._run_sdxl(rgb, mask, prompt)
+        else:
+            raise ValueError(f"Unsupported inpaint method: {method}")
+        if image.mode == "RGBA":
+            result.putalpha(image.getchannel("A"))
+        return result
 
     def _run_opencv(
         self,

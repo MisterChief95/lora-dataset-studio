@@ -21,7 +21,8 @@ Local-first, **non-destructive** image pre-processing, relighting/chroma-keying,
    5. `target_mp` + `round_to` resize (optional Spandrel AI upscale *only* when target dimensions exceed cropped dimensions, then Lanczos).
 4. **Thumbnail & preview parity:** Thumbnails (`_thumb_cache_key` in `main.py`) and previews (`/api/image/{name}?apply_effects=true`) must include `chroma_key` and `color_adjust` state so the UI reflects edits immediately. Use `apply_effects=false` when sampling raw source pixels with the eyedropper or toggling **Show Original**.
 5. **Safe path handling:** Always resolve candidate paths and verify `.is_relative_to(...)` before reading, serving, or deleting files (for workspace images, `.bg_cache/`, and project cleanup).
-6. **Lazy model loading + explicit VRAM unload:** AI models (captioners, LaMa, SDXL, Spandrel) load lazily on first use and unload via `POST /api/models/unload`.
+6. **Never hold or write back stale state.** Slow work (captioning, inpainting, export) takes `ws = session.current()`, reads from `ws.snapshot(name)`, and commits only its own fields inside `with ws.edit(name) as live:`. Quick read-modify-write handlers use `@_locked`. This keeps concurrent edits and project switches from losing data.
+7. **Lazy model loading + explicit VRAM unload:** AI models (captioners, LaMa, SDXL, Spandrel) load lazily on first use and unload via `POST /api/models/unload`.
 
 ---
 
@@ -67,7 +68,7 @@ Created inside `output_dir` (never in the source directory root):
 - `.bg_cache/` — Uploaded reusable chroma-key replacement backgrounds
 - Exported images (`.png` / `.jpg` / `.webp`) + sidecar `.txt` captions mirroring source subfolders
 
-When removing a project with `delete_files=True`, only the 5 app-specific entries above (`project.loraproj.json`, `.studio_manifest.json`, `.thumb_cache/`, `.inpaint_cache/`, `.bg_cache/`) are deleted. Source images and exported images/captions are never deleted.
+When removing a project with `delete_files=True`, only the app-specific entries above plus `.mask_cache/` and damaged-manifest backups (`.studio_manifest.json.*.bak`) are deleted. Source images and exported images/captions are never deleted.
 
 ---
 
@@ -101,6 +102,8 @@ run.bat
 ```
 
 ### Gotchas for Future Agents
+- **Local access only:** Requests must use a `127.0.0.1`/`localhost` Host, and WebSockets and writes must come from a local Origin. Tests need `TestClient(app, base_url="http://127.0.0.1:8000")`.
+- **Export names:** An image, its `.txt` and its mask share a stem, so each stem per folder has one owner. An image that already exported under the name it wants keeps it; otherwise the first in path order gets it and later ones get their source extension appended (`a.jpg` → `a.png`, `a.png` → `a_png.png`). Re-exporting removes what an image exported previously. Excluded images' files are kept and reported, except that auto-numbers are positional and may replace them.
 - **No browser-only path picking:** `<input webkitdirectory>` and `showDirectoryPicker()` hide absolute paths; keep using `/api/dialog/pick-folder` and `/api/dialog/pick-file` for filesystem paths.
 - **Chroma-key on hair / translucent clothing:** `apply_chroma_key` uses YCbCr chroma distance + despill for saturated keys and RGB distance for neutral keys. Always apply `color_adjust` on the foreground *before* compositing when `apply_to == "foreground"`.
 - **Keep `EditorCanvas` zoom/pan independent of `state` edits:** Only reset zoom/pan on `imageName` change, never when tweaking sliders or drawing masks.

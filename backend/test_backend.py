@@ -10,7 +10,9 @@ from PIL import Image
 from image_ops import CropBox, ImageEditState, compute_target_dimensions
 from main import app
 
-client = TestClient(app)
+BASE_URL = "http://127.0.0.1:8000"
+# websocket_connect ignores base_url, so the Host header is set explicitly too
+client = TestClient(app, base_url=BASE_URL, headers={"Host": "127.0.0.1:8000"})
 
 
 def _make_image(path: Path, size: tuple[int, int] = (1200, 800), color=(40, 120, 200)) -> None:
@@ -71,7 +73,7 @@ def test_workspace_edit_inpaint_and_export(tmp_path: Path, monkeypatch):
         json={"mask_png_base64": mask_b64, "method": "opencv_telea", "radius": 5, "prompt": ""},
     )
     assert res.status_code == 200
-    assert res.json()["state"]["inpainted_file"] == ".inpaint_cache/sample.png"
+    assert res.json()["state"]["inpainted_file"] == ".inpaint_cache/sample.png.png"
 
     # Batch find & replace
     res = client.post(
@@ -347,7 +349,7 @@ def test_nested_subdirectories_mirrored_export_and_inpaint(tmp_path: Path, monke
         json={"mask_png_base64": _make_mask_b64((512, 512)), "method": "opencv_telea", "radius": 3},
     )
     assert inp.status_code == 200
-    assert inp.json()["state"]["inpainted_file"] == ".inpaint_cache/outfit_a/01.png"
+    assert inp.json()["state"]["inpainted_file"] == ".inpaint_cache/outfit_a/01.png.png"
 
     # Batch export mirrors both subdirs and never re-scans output/ on rescan
     exp = client.post("/api/export-all").json()
@@ -603,7 +605,7 @@ def test_mcp_streamable_http_and_stdio_adapter(tmp_path: Path, monkeypatch):
         "Host": "127.0.0.1:8000",
     }
 
-    with TestClient(app) as tc:
+    with TestClient(app, base_url=BASE_URL) as tc:
         # 1. tools/list works directly at /mcp with no 307 redirect
         r_list = tc.post(
             "/mcp",
@@ -689,7 +691,7 @@ def test_mcp_streamable_http_and_stdio_adapter(tmp_path: Path, monkeypatch):
         assert decoded.size == (150, 300)
 
         # 3. Verify stdio HttpStudioBackend adapter talks cleanly to the REST endpoints
-        bridge = HttpStudioBackend(base_url="http://testserver")
+        bridge = HttpStudioBackend(base_url=BASE_URL)
         monkeypatch.setattr(bridge, "_request", lambda method, path, **kw: tc.request(method, path, **kw))
         meta2, raw_jpg = bridge.get_image_info_and_preview("nested/hero.png", max_size=200)
         assert meta2["name"] == "nested/hero.png"
@@ -1056,6 +1058,9 @@ def test_security_hardening(tmp_path: Path, monkeypatch):
         json=ImageEditState(inpainted_file=rel_escape, target_mp=None).model_dump(),
     )
     assert put_res.status_code == 200
+    assert put_res.json()["state"]["inpainted_file"] is None
+    # A hand-edited manifest could still contain one
+    main.session.states["hero.png"].inpainted_file = rel_escape
 
     # Serving /api/image ignores escaped inpainted_file and serves the red source image
     img_res = client.get("/api/image/hero.png?apply_effects=false")
@@ -1143,8 +1148,9 @@ def test_delete_image_to_trash_and_prune_orphans(tmp_path: Path, monkeypatch):
         inp = f".inpaint_cache/{name}" if name != "keep.png" else None
         assert client.put(
             f"/api/state/{name}",
-            json=ImageEditState(caption="1girl, test", inpainted_file=inp, target_mp=None).model_dump(),
+            json=ImageEditState(caption="1girl, test", target_mp=None).model_dump(),
         ).status_code == 200
+        main.session.states[name].inpainted_file = inp  # server-managed: PUT cannot set it
         assert client.post(f"/api/export/{name}").status_code == 200
 
     # 1. Path traversal delete is rejected
@@ -1220,7 +1226,7 @@ def test_mcp_visual_effects_backgrounds_and_export(tmp_path: Path, monkeypatch):
         "Host": "127.0.0.1:8000",
     }
 
-    with TestClient(app) as tc:
+    with TestClient(app, base_url=BASE_URL) as tc:
         r_list = tc.post(
             "/mcp",
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
@@ -1441,7 +1447,7 @@ def test_mcp_visual_effects_backgrounds_and_export(tmp_path: Path, monkeypatch):
         assert bad_val.status_code == 422
 
         # Stdio HttpStudioBackend bridge round-trip
-        bridge = HttpStudioBackend(base_url="http://testserver")
+        bridge = HttpStudioBackend(base_url=BASE_URL)
         monkeypatch.setattr(bridge, "_request", lambda method, path, **kw: tc.request(method, path, **kw))
         assert len(bridge.list_backgrounds()["backgrounds"]) >= 1
         added = bridge.add_background_from_file(str(bg_src))
@@ -1471,7 +1477,7 @@ def test_mcp_transform_controls(tmp_path: Path, monkeypatch):
         "Host": "127.0.0.1:8000",
     }
 
-    with TestClient(app) as tc:
+    with TestClient(app, base_url=BASE_URL) as tc:
         r_list = tc.post(
             "/mcp",
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
@@ -1602,7 +1608,7 @@ def test_mcp_transform_controls(tmp_path: Path, monkeypatch):
         assert r_bad_mcp.json()["result"]["isError"] is True
 
         # Stdio HttpStudioBackend bridge round-trip + subfolder + reset_transform combined with rotate90
-        bridge = HttpStudioBackend(base_url="http://testserver")
+        bridge = HttpStudioBackend(base_url=BASE_URL)
         monkeypatch.setattr(bridge, "_request", lambda method, path, **kw: tc.request(method, path, **kw))
         sub_res = bridge.patch_transform("sub/nested.png", flip_h=True)
         assert sub_res["flip_h"] is True
@@ -1918,7 +1924,7 @@ def test_mcp_training_mask_tools_and_stdio_bridge(tmp_path: Path, monkeypatch):
         assert blocks[1]["type"] == "image"
 
         # Stdio HttpStudioBackend bridge: import file_path in source space, export masks, then clear
-        bridge = HttpStudioBackend(base_url="http://testserver")
+        bridge = HttpStudioBackend(base_url=BASE_URL)
         monkeypatch.setattr(bridge, "_request", lambda method, path, **kw: tc.request(method, path, **kw))
         imp = bridge.update_training_mask("char.png", file_path=str(ext_mask_path), space="source")
         assert abs(imp["stats"]["included_fraction"] - 0.5) < 0.02
@@ -2105,3 +2111,489 @@ def test_stale_mask_cleanup_keeps_the_picture_just_exported(tmp_path: Path, monk
     for url in ("/api/export/hero.png", "/api/export-all"):
         assert client.post(url).status_code == 200
         assert (export_root / "hero_mask.png").is_file(), url
+
+
+def _open_tmp_workspace(client: TestClient, tmp_path: Path, monkeypatch) -> Path:
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    ws = tmp_path / "ws"
+    (ws / "sub").mkdir(parents=True)
+    _make_image(ws / "a.png", (64, 64))
+    res = client.post("/api/workspace/open", json={"workspace_dir": str(ws)})
+    assert res.status_code == 200, res.text
+    return ws
+
+
+def test_find_replace_is_literal(tmp_path: Path, monkeypatch):
+    with TestClient(app, base_url=BASE_URL) as client:
+        _open_tmp_workspace(client, tmp_path, monkeypatch)
+        client.patch("/api/caption/a.png", json={"caption": "tag"})
+        for replacement in (r"C:\dir", r"a\nb"):
+            res = client.post("/api/captions/find-replace", json={"find": "tag", "replace": replacement})
+            assert res.status_code == 200, res.text
+            assert res.json()["captions"]["a.png"] == replacement
+            client.patch("/api/caption/a.png", json={"caption": "tag"})
+
+
+def test_background_upload_applies_exif_orientation(tmp_path: Path, monkeypatch):
+    with TestClient(app, base_url=BASE_URL) as client:
+        ws = _open_tmp_workspace(client, tmp_path, monkeypatch)
+        exif = Image.Exif()
+        exif[274] = 6  # rotate 90 degrees
+        buf = io.BytesIO()
+        Image.new("RGB", (40, 20)).save(buf, format="JPEG", exif=exif)
+        res = client.post(
+            "/api/backgrounds/upload",
+            json={"filename": "bg.jpg", "data_base64": base64.b64encode(buf.getvalue()).decode()},
+        )
+        assert res.status_code == 200, res.text
+        with Image.open(ws / "output" / res.json()["path"]) as saved:
+            assert saved.size == (20, 40)
+
+
+def test_image_endpoints_use_canonical_name(tmp_path: Path, monkeypatch):
+    import main
+
+    with TestClient(app, base_url=BASE_URL) as client:
+        ws = _open_tmp_workspace(client, tmp_path, monkeypatch)
+        # "%2E%2E" stops the HTTP client from collapsing ".." before it reaches the server
+        names = ["sub/%2E%2E/a.png"]
+        if (ws / "A.PNG").is_file():  # case-insensitive filesystem
+            names.append("A.PNG")
+        for i, name in enumerate(names):
+            res = client.patch(f"/api/caption/{name}", json={"caption": f"c{i}"})
+            assert res.status_code == 200, res.text
+            assert res.json()["name"] == "a.png"
+            assert list(main.session.states) == ["a.png"]
+            assert main.session.states["a.png"].caption == f"c{i}"
+        meta, _ = main._InProcessStudioBackend().get_image_info_and_preview("sub/../a.png")
+        assert meta["name"] == "a.png" and meta["caption"] == f"c{len(names) - 1}"
+
+
+def test_list_images_skips_unreadable_directory(tmp_path: Path, monkeypatch):
+    import pytest
+
+    from image_ops import list_images
+
+    (tmp_path / "locked").mkdir()
+    _make_image(tmp_path / "a.png", (8, 8))
+    real_iterdir = Path.iterdir
+
+    def fake_iterdir(self: Path):
+        if self.name == "locked":
+            raise PermissionError(self)
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", fake_iterdir)
+    assert [p.name for p in list_images(tmp_path)] == ["a.png"]
+    with pytest.raises(PermissionError):
+        list_images(tmp_path, strict=True)
+
+
+def _open_dataset(tmp_path: Path, monkeypatch, images: dict[str, tuple[int, int, int]], name: str = "ds") -> Path:
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    src_dir = tmp_path / name
+    src_dir.mkdir()
+    for file, color in images.items():
+        Image.new("RGB", (200, 100), color).save(src_dir / file)
+    assert client.post("/api/workspace/open", json={"workspace_dir": str(src_dir)}).status_code == 200
+    return src_dir
+
+
+def _exported_names(src_dir: Path) -> set[str]:
+    return {p.name for p in (src_dir / "output" / "export").iterdir()}
+
+
+RED, BLUE = (255, 0, 0), (0, 0, 255)
+
+
+def test_damaged_manifest_keeps_other_edits_and_a_backup(tmp_path: Path, monkeypatch):
+    import json
+
+    src_dir = _open_dataset(tmp_path, monkeypatch, {"a.png": RED, "b.png": RED})
+    for name in ("a.png", "b.png"):
+        client.patch(f"/api/caption/{name}", json={"caption": f"keep {name}"})
+    manifest = src_dir / "output" / ".studio_manifest.json"
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    data["a.png"]["round_to"] = 128
+    damaged = json.dumps(data)
+    manifest.write_text(damaged, encoding="utf-8")
+
+    images = client.post("/api/workspace/rescan").json()["images"]
+    assert [i["state"]["caption"] for i in images] == ["keep a.png", "keep b.png"]
+    assert images[0]["state"]["round_to"] == 64
+    backups = list(manifest.parent.glob("*.bak"))
+    assert [b.read_text(encoding="utf-8") for b in backups] == [damaged]
+
+    manifest.write_text('{"a.png": {"capt', encoding="utf-8")
+    assert client.post("/api/workspace/rescan").status_code == 200
+    assert len(list(manifest.parent.glob("*.bak"))) == 2
+    assert not list(manifest.parent.glob("*.tmp"))
+
+
+def test_slow_work_does_not_overwrite_concurrent_edits(tmp_path: Path, monkeypatch):
+    import main
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+
+    def edit(**patch):
+        state = {**main.session.states["a.png"].model_dump(), **patch}
+        assert client.put("/api/state/a.png", json=state).status_code == 200
+
+    def slow_caption(img, cfg):
+        edit(rotate90=90)
+        return {"caption": "generated", "booru": "", "natural": ""}
+
+    monkeypatch.setattr(main.caption_service, "generate", slow_caption)
+    assert client.post("/api/caption/a.png", json={}).json()["caption"] == "generated"
+    assert main.session.states["a.png"].rotate90 == 90
+
+    real_run = main.inpaint_service.run
+
+    def slow_inpaint(*args, **kwargs):
+        edit(flip_h=True)
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(main.inpaint_service, "run", slow_inpaint)
+    res = client.post("/api/inpaint/a.png", json={"mask_png_base64": _make_mask_b64((100, 200))})
+    assert res.json()["state"]["flip_h"] is True and res.json()["state"]["inpainted_file"]
+
+    real_export = main.export_image
+
+    def slow_export(*args, **kwargs):
+        out = real_export(*args, **kwargs)
+        edit(flip_v=True)
+        return out
+
+    monkeypatch.setattr(main, "export_image", slow_export)
+    assert client.post("/api/export/a.png").status_code == 200
+    state = main.session.states["a.png"]
+    assert state.flip_v is True and state.exported_file
+    assert state.exported is False  # the file on disk predates the edit
+
+
+def test_batches_stay_on_their_own_project(tmp_path: Path, monkeypatch):
+    import json
+
+    import main
+
+    first = _open_dataset(tmp_path, monkeypatch, {"a.png": RED, "b.png": RED}, "first")
+    client.patch("/api/caption/b.png", json={"caption": "from first"})
+    second = tmp_path / "second"
+    second.mkdir()
+    Image.new("RGB", (50, 50), BLUE).save(second / "b.png")
+    real_export = main.export_image
+
+    def switching_export(*args, **kwargs):
+        out = real_export(*args, **kwargs)
+        main.open_workspace(main.OpenWorkspaceRequest(workspace_dir=str(second)))
+        return out
+
+    monkeypatch.setattr(main, "export_image", switching_export)
+    with client.websocket_connect("/api/ws/export-all") as ws:
+        ws.send_json({})
+        while (msg := ws.receive_json())["type"] != "done":
+            pass
+    assert msg["exported_count"] == 2 and msg["errors"] == []
+    assert (first / "output" / "export" / "b.txt").read_text(encoding="utf-8") == "from first"
+    saved = json.loads((first / "output" / ".studio_manifest.json").read_text(encoding="utf-8"))
+    assert saved["a.png"]["exported"] and saved["b.png"]["exported"]
+    assert set(main.session.states) == {"b.png"} and not main.session.states["b.png"].exported
+
+
+def test_same_stem_images_do_not_share_exports_or_inpaints(tmp_path: Path, monkeypatch):
+    src_dir = _open_dataset(tmp_path, monkeypatch, {"a.jpg": RED, "a.png": BLUE})
+    assert client.post("/api/export-all").json()["exported_count"] == 2
+    assert _exported_names(src_dir) == {"a.png", "a_png.png"}
+    # Exporting one alone uses the same names as the batch
+    assert Path(client.post("/api/export/a.png").json()["output_image"]).name == "a_png.png"
+
+    for name in ("a.jpg", "a.png"):
+        res = client.post(f"/api/inpaint/{name}", json={"mask_png_base64": _make_mask_b64((200, 100))})
+        assert res.status_code == 200
+    shown = Image.open(io.BytesIO(client.get("/api/image/a.jpg").content)).convert("RGB").getpixel((5, 5))
+    assert shown[0] > 200 and shown[2] < 50
+
+
+def test_transparency_survives_jpg_upscale_and_inpaint(tmp_path: Path, monkeypatch):
+    import torch
+
+    from image_ops import ChromaKeySettings, export_image
+    from inpaint import inpaint_service
+    from upscaler import upscale_service
+
+    class FakeUpscaler:
+        scale = 4
+        supports_half = False
+
+        def __call__(self, tensor):
+            return torch.nn.functional.interpolate(tensor, scale_factor=4)
+
+    monkeypatch.setattr(upscale_service, "_get_model", lambda *_: (FakeUpscaler(), torch.device("cpu")))
+    src = tmp_path / "green.png"
+    Image.new("RGB", (128, 128), (0, 255, 0)).save(src)
+    keyed = {"chroma_key": ChromaKeySettings(enabled=True, bg_enabled=False), "target_mp": 0.25}
+
+    jpg = export_image(src, tmp_path / "o1", ImageEditState(output_format="jpg", **keyed))[0]
+    r, g, b = Image.open(jpg).getpixel((60, 60))
+    assert max(r, g, b) < 40
+    png = export_image(src, tmp_path / "o2", ImageEditState(upscaler="spandrel", **keyed))[0]
+    assert Image.open(png).getchannel("A").getextrema() == (0, 0)
+
+    clear = Image.new("RGBA", (50, 50), (255, 0, 0, 0))
+    result = inpaint_service.run(clear, Image.new("L", (50, 50), 0))
+    assert result.getchannel("A").getextrema() == (0, 0)
+
+
+def test_empty_names_selects_nothing(tmp_path: Path, monkeypatch):
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    client.patch("/api/caption/a.png", json={"caption": "x"})
+    for url, body, key in (
+        ("/api/transforms/bulk", {"rotate_delta": 90}, "updated_count"),
+        ("/api/effects/bulk", {"color_adjust": {"exposure": 1}}, "updated_count"),
+        ("/api/captions/bulk-edit", {"action": "add_prefix", "tags": ["t"]}, "updated_count"),
+        ("/api/captions/find-replace", {"find": "x", "replace": "y"}, "updated_count"),
+        ("/api/captions/merge-tags", {"mapping": {"x": "y"}}, "updated_count"),
+        ("/api/caption-batch", {"overwrite": True}, "captioned_count"),
+        ("/api/export-all", {}, "exported_count"),
+    ):
+        res = client.post(url, json={**body, "names": []})
+        assert res.status_code == 200 and res.json()[key] == 0, url
+
+
+def test_reexport_replaces_the_previous_files(tmp_path: Path, monkeypatch):
+    src_dir = _open_dataset(tmp_path, monkeypatch, {"a.png": RED, "b.png": RED, "c.png": RED})
+    for name in ("a.png", "b.png", "c.png"):
+        client.patch(f"/api/caption/{name}", json={"caption": name})
+    numbered = {"auto_rename": True}
+    client.post("/api/export-all", json=numbered)
+    assert _exported_names(src_dir) == {f"0{i}.{ext}" for i in (1, 2, 3) for ext in ("png", "txt")}
+
+    # Dropping the first image shifts every number; each file must still belong to the right image
+    client.patch("/api/caption/a.png", json={"excluded": True})
+    client.patch("/api/caption/c.png", json={"caption": ""})
+    client.post("/api/transforms/bulk", json={"output_format": "webp"})
+    res = client.post("/api/export-all", json=numbered).json()
+    # Numbers are positional: b.png takes 01 and displaces excluded a.png's earlier export
+    assert _exported_names(src_dir) == {"01.webp", "01.txt", "02.webp"}
+    assert (src_dir / "output" / "export" / "01.txt").read_text(encoding="utf-8") == "b.png"
+    assert res["excluded_exports_left"] == 0
+
+    # A plain rename moves the image and its caption
+    client.post("/api/export-all")
+    assert _exported_names(src_dir) == {"b.webp", "b.txt", "c.webp"}
+
+
+def test_bulk_rotate_clears_the_old_crop(tmp_path: Path, monkeypatch):
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    crop = {"x": 0, "y": 0, "width": 0.25, "height": 1}
+
+    def bulk(**body):
+        return client.post("/api/transforms/bulk", json=body).json()["states"]["a.png"]
+
+    assert bulk(copy_crop=crop)["crop"] is not None
+    assert bulk(set_rotate90=0)["crop"] is not None
+    assert bulk(rotate_delta=90)["crop"] is None
+    assert bulk(rotate_delta=90, copy_crop=crop)["crop"] is not None
+
+
+def test_other_websites_cannot_reach_the_api(tmp_path: Path, monkeypatch):
+    import pytest
+    from starlette.websockets import WebSocketDisconnect
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    for origin in ("https://evil.example", "http://localhost.evil.example", "null"):
+        assert client.post("/api/workspace/rescan", headers={"Origin": origin}).status_code == 403
+        for url in ("/api/ws/export-all", "/api/ws/caption-batch"):
+            with pytest.raises(WebSocketDisconnect), client.websocket_connect(url, headers={"Origin": origin}):
+                pass
+    assert client.get("/api/health", headers={"Host": "evil.example"}).status_code == 400
+
+    for origin in ("http://127.0.0.1:8000", "http://localhost:5173"):
+        assert client.post("/api/workspace/rescan", headers={"Origin": origin}).status_code == 200
+        with client.websocket_connect("/api/ws/export-all", headers={"Origin": origin}) as ws:
+            ws.send_json({})
+            assert ws.receive_json()["type"] == "start"
+
+
+GREEN = (0, 255, 0)
+
+
+def _put_mask(name: str, value: int) -> None:
+    buf = io.BytesIO()
+    Image.new("L", (200, 100), value).save(buf, format="PNG")
+    body = {"mask_png_base64": base64.b64encode(buf.getvalue()).decode("ascii")}
+    assert client.put(f"/api/mask/{name}", json=body).status_code == 200
+
+
+def _caption(name: str, **body) -> None:
+    assert client.patch(f"/api/caption/{name}", json=body).status_code == 200
+
+
+def _exported(src_dir: Path) -> dict[str, object]:
+    """Export folder content: caption text, mask grey level or image colour (rounded for JPEG)."""
+    found: dict[str, object] = {}
+    for p in (src_dir / "output" / "export").iterdir():
+        if p.suffix == ".txt":
+            found[p.name] = p.read_text(encoding="utf-8")
+            continue
+        with Image.open(p) as im:
+            if im.mode == "L":
+                found[p.name] = im.getpixel((5, 5))
+            else:
+                found[p.name] = tuple(255 if c > 127 else 0 for c in im.convert("RGB").getpixel((5, 5)))
+    return found
+
+
+def _add_image(src_dir: Path, name: str, color: tuple[int, int, int]) -> None:
+    Image.new("RGB", (200, 100), color).save(src_dir / name)
+    assert client.post("/api/workspace/rescan").status_code == 200
+
+
+def _set_state(name: str, **changes) -> None:
+    import main
+
+    body = {**main.session.states[name].model_dump(), **changes}
+    assert client.put(f"/api/state/{name}", json=body).status_code == 200
+
+
+def _export_all(**body) -> dict:
+    res = client.post("/api/export-all", json=body).json()
+    assert res["errors"] == []
+    return res
+
+
+def test_same_stem_different_formats_keep_their_sidecars(tmp_path: Path, monkeypatch):
+    src = _open_dataset(tmp_path, monkeypatch, {"a.jpg": RED, "a.png": BLUE})
+    _caption("a.jpg", caption="red")
+    _put_mask("a.jpg", 100)
+    _set_state("a.png", output_format="jpg")
+    expected = {"a.png": RED, "a.txt": "red", "a_mask.png": 100, "a_png.jpg": BLUE}
+    for _ in range(2):
+        _export_all()
+        assert _exported(src) == expected
+
+
+def test_export_stem_cannot_take_another_images_name(tmp_path: Path, monkeypatch):
+    src = _open_dataset(tmp_path, monkeypatch, {"x.png": RED, "y.png": BLUE})
+    _caption("y.png", caption="blue")
+    _export_all()
+    _set_state("x.png", export_stem="y")
+    assert client.post("/api/export/x.png").status_code == 200
+    assert _exported(src) == {"y.png": BLUE, "y.txt": "blue", "y_png.png": RED}
+
+
+def test_excluded_never_exported_sibling_claims_nothing(tmp_path: Path, monkeypatch):
+    src = _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    _caption("a.png", caption="red")
+    _export_all()
+    _add_image(src, "a.jpg", BLUE)
+    _caption("a.jpg", excluded=True)
+    _export_all()
+    assert _exported(src) == {"a.png": RED, "a.txt": "red"}
+
+
+def test_renumbering_keeps_fresh_masks(tmp_path: Path, monkeypatch):
+    src = _open_dataset(tmp_path, monkeypatch, {"b.png": BLUE, "c.png": GREEN})
+    _put_mask("b.png", 100)
+    _put_mask("c.png", 150)
+    _export_all(auto_rename=True)
+    _add_image(src, "a.png", RED)
+    _put_mask("a.png", 50)
+    _export_all(auto_rename=True)
+    assert _exported(src) == {
+        "01.png": RED, "01_mask.png": 50,
+        "02.png": BLUE, "02_mask.png": 100,
+        "03.png": GREEN, "03_mask.png": 150,
+    }  # fmt: skip
+
+
+def test_renumbering_after_excluding_the_first_image(tmp_path: Path, monkeypatch):
+    src = _open_dataset(tmp_path, monkeypatch, {"a.png": RED, "b.png": BLUE, "c.png": GREEN})
+    for value, name in ((50, "a.png"), (100, "b.png"), (150, "c.png")):
+        _caption(name, caption=name)
+        _put_mask(name, value)
+    _export_all(auto_rename=True)
+    _caption("a.png", excluded=True)
+    assert _export_all(auto_rename=True)["excluded_exports_left"] == 0
+    assert _exported(src) == {
+        "01.png": BLUE, "01.txt": "b.png", "01_mask.png": 100,
+        "02.png": GREEN, "02.txt": "c.png", "02_mask.png": 150,
+    }  # fmt: skip
+
+
+def test_single_export_of_a_new_sibling_keeps_the_earlier_export(tmp_path: Path, monkeypatch):
+    src = _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    _caption("a.png", caption="red")
+    _put_mask("a.png", 100)
+    _export_all()
+    _add_image(src, "a.jpg", BLUE)
+    _caption("a.jpg", caption="blue")
+    assert client.post("/api/export/a.jpg").status_code == 200
+    assert _exported(src) == {"a.png": RED, "a.txt": "red", "a_mask.png": 100, "a_jpg.png": BLUE, "a_jpg.txt": "blue"}
+
+
+def test_tags_then_images_export_keeps_captions_after_renames(tmp_path: Path, monkeypatch):
+    src = _open_dataset(tmp_path, monkeypatch, {"x.png": RED, "y.png": BLUE})
+    _caption("x.png", caption="red")
+    _caption("y.png", caption="blue")
+    _export_all()
+
+    for stems in (("y", "x"), ("p", "q"), ("q", "r")):
+        _set_state("x.png", export_stem=stems[0])
+        _set_state("y.png", export_stem=stems[1])
+        _export_all(mode="tags")
+        _export_all(mode="images")
+        assert _exported(src) == {
+            f"{stems[0]}.png": RED, f"{stems[0]}.txt": "red",
+            f"{stems[1]}.png": BLUE, f"{stems[1]}.txt": "blue",
+        }  # fmt: skip
+
+
+def test_image_deleted_during_export_stays_deleted(tmp_path: Path, monkeypatch):
+    import main
+
+    src = _open_dataset(tmp_path, monkeypatch, {"a.png": RED, "b.png": BLUE})
+    _caption("a.png", caption="red")
+    _put_mask("a.png", 100)
+    _export_all(names=["b.png"])
+    monkeypatch.setattr(main, "_move_to_trash", lambda p: p.unlink())
+    real_export = main.export_image
+
+    def export_then_delete(*args, **kwargs):
+        result = real_export(*args, **kwargs)
+        main.delete_image("a.png")
+        return result
+
+    monkeypatch.setattr(main, "export_image", export_then_delete)
+    res = client.post("/api/export/a.png")
+    assert res.status_code == 404
+    assert "deleted" in res.json()["detail"]
+    assert "a.png" not in main.session.states
+    assert _exported(src) == {"b.png": BLUE}
+
+
+def test_one_bad_recent_project_keeps_the_others(tmp_path: Path, monkeypatch):
+    import json
+
+    import settings_store
+
+    good = {"name": "ok", "workspace_dir": "w", "output_dir": "o", "project_file": "p", "last_opened": "t"}
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"banned_tags": ["x"], "recent_projects": [{"name": "bad"}, good]}))
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", path)
+    settings = settings_store.load_settings()
+    assert [p.name for p in settings.recent_projects] == ["ok"]
+    assert settings.banned_tags == ["x"]
+
+
+def test_new_image_does_not_inherit_a_siblings_exported_caption(tmp_path: Path, monkeypatch):
+    src_dir = _open_dataset(tmp_path, monkeypatch, {"a.png": BLUE})
+    client.patch("/api/caption/a.png", json={"caption": "blue"})
+    client.post("/api/export-all")
+    Image.new("RGB", (200, 100), RED).save(src_dir / "a.jpg")
+    images = client.post("/api/workspace/rescan").json()["images"]
+    assert {i["name"]: i["state"]["caption"] for i in images} == {"a.jpg": "", "a.png": "blue"}

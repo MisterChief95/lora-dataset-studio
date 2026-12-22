@@ -104,7 +104,7 @@ export default function App() {
   const [rightTab, setRightTab] = useState<RightTab>('transform');
   const [tool, setTool] = useState<EditorTool>('crop');
   const [aspectRatio, setAspectRatio] = useState<number | null>(null);
-  const [undoStack, setUndoStack] = useState<Record<string, ImageEditState[]>>({});
+  const [undoStack, setUndoStack] = useState<Record<string, Partial<ImageEditState>[]>>({});
   const [backgrounds, setBackgrounds] = useState<BackgroundItem[]>([]);
   const [showOriginalPreview, setShowOriginalPreview] = useState(false);
 
@@ -159,6 +159,10 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const prefsTimerRef = useRef<number | null>(null);
+  const pendingPrefsRef = useRef<(() => Promise<unknown>) | null>(null);
+  const allStateSavesRef = useRef<Promise<unknown>>(Promise.resolve());
+  const imagesRef = useRef(images);
+  imagesRef.current = images;
 
   const persistProjectPrefsDebounced = useCallback(
     (
@@ -170,8 +174,9 @@ export default function App() {
     ) => {
       if (!workspaceDir) return;
       if (prefsTimerRef.current) window.clearTimeout(prefsTimerRef.current);
-      prefsTimerRef.current = window.setTimeout(() => {
-        api
+      const save = () => {
+        pendingPrefsRef.current = null;
+        return api
           .saveProjectPreferences({
             caption_config: nextCfg,
             thumb_size: nextThumbSize,
@@ -180,7 +185,9 @@ export default function App() {
             export_mask_suffix: nextMaskSuffix,
           })
           .catch(() => {});
-      }, 300);
+      };
+      pendingPrefsRef.current = save;
+      prefsTimerRef.current = window.setTimeout(save, 300);
     },
     [workspaceDir],
   );
@@ -331,8 +338,21 @@ export default function App() {
     showStatus(`Loaded "${data.project_name}" (${data.images.length} images) → ${data.output_dir}`);
   };
 
+  // Background work reports back by image name, so finish it before another project's images load
+  const readyToLeaveProject = async (): Promise<boolean> => {
+    if (captioning || exporting || inpainting || maskBusy) {
+      showError('Wait for the current job to finish (or cancel it) before switching projects.');
+      return false;
+    }
+    if (prefsTimerRef.current) window.clearTimeout(prefsTimerRef.current);
+    await pendingPrefsRef.current?.();
+    await awaitPendingMaskSaves();
+    await allStateSavesRef.current;
+    return true;
+  };
+
   const openProjectFolder = async (wsDir: string, outDir?: string, name?: string) => {
-    if (!wsDir.trim()) return;
+    if (!wsDir.trim() || !(await readyToLeaveProject())) return;
     setOpening(true);
     setErrorMsg(null);
     try {
@@ -351,6 +371,7 @@ export default function App() {
   };
 
   const handleOpenProjectFile = async (projFile: string) => {
+    if (!(await readyToLeaveProject())) return;
     setOpening(true);
     setErrorMsg(null);
     try {
@@ -405,7 +426,8 @@ export default function App() {
     }
   };
 
-  const handleCloseProject = () => {
+  const handleCloseProject = async () => {
+    if (!(await readyToLeaveProject())) return;
     setProjectName(null);
     setWorkspaceDir(null);
     setOutputDir(null);
@@ -456,7 +478,10 @@ export default function App() {
           await preFlush;
         }
         try {
-          await api.saveState(name, nextState);
+          // A caption generated since this save was queued must not be overwritten with the old one
+          const caption =
+            imagesRef.current.find((i) => i.name === name)?.state.caption ?? nextState.caption;
+          await api.saveState(name, { ...nextState, caption });
           if (refreshThumb) {
             setCacheKeys((k) => ({ ...k, [name]: (k[name] ?? 0) + 1 }));
           }
@@ -484,6 +509,7 @@ export default function App() {
         }
       });
       stateSavePromiseRef.current = schedule;
+      allStateSavesRef.current = Promise.all([allStateSavesRef.current, schedule]);
     },
     [],
   );
@@ -511,9 +537,13 @@ export default function App() {
       const orientationChanged = discreteOrientChanged || straightenChanged;
 
       if (pushUndo) {
+        // Record only what this edit changed, so Undo leaves captions, inpaints, etc. alone
+        const inverse = Object.fromEntries(
+          (Object.keys(patch) as (keyof ImageEditState)[]).map((k) => [k, prev[k]]),
+        ) as Partial<ImageEditState>;
         setUndoStack((u) => ({
           ...u,
-          [name]: [...(u[name] ?? []).slice(-29), prev],
+          [name]: [...(u[name] ?? []).slice(-29), inverse],
         }));
       }
 
@@ -536,12 +566,10 @@ export default function App() {
     const name = selectedImage.name;
     const history = undoStack[name] ?? [];
     if (history.length === 0) return;
-    const prevSnapshot = history[history.length - 1];
-    // Preserve live mask pointers so transform Undo never drops a painted mask
     const restored: ImageEditState = {
-      ...prevSnapshot,
-      mask_file: selectedImage.state.mask_file ?? null,
-      exported_mask_file: selectedImage.state.exported_mask_file ?? null,
+      ...selectedImage.state,
+      ...history[history.length - 1],
+      exported: false,
     };
     const orientChanged =
       restored.rotate90 !== selectedImage.state.rotate90 ||
@@ -564,14 +592,20 @@ export default function App() {
   const handleResetEdits = () => {
     if (!selectedImage) return;
     setAspectRatio(null);
-    updateSelectedState({
-      ...DEFAULT_EDIT_STATE,
-      caption: selectedImage.state.caption,
-      inpainted_file: selectedImage.state.inpainted_file,
-      mask_file: selectedImage.state.mask_file ?? null,
-      mask_feather: selectedImage.state.mask_feather ?? 0,
-      exported_mask_file: selectedImage.state.exported_mask_file ?? null,
-    });
+    // Reset image edits only: not the caption, export name, exclusion, or server-managed files
+    const {
+      caption,
+      export_stem,
+      excluded,
+      inpainted_file,
+      mask_file,
+      mask_feather,
+      exported,
+      exported_file,
+      exported_mask_file,
+      ...editDefaults
+    } = DEFAULT_EDIT_STATE;
+    updateSelectedState(editDefaults);
     showStatus(`Reset transform edits for ${selectedImage.name}`);
   };
 
@@ -834,10 +868,14 @@ export default function App() {
                 ? ` (${msg.masks_exported} masks)`
                 : '';
             const errCount = Array.isArray(msg.errors) ? msg.errors.length : 0;
-            const errNote = errCount > 0 ? ` (${errCount} errors)` : '';
+            const errNote = errCount > 0 ? ` (${errCount} errors, first: ${msg.errors[0]})` : '';
+            const leftNote =
+              msg.excluded_exports_left > 0
+                ? `. Note: ${msg.excluded_exports_left} excluded image(s) still have earlier files in the export folder`
+                : '';
             const prefix = msg.cancelled ? 'Cancelled — exported' : 'Batch exported';
             showStatus(
-              `${prefix} ${msg.exported_count} ${unitLabel}${maskNote}${skipNote} → ${msg.output_dir}${errNote}`,
+              `${prefix} ${msg.exported_count} ${unitLabel}${maskNote}${skipNote} → ${msg.output_dir}${errNote}${leftNote}`,
             );
             finish();
           } else if (msg.type === 'error') {
@@ -876,7 +914,18 @@ export default function App() {
         inpaintPrompt,
       );
       setImages((list) =>
-        list.map((item) => (item.name === selectedImage.name ? { ...item, state: res.state } : item)),
+        list.map((item) =>
+          item.name === selectedImage.name
+            ? {
+                ...item,
+                state: {
+                  ...item.state,
+                  inpainted_file: res.state.inpainted_file,
+                  exported: false,
+                },
+              }
+            : item,
+        ),
       );
       setCacheKeys((k) => ({ ...k, [selectedImage.name]: (k[selectedImage.name] ?? 0) + 1 }));
       setStrokes([]);
@@ -895,7 +944,18 @@ export default function App() {
     try {
       const res = await api.clearInpaint(selectedImage.name);
       setImages((list) =>
-        list.map((item) => (item.name === selectedImage.name ? { ...item, state: res.state } : item)),
+        list.map((item) =>
+          item.name === selectedImage.name
+            ? {
+                ...item,
+                state: {
+                  ...item.state,
+                  inpainted_file: res.state.inpainted_file,
+                  exported: false,
+                },
+              }
+            : item,
+        ),
       );
       setCacheKeys((k) => ({ ...k, [selectedImage.name]: (k[selectedImage.name] ?? 0) + 1 }));
       showStatus(`Reverted ${selectedImage.name} to original`);
