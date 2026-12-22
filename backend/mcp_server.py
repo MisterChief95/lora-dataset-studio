@@ -1,16 +1,26 @@
 from __future__ import annotations
 
 import base64
+import functools
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated, Any, Literal, Protocol, TypedDict
+from typing import Annotated, Any, Literal, Protocol, Required, TypedDict
 from urllib.parse import quote
 
 import httpx
 from mcp.server.mcpserver import MCPServer
-from mcp.types import ImageContent, TextContent
-from pydantic import Field
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ImageContent, TextContent, ToolAnnotations
+from pydantic import ConfigDict, Field
+
+Unit = Annotated[float, Field(ge=0.0, le=1.0)]
+Signed = Annotated[float, Field(ge=-1.0, le=1.0)]
+Names = Annotated[list[str], Field(min_length=1)]
+TargetMP = Annotated[float, Field(gt=0.0, le=25.0)]
+RoundTo = Literal[8, 16, 32, 64]
+_FORBID = ConfigDict(extra="forbid")
 
 
 class CropInput(TypedDict):
@@ -20,28 +30,82 @@ class CropInput(TypedDict):
     height: float
 
 
+class ColorAdjustInput(TypedDict, total=False):
+    __pydantic_config__ = _FORBID  # type: ignore[misc]
+    exposure: Annotated[float, Field(ge=-2.0, le=2.0)]
+    contrast: Signed
+    gamma: Annotated[float, Field(ge=0.2, le=3.0)]
+    saturation: Signed
+    temperature: Signed
+    tint: Signed
+    highlights: Signed
+    midtones: Signed
+    shadows: Signed
+    apply_to: Literal["all", "foreground"]
+
+
+class ChromaKeyInput(TypedDict, total=False):
+    __pydantic_config__ = _FORBID  # type: ignore[misc]
+    enabled: bool
+    key_color: str
+    similarity: Unit
+    smoothness: Unit
+    despill: Unit
+    bg_enabled: bool
+    bg_mode: Literal["transparent", "color", "image"]
+    bg_color: str
+    bg_image: str | None
+    bg_blur: Annotated[float, Field(ge=0.0, le=50.0)]
+    bg_fit: Literal["cover", "contain", "stretch"]
+    bg_scale: Annotated[float, Field(ge=0.1, le=5.0)]
+    bg_offset_x: Signed
+    bg_offset_y: Signed
+    bg_rotate: Annotated[float, Field(ge=-180.0, le=180.0)]
+    bg_color_adjust: ColorAdjustInput
+
+
+class ShapeInput(TypedDict, total=False):
+    __pydantic_config__ = _FORBID  # type: ignore[misc]
+    type: Required[Literal["rect", "ellipse", "polygon", "stroke"]]
+    x: float
+    y: float
+    width: float
+    height: float
+    cx: float
+    cy: float
+    rx: float
+    ry: float
+    points: list[list[float]]
+    weight: Unit
+    value: Annotated[float, Field(ge=0.0, le=255.0)]
+    feather: Annotated[float, Field(ge=0.0)]
+
+
+class CaptionConfigInput(TypedDict, total=False):
+    __pydantic_config__ = _FORBID  # type: ignore[misc]
+    mode: Literal["booru", "natural", "combined"]
+    booru_model: str
+    natural_model: str
+    florence_task: str
+    threshold: Annotated[float, Field(ge=0.05, le=0.95)]
+    replace_underscores: bool
+    prefix: str
+    suffix: str
+    use_edited: bool
+
+
 class StudioBackend(Protocol):
     def list_projects(self) -> dict[str, Any]: ...
     def open_workspace(self, workspace_dir: str, output_dir: str | None = None) -> dict[str, Any]: ...
-    def get_workspace(
-        self,
-        *,
-        include_excluded: bool = False,
-        subfolder: str | None = None,
-        has_tag: str | None = None,
-        missing_caption: bool = False,
-        has_mask: bool | None = None,
-        offset: int = 0,
-        limit: int = 100,
-    ) -> dict[str, Any]: ...
-    def get_tag_summary(
-        self,
-        *,
-        include_excluded: bool = False,
-        min_count: int = 1,
-        limit: int = 200,
-        include_images: bool = True,
-    ) -> dict[str, Any]: ...
+    def get_workspace(self, **filters: Any) -> dict[str, Any]: ...
+    def get_tag_summary(self, **filters: Any) -> dict[str, Any]: ...
+    def rescan_workspace(self) -> dict[str, Any]: ...
+    def get_dataset_overview(self) -> dict[str, Any]: ...
+    def set_captions(self, payload: dict[str, Any]) -> dict[str, Any]: ...
+    def auto_caption(self, payload: dict[str, Any]) -> dict[str, Any]: ...
+    def set_excluded(self, payload: dict[str, Any]) -> dict[str, Any]: ...
+    def bulk_transform(self, payload: dict[str, Any]) -> dict[str, Any]: ...
+    def undo_bulk_edit(self) -> dict[str, Any]: ...
     def get_image_info_and_preview(
         self,
         name: str,
@@ -72,6 +136,7 @@ class StudioBackend(Protocol):
         reset_color: bool = False,
         reset_chroma_key: bool = False,
         reset_bg_color: bool = False,
+        dry_run: bool = False,
     ) -> dict[str, Any]: ...
     def patch_transform(
         self,
@@ -84,13 +149,16 @@ class StudioBackend(Protocol):
         flip_h: bool | None = None,
         flip_v: bool | None = None,
         reset_transform: bool = False,
+        target_mp: float | None = None,
+        round_to: int | None = None,
+        clear_target_mp: bool = False,
     ) -> dict[str, Any]: ...
     def export_images(
         self,
         *,
         names: list[str] | None = None,
-        auto_rename: bool = False,
-        rename_prefix: str = "",
+        auto_rename: bool | None = None,
+        rename_prefix: str | None = None,
         mode: Literal["all", "images", "tags", "masks"] = "all",
         mask_suffix: str | None = None,
     ) -> dict[str, Any]: ...
@@ -118,12 +186,15 @@ class StudioBackend(Protocol):
         replace_tags: dict[str, str] | None = None,
         excluded: bool | None = None,
     ) -> dict[str, Any]: ...
-    def merge_tags(self, mapping: dict[str, str], names: list[str] | None = None) -> dict[str, Any]: ...
+    def merge_tags(
+        self, mapping: dict[str, str], names: list[str] | None = None, dry_run: bool = False
+    ) -> dict[str, Any]: ...
     def bulk_edit_tags(
         self,
         action: Literal["add_prefix", "add_suffix", "remove_tags", "strip_banned"],
         tags: list[str] | None = None,
         names: list[str] | None = None,
+        dry_run: bool = False,
     ) -> dict[str, Any]: ...
 
 
@@ -134,7 +205,7 @@ def _encode_rel_path(name: str) -> str:
 class HttpStudioBackend:
     """Thin HTTP adapter used when running as a standalone stdio MCP server."""
 
-    def __init__(self, base_url: str | None = None, timeout: float = 60.0) -> None:
+    def __init__(self, base_url: str | None = None, timeout: float = 600.0) -> None:
         self.base_url = (base_url or os.environ.get("LORA_STUDIO_URL") or "http://127.0.0.1:8000").rstrip("/")
         self.timeout = timeout
 
@@ -146,6 +217,10 @@ class HttpStudioBackend:
             raise RuntimeError(
                 f"Could not reach LoRA Dataset Studio at {self.base_url}. "
                 "Start the app first with run.bat (or start.bat), or set LORA_STUDIO_URL."
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise RuntimeError(
+                "The app is still working on this request. Check the result before trying again."
             ) from exc
         if res.is_error:
             detail = res.text
@@ -173,49 +248,34 @@ class HttpStudioBackend:
             "image_count": len(data.get("images", [])),
         }
 
-    def get_workspace(
-        self,
-        *,
-        include_excluded: bool = False,
-        subfolder: str | None = None,
-        has_tag: str | None = None,
-        missing_caption: bool = False,
-        has_mask: bool | None = None,
-        offset: int = 0,
-        limit: int = 100,
-    ) -> dict[str, Any]:
-        params: dict[str, Any] = {
-            "include_excluded": include_excluded,
-            "missing_caption": missing_caption,
-            "offset": offset,
-            "limit": limit,
-        }
-        if subfolder is not None:
-            params["subfolder"] = subfolder
-        if has_tag is not None:
-            params["has_tag"] = has_tag
-        if has_mask is not None:
-            params["has_mask"] = has_mask
+    def get_workspace(self, **filters: Any) -> dict[str, Any]:
+        params = {k: v for k, v in filters.items() if v is not None}
         return self._request("GET", "/api/workspace", params=params).json()
 
-    def get_tag_summary(
-        self,
-        *,
-        include_excluded: bool = False,
-        min_count: int = 1,
-        limit: int = 200,
-        include_images: bool = True,
-    ) -> dict[str, Any]:
-        return self._request(
-            "GET",
-            "/api/tags/summary",
-            params={
-                "include_excluded": include_excluded,
-                "min_count": min_count,
-                "limit": limit,
-                "include_images": include_images,
-            },
-        ).json()
+    def get_tag_summary(self, **filters: Any) -> dict[str, Any]:
+        params = {k: v for k, v in filters.items() if v is not None}
+        return self._request("GET", "/api/tags/summary", params=params).json()
+
+    def rescan_workspace(self) -> dict[str, Any]:
+        return self._request("POST", "/api/workspace/rescan").json()
+
+    def get_dataset_overview(self) -> dict[str, Any]:
+        return self._request("GET", "/api/dataset/overview").json()
+
+    def set_captions(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/api/captions/set", json=payload).json()
+
+    def auto_caption(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/api/caption-batch", json=payload).json()
+
+    def set_excluded(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/api/images/exclude", json=payload).json()
+
+    def bulk_transform(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", "/api/transforms/bulk", json=payload).json()
+
+    def undo_bulk_edit(self) -> dict[str, Any]:
+        return self._request("POST", "/api/bulk/undo").json()
 
     def get_image_info_and_preview(
         self,
@@ -284,9 +344,11 @@ class HttpStudioBackend:
         reset_color: bool = False,
         reset_chroma_key: bool = False,
         reset_bg_color: bool = False,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "names": names,
+            "dry_run": dry_run,
             "color_adjust": color_adjust,
             "chroma_key": chroma_key,
             "bg_color_adjust": bg_color_adjust,
@@ -307,8 +369,14 @@ class HttpStudioBackend:
         flip_h: bool | None = None,
         flip_v: bool | None = None,
         reset_transform: bool = False,
+        target_mp: float | None = None,
+        round_to: int | None = None,
+        clear_target_mp: bool = False,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
+            "target_mp": target_mp,
+            "round_to": round_to,
+            "clear_target_mp": clear_target_mp,
             "crop": crop,
             "clear_crop": clear_crop,
             "rotate90": rotate90,
@@ -323,8 +391,8 @@ class HttpStudioBackend:
         self,
         *,
         names: list[str] | None = None,
-        auto_rename: bool = False,
-        rename_prefix: str = "",
+        auto_rename: bool | None = None,
+        rename_prefix: str | None = None,
         mode: Literal["all", "images", "tags", "masks"] = "all",
         mask_suffix: str | None = None,
     ) -> dict[str, Any]:
@@ -408,8 +476,10 @@ class HttpStudioBackend:
         }
         return self._request("PATCH", f"/api/caption/{_encode_rel_path(name)}", json=payload).json()
 
-    def merge_tags(self, mapping: dict[str, str], names: list[str] | None = None) -> dict[str, Any]:
-        payload: dict[str, Any] = {"mapping": mapping}
+    def merge_tags(
+        self, mapping: dict[str, str], names: list[str] | None = None, dry_run: bool = False
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"mapping": mapping, "dry_run": dry_run}
         if names is not None:
             payload["names"] = names
         return self._request("POST", "/api/captions/merge-tags", json=payload).json()
@@ -419,15 +489,50 @@ class HttpStudioBackend:
         action: Literal["add_prefix", "add_suffix", "remove_tags", "strip_banned"],
         tags: list[str] | None = None,
         names: list[str] | None = None,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"action": action, "tags": tags or []}
+        payload: dict[str, Any] = {"action": action, "tags": tags or [], "dry_run": dry_run}
         if names is not None:
             payload["names"] = names
         return self._request("POST", "/api/captions/bulk-edit", json=payload).json()
 
 
+class _StrictServer(MCPServer):
+    """Reject unknown arguments: a misspelled `names` would otherwise apply an edit to the whole dataset."""
+
+    async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
+        tool = self._tool_manager.get_tool(name)
+        if tool is not None:
+            allowed = tool.parameters.get("properties", {})
+            unknown = sorted(set(arguments or {}) - set(allowed))
+            if unknown:
+                raise ToolError(f"Unknown argument(s): {', '.join(unknown)}. Allowed: {', '.join(allowed)}.")
+        return await super().call_tool(name, arguments, context)
+
+
+def _report_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """The SDK hides any other exception's message, leaving the agent nothing to act on."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:
+            detail = getattr(exc, "detail", None)  # FastAPI HTTPException, when mounted in the app
+            if detail is None and not isinstance(exc, (RuntimeError, ValueError, OSError)):
+                raise
+            raise ToolError(str(detail or exc)) from exc
+
+    return wrapper
+
+
+def _brief(result: dict[str, Any]) -> dict[str, Any]:
+    """Bulk caption results: counts and a before/after sample, not every caption."""
+    return {k: v for k, v in result.items() if k != "captions"}
+
+
 def build_mcp_server(backend: StudioBackend) -> MCPServer:
-    mcp = MCPServer(
+    mcp = _StrictServer(
         name="lora-dataset-studio",
         title="LoRA Dataset Studio",
         instructions=(
@@ -436,57 +541,95 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
             "images non-destructively, author grayscale masked-training loss masks (via shapes, files, or chroma-key), "
             "adjust relighting/color grading, chroma-keying, and background replacement "
             "(solid color, transparent, or reusable background images), and export processed images/masks to output/export/ "
-            "without modifying source files."
+            "without modifying source files. Start with get_dataset_overview. Preview bulk caption and effect "
+            "edits with dry_run=True; undo_last_bulk_edit reverts the last bulk edit."
         ),
     )
 
-    @mcp.tool()
+    def tool(*, read_only: bool = False, destructive: bool = False) -> Callable[[Callable], Callable]:
+        hints = ToolAnnotations(readOnlyHint=read_only, destructiveHint=destructive)
+        return lambda fn: mcp.tool(annotations=hints)(_report_errors(fn))
+
+    @tool(read_only=True)
     def list_projects() -> dict[str, Any]:
         """List recent LoRA Dataset Studio projects and their workspace paths."""
         return backend.list_projects()
 
-    @mcp.tool()
+    @tool()
     def open_workspace(workspace_dir: str, output_dir: str | None = None) -> dict[str, Any]:
         """Open a dataset folder in LoRA Dataset Studio so its images and tags can be inspected and edited."""
         return backend.open_workspace(workspace_dir, output_dir=output_dir)
 
-    @mcp.tool()
+    @tool(read_only=True)
     def list_images(
         include_excluded: bool = False,
         subfolder: str | None = None,
         has_tag: str | None = None,
+        lacks_tag: str | None = None,
+        caption_contains: str | None = None,
+        names: list[str] | None = None,
         missing_caption: bool = False,
         has_mask: bool | None = None,
-        offset: int = 0,
-        limit: int = 100,
+        compact: bool = False,
+        offset: Annotated[int, Field(ge=0)] = 0,
+        limit: Annotated[int, Field(ge=1, le=2000)] = 100,
     ) -> dict[str, Any]:
-        """List images in the currently open workspace with their captions, dimensions, subfolder, mask status, and edit flags."""
+        """List images with captions, source and export dimensions, subfolder, mask status, and edit flags.
+
+        Filter by subfolder, exact tag (has_tag / lacks_tag), caption substring, names, missing caption or mask.
+        compact=True returns only name, caption and excluded, for large datasets.
+        """
         return backend.get_workspace(
             include_excluded=include_excluded,
             subfolder=subfolder,
             has_tag=has_tag,
+            lacks_tag=lacks_tag,
+            caption_contains=caption_contains,
+            names=names,
             missing_caption=missing_caption,
             has_mask=has_mask,
+            compact=compact,
             offset=offset,
             limit=limit,
         )
 
-    @mcp.tool()
+    @tool(read_only=True)
     def get_tag_summary(
-        min_count: int = 1,
-        limit: int = 200,
-        include_images: bool = True,
+        min_count: Annotated[int, Field(ge=1)] = 1,
+        limit: Annotated[int, Field(ge=1, le=5000)] = 200,
+        include_images: bool | None = None,
         include_excluded: bool = False,
+        tags: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Summarize tag frequencies across the workspace to spot duplicates, typos, rare tags, or tags to merge."""
+        """Summarize tag frequencies across the workspace to spot duplicates, typos, rare tags, or tags to merge.
+
+        Image names per tag are omitted unless you pass specific `tags` or include_images=True.
+        """
         return backend.get_tag_summary(
             include_excluded=include_excluded,
             min_count=min_count,
             limit=limit,
-            include_images=include_images,
+            include_images=bool(tags) if include_images is None else include_images,
+            tags=tags,
         )
 
-    @mcp.tool()
+    @tool(read_only=True)
+    def get_dataset_overview() -> dict[str, Any]:
+        """What is open and how healthy it is: paths, export preferences, counts, output resolutions and aspects."""
+        return backend.get_dataset_overview()
+
+    @tool()
+    def rescan_workspace() -> dict[str, Any]:
+        """Pick up images added to or removed from the source folder."""
+        data = backend.rescan_workspace()
+        return {
+            "image_count": len(data["images"]),
+            "added": data["added"],
+            "removed": data["removed"],
+            "orphan_count": data["orphan_count"],
+        }
+
+    @tool(read_only=True)
     def inspect_image(
         name: str,
         max_size: int = 1024,
@@ -546,7 +689,7 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
             ),
         ]
 
-    @mcp.tool()
+    @tool(read_only=True)
     def inspect_images(
         names: list[str],
         max_size: int = 512,
@@ -564,12 +707,16 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
         clamped = max(128, min(1024, max_size))
         blocks: list[TextContent | ImageContent] = []
         for img_name in names:
-            meta, jpeg_bytes = backend.get_image_info_and_preview(
-                img_name,
-                max_size=clamped,
-                apply_effects=apply_effects,
-                show_mask=show_mask,
-            )
+            try:
+                meta, jpeg_bytes = backend.get_image_info_and_preview(
+                    img_name,
+                    max_size=clamped,
+                    apply_effects=apply_effects,
+                    show_mask=show_mask,
+                )
+            except Exception as exc:  # one bad name must not lose the other previews
+                blocks.append(TextContent(type="text", text=f"{img_name}: {getattr(exc, 'detail', None) or exc}"))
+                continue
             blocks.append(TextContent(type="text", text=json.dumps(meta, indent=2)))
             blocks.append(
                 ImageContent(
@@ -580,22 +727,22 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
             )
         return blocks
 
-    @mcp.tool()
+    @tool(read_only=True)
     def list_backgrounds() -> dict[str, Any]:
         """List reusable replacement background images stored in the project's .bg_cache/ folder."""
         return backend.list_backgrounds()
 
-    @mcp.tool()
+    @tool()
     def add_background_from_file(file_path: str) -> dict[str, Any]:
         """Import a local image file into the project's .bg_cache/ library and return its bg_image path."""
         return backend.add_background_from_file(file_path)
 
-    @mcp.tool()
+    @tool()
     def update_visual_effects(
         name: str,
-        color_adjust: dict[str, Any] | None = None,
-        chroma_key: dict[str, Any] | None = None,
-        bg_color_adjust: dict[str, Any] | None = None,
+        color_adjust: ColorAdjustInput | None = None,
+        chroma_key: ChromaKeyInput | None = None,
+        bg_color_adjust: ColorAdjustInput | None = None,
         reset_color: bool = False,
         reset_chroma_key: bool = False,
         reset_bg_color: bool = False,
@@ -622,15 +769,16 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
             reset_bg_color=reset_bg_color,
         )
 
-    @mcp.tool()
+    @tool(destructive=True)
     def bulk_update_visual_effects(
         names: list[str] | None = None,
-        color_adjust: dict[str, Any] | None = None,
-        chroma_key: dict[str, Any] | None = None,
-        bg_color_adjust: dict[str, Any] | None = None,
+        color_adjust: ColorAdjustInput | None = None,
+        chroma_key: ChromaKeyInput | None = None,
+        bg_color_adjust: ColorAdjustInput | None = None,
         reset_color: bool = False,
         reset_chroma_key: bool = False,
         reset_bg_color: bool = False,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
         """Apply relighting/color grading, chroma-key, or background replacement settings across active images (or specific names).
 
@@ -644,9 +792,10 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
             reset_color=reset_color,
             reset_chroma_key=reset_chroma_key,
             reset_bg_color=reset_bg_color,
+            dry_run=dry_run,
         )
 
-    @mcp.tool()
+    @tool()
     def update_image_transform(
         name: str,
         crop: CropInput | None = None,
@@ -656,8 +805,11 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
         flip_h: bool | None = None,
         flip_v: bool | None = None,
         reset_transform: bool = False,
+        target_mp: TargetMP | None = None,
+        round_to: RoundTo | None = None,
+        clear_target_mp: bool = False,
     ) -> dict[str, Any]:
-        """Non-destructively crop, rotate, straighten, or flip one image.
+        """Non-destructively crop, rotate, straighten, flip, or set the export size of one image.
 
         Preserves caption, visual effects (color_adjust/chroma_key), and inpaint state.
         Processing order is rotate90 -> flip_h/flip_v -> straighten -> crop.
@@ -668,6 +820,8 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
         - straighten: fine clockwise rotation in degrees (-45..45).
         - flip_h / flip_v: horizontal / vertical mirror toggles.
         - reset_transform: reset crop, rotate90, straighten, flip_h, and flip_v before applying any other args.
+        - target_mp / round_to: export size in megapixels, snapped to a multiple of round_to.
+        - clear_target_mp: export at the cropped size instead.
         """
         return backend.patch_transform(
             name,
@@ -678,12 +832,55 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
             flip_h=flip_h,
             flip_v=flip_v,
             reset_transform=reset_transform,
+            target_mp=target_mp,
+            round_to=round_to,
+            clear_target_mp=clear_target_mp,
         )
 
-    @mcp.tool()
+    @tool(destructive=True)
+    def bulk_update_transform(
+        names: list[str] | None = None,
+        rotate_delta: Literal[0, 90, 180, 270] | None = None,
+        set_rotate90: Literal[0, 90, 180, 270] | None = None,
+        flip_h: bool | None = None,
+        flip_v: bool | None = None,
+        straighten: Annotated[float | None, Field(ge=-45.0, le=45.0)] = None,
+        crop: CropInput | None = None,
+        clear_crop: bool = False,
+        auto_trim_border: bool = False,
+        auto_trim_tolerance: Annotated[int, Field(ge=0, le=100)] = 12,
+        target_mp: TargetMP | None = None,
+        round_to: RoundTo | None = None,
+        clear_target_mp: bool = False,
+        reset_transforms: bool = False,
+    ) -> dict[str, Any]:
+        """Apply one transform to all active images, or to `names`: rotate, flip, crop, trim solid borders, resize.
+
+        Only the arguments you pass change anything. Reverted by undo_last_bulk_edit.
+        """
+        payload = {
+            "names": names,
+            "rotate_delta": rotate_delta,
+            "set_rotate90": set_rotate90,
+            "flip_h": flip_h,
+            "flip_v": flip_v,
+            "straighten": straighten,
+            "copy_crop": dict(crop) if crop is not None else None,
+            "clear_crop": clear_crop,
+            "auto_trim_border": auto_trim_border,
+            "auto_trim_tolerance": auto_trim_tolerance,
+            "apply_target_mp": target_mp is not None or clear_target_mp,
+            "target_mp": None if clear_target_mp else target_mp,
+            "round_to": round_to,
+            "reset_transforms": reset_transforms,
+        }
+        result = backend.bulk_transform(payload)
+        return {"updated_count": result["updated_count"], "updated_images": list(result["states"])}
+
+    @tool(destructive=True)
     def update_training_mask(
         name: str,
-        shapes: list[dict[str, Any]] | None = None,
+        shapes: list[ShapeInput] | None = None,
         base: Literal["white", "black", "existing"] = "white",
         file_path: str | None = None,
         mask_png_base64: str | None = None,
@@ -709,9 +906,19 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
         - from_chroma_key: generate the training mask from the image's current chroma-key alpha matte.
         - clear: delete the training mask for this image.
         """
+        sources = {
+            "shapes": shapes is not None,
+            "file_path": file_path is not None,
+            "mask_png_base64": mask_png_base64 is not None,
+            "from_chroma_key": from_chroma_key,
+            "clear": clear,
+        }
+        chosen = [label for label, given in sources.items() if given]
+        if len(chosen) > 1:
+            raise ValueError(f"Use only one of: {', '.join(chosen)}.")
         return backend.update_training_mask(
             name,
-            shapes=shapes,
+            shapes=[dict(shape) for shape in shapes] if shapes is not None else None,
             base=base,
             file_path=file_path,
             mask_png_base64=mask_png_base64,
@@ -721,15 +928,20 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
             clear=clear,
         )
 
-    @mcp.tool()
+    @tool(destructive=True)
     def export_images(
         names: list[str] | None = None,
-        auto_rename: bool = False,
-        rename_prefix: str = "",
+        auto_rename: bool | None = None,
+        rename_prefix: str | None = None,
         mode: Literal["all", "images", "tags", "masks"] = "all",
         mask_suffix: str | None = None,
     ) -> dict[str, Any]:
-        """Export active images, sidecar .txt captions, and/or training masks into output/export/ (mode: 'all', 'images', 'tags', or 'masks')."""
+        """Export images, sidecar .txt captions and/or training masks into output/export/.
+
+        A full export (names omitted, mode 'all' or 'images') also DELETES earlier exports of excluded images, and
+        uses the project's auto-rename settings unless you pass them. auto_rename numbers by position, so with a
+        subset of names it can overwrite other images' exports.
+        """
         return backend.export_images(
             names=names,
             auto_rename=auto_rename,
@@ -738,7 +950,7 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
             mask_suffix=mask_suffix,
         )
 
-    @mcp.tool()
+    @tool()
     def update_image_caption(
         name: str,
         caption: str | None = None,
@@ -759,19 +971,54 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
             excluded=excluded,
         )
 
-    @mcp.tool()
-    def merge_tags(mapping: dict[str, str], names: list[str] | None = None) -> dict[str, Any]:
-        """Tag-aware rename/merge/remove across active images (or specific names). Map to '' to remove a tag; prevents duplicates."""
-        return backend.merge_tags(mapping, names=names)
+    @tool(destructive=True)
+    def set_captions(captions: dict[str, str], dry_run: bool = False) -> dict[str, Any]:
+        """Replace the captions of many images at once: {image name: caption}."""
+        return _brief(backend.set_captions({"captions": captions, "dry_run": dry_run}))
 
-    @mcp.tool()
+    @tool(destructive=True)
+    def auto_caption(
+        names: Annotated[list[str], Field(min_length=1, max_length=16)],
+        write_mode: Literal["replace", "append_tags", "append_line"] = "replace",
+        overwrite: bool = False,
+        config: CaptionConfigInput | None = None,
+    ) -> dict[str, Any]:
+        """Caption up to 16 images with the local models, using the project's captioning settings plus `config`.
+
+        With write_mode 'replace', images that already have a caption are skipped unless overwrite=True.
+        The first call may take minutes while a model downloads and loads.
+        """
+        payload = {**(config or {}), "names": names, "write_mode": write_mode, "overwrite": overwrite}
+        return backend.auto_caption({**payload, "use_project_config": True})
+
+    @tool(destructive=True)
+    def set_excluded(names: Names, excluded: bool) -> dict[str, Any]:
+        """Exclude images from the dataset (and exports), or restore them. Source files are untouched."""
+        return backend.set_excluded({"names": names, "excluded": excluded})
+
+    @tool(destructive=True)
+    def merge_tags(mapping: dict[str, str], names: list[str] | None = None, dry_run: bool = False) -> dict[str, Any]:
+        """Tag-aware rename/merge/remove across active images (or specific names). Map to '' to remove a tag."""
+        return _brief(backend.merge_tags(mapping, names=names, dry_run=dry_run))
+
+    @tool(destructive=True)
     def bulk_edit_tags(
         action: Literal["add_prefix", "add_suffix", "remove_tags", "strip_banned"],
         tags: list[str] | None = None,
         names: list[str] | None = None,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
         """Bulk-edit captions across active images (or specific names): add_prefix, add_suffix, remove_tags, or strip_banned."""
-        return backend.bulk_edit_tags(action, tags=tags, names=names)
+        return _brief(backend.bulk_edit_tags(action, tags=tags, names=names, dry_run=dry_run))
+
+    @tool(destructive=True)
+    def undo_last_bulk_edit() -> dict[str, Any]:
+        """Revert the last bulk edit (captions, effects, transforms, exclusion, auto-caption).
+
+        One level. Images changed again since that edit are left as they are.
+        """
+        result = backend.undo_bulk_edit()
+        return {k: v for k, v in result.items() if k != "states"}
 
     return mcp
 

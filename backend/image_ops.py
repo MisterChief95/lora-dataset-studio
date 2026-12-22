@@ -205,6 +205,19 @@ def compute_target_dimensions(
     return new_w, new_h
 
 
+def output_size(width: int, height: int, state: ImageEditState) -> tuple[int, int, bool]:
+    """Export dimensions of a `width`x`height` source, and whether they need upscaling. Mirrors apply_edits."""
+    if state.rotate90 in (90, 270):
+        width, height = height, width
+    if state.crop is not None:
+        left, top, right, bottom = _crop_pixel_box(width, height, state.crop)
+        width, height = right - left, bottom - top
+    if state.target_mp is None:
+        return width, height, False
+    new_w, new_h = compute_target_dimensions(width, height, state.target_mp, state.round_to)
+    return new_w, new_h, new_w > width or new_h > height
+
+
 def apply_orientation(img: Image.Image, state: ImageEditState) -> Image.Image:
     out = img
     if state.rotate90 == 90:

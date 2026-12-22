@@ -1622,6 +1622,8 @@ def test_mcp_transform_controls(tmp_path: Path, monkeypatch):
             "straighten": 0.0,
             "flip_h": False,
             "flip_v": False,
+            "target_mp": None,
+            "round_to": 64,
         }
 
 
@@ -2886,3 +2888,117 @@ def test_second_export_is_refused_while_one_runs(tmp_path: Path, monkeypatch):
         assert client.post("/api/export-all").status_code == 409
         assert client.post("/api/export/a.png").status_code == 409
     assert client.post("/api/export-all").status_code == 200
+
+
+def _mcp_call(server, tool: str, arguments: dict):
+    """Call an MCP tool; returns (ok, decoded result or error text)."""
+    import asyncio
+    import json
+
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    try:
+        result = asyncio.run(server.call_tool(tool, arguments))
+    except ToolError as exc:
+        return False, str(exc)
+    content = result.content if hasattr(result, "content") else result[0] if isinstance(result, tuple) else result
+    return True, json.loads(content[0].text)
+
+
+def test_mcp_errors_are_visible_and_typos_cannot_widen_a_bulk_edit(tmp_path: Path, monkeypatch):
+    import main
+    from mcp_server import build_mcp_server
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED, "b.png": BLUE})
+    server = build_mcp_server(main._InProcessStudioBackend())
+    _caption("a.png", caption="1girl, solo")
+    _caption("b.png", caption="1girl")
+
+    ok, err = _mcp_call(server, "merge_tags", {"mapping": {"1girl": "woman"}, "name": ["a.png"]})
+    assert not ok and "Unknown argument" in err
+    ok, err = _mcp_call(server, "merge_tags", {"mapping": {"1girl": "woman"}, "names": ["typo.png"]})
+    assert not ok and "typo.png" in err
+    ok, err = _mcp_call(server, "update_visual_effects", {"name": "a.png", "color_adjust": {"brightness": 0.5}})
+    assert not ok and "brightness" in err
+    ok, err = _mcp_call(server, "update_training_mask", {"name": "a.png", "from_chroma_key": True})
+    assert not ok and "Chroma key is not enabled" in err
+    ok, err = _mcp_call(server, "update_training_mask", {"name": "a.png", "clear": True, "from_chroma_key": True})
+    assert not ok and "only one of" in err
+    assert client.post("/api/captions/bulk-edit", json={"action": "add_suffix", "name": ["a.png"]}).status_code == 422
+    assert [main.session.states[n].caption for n in ("a.png", "b.png")] == ["1girl, solo", "1girl"]
+
+    ok, res = _mcp_call(server, "merge_tags", {"mapping": {"1girl": "woman"}, "names": ["./A.PNG"], "dry_run": True})
+    assert ok and res["updated_count"] == 1 and "captions" not in res
+    assert res["sample"] == [{"name": "a.png", "before": "1girl, solo", "after": "woman, solo"}]
+    assert main.session.states["a.png"].caption == "1girl, solo"
+
+
+def test_mcp_new_tools_and_bulk_undo(tmp_path: Path, monkeypatch):
+    import main
+    from mcp_server import build_mcp_server
+
+    src = _open_dataset(tmp_path, monkeypatch, {"a.png": RED, "b.png": BLUE})
+    server = build_mcp_server(main._InProcessStudioBackend())
+
+    # An image added after opening gets its sidecar caption, not an empty one
+    _make_image(src / "c.png", (200, 100))
+    (src / "c.txt").write_text("from sidecar")
+    ok, res = _mcp_call(server, "rescan_workspace", {})
+    assert ok and res["added"] == ["c.png"] and res["image_count"] == 3
+    assert main.session.states["c.png"].caption == "from sidecar"
+
+    ok, res = _mcp_call(server, "set_captions", {"captions": {"a.png": "cat", "b.png": "dog"}})
+    assert ok and res["updated_count"] == 2
+    ok, res = _mcp_call(server, "list_images", {"lacks_tag": "cat", "compact": True})
+    assert ok and [i["name"] for i in res["images"]] == ["b.png", "c.png"]
+    ok, res = _mcp_call(server, "get_tag_summary", {"tags": ["dog"]})
+    assert ok and [(t["tag"], t["images"]) for t in res["tags"]] == [("dog", ["b.png"])]
+
+    ok, res = _mcp_call(server, "set_excluded", {"names": ["b.png"], "excluded": True})
+    assert ok and res["updated_count"] == 1
+    ok, res = _mcp_call(server, "get_dataset_overview", {})
+    assert ok and res["counts"]["active"] == 2 and res["counts"]["excluded"] == 1
+    assert res["output_aspect_ratios"]
+    ok, res = _mcp_call(server, "undo_last_bulk_edit", {})
+    assert ok and res["restored_count"] == 1 and not main.session.states["b.png"].excluded
+
+    ok, res = _mcp_call(server, "bulk_update_transform", {"set_rotate90": 90, "target_mp": 0.5})
+    assert ok and res["updated_count"] == 3 and main.session.states["a.png"].target_mp == 0.5
+    _caption("a.png", caption="edited since")  # a later single edit of another field does not block undo
+    client.put("/api/state/b.png", json={"rotate90": 180})
+    ok, res = _mcp_call(server, "undo_last_bulk_edit", {})
+    assert ok and (res["restored_count"], res["skipped_count"]) == (2, 1)
+    assert main.session.states["a.png"].rotate90 == 0 and main.session.states["b.png"].rotate90 == 180
+    ok, err = _mcp_call(server, "undo_last_bulk_edit", {})
+    assert not ok and "Nothing to undo" in err
+
+
+def test_mcp_auto_caption_uses_project_settings(tmp_path: Path, monkeypatch):
+    import main
+    from mcp_server import build_mcp_server
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    server = build_mcp_server(main._InProcessStudioBackend())
+    body = {"caption_config": {"mode": "natural", "prefix": "ohwx", "legacy_key": 1}}
+    assert client.put("/api/project/preferences", json=body).status_code == 200
+    seen = []
+
+    def fake(image, cfg):
+        seen.append(cfg)
+        return {"caption": "generated", "booru": "", "natural": ""}
+
+    monkeypatch.setattr(main.caption_service, "generate", fake)
+    ok, res = _mcp_call(server, "auto_caption", {"names": ["a.png"], "config": {"threshold": 0.5}})
+    assert ok and res["captioned_count"] == 1
+    assert (seen[0].mode, seen[0].prefix, seen[0].threshold) == ("natural", "ohwx", 0.5)
+    ok, res = _mcp_call(server, "undo_last_bulk_edit", {})
+    assert ok and main.session.states["a.png"].caption == ""
+
+
+def test_full_export_without_options_follows_project_rename_settings(tmp_path: Path, monkeypatch):
+    src = _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    body = {"export_auto_rename": True, "export_prefix": "set"}
+    assert client.put("/api/project/preferences", json=body).status_code == 200
+    assert client.post("/api/export-all").status_code == 200
+    names = _exported_names(src)
+    assert names and all(n.startswith("set") for n in names), names

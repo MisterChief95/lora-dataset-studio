@@ -2,23 +2,26 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import functools
 import hashlib
 import io
 import ipaddress
 import json
+import math
 import os
+import posixpath
 import re
 import shutil
 import socket
 import threading
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 import anyio
@@ -26,7 +29,7 @@ from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnec
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from starlette.routing import Route
 
 from captioner import CaptionConfig, caption_service, merge_caption
@@ -56,6 +59,7 @@ from image_ops import (
     list_images,
     load_manifest,
     load_oriented_image,
+    output_size,
     map_mask_to_source_space,
     render_mask_shapes,
     render_thumbnail_bytes,
@@ -251,6 +255,8 @@ class WorkspaceSession:
         self._states_by_output: dict[Path, dict[str, ImageEditState]] = {}
         # Counts changes made by anything but the UI, so an open page knows to reload
         self.revision = 0
+        # (project_id, label, {name: {field: (before, after)}}) of the last bulk edit
+        self.undo: tuple[str | None, str, dict[str, dict[str, tuple[Any, Any]]]] | None = None
 
     def open(self, workspace_dir: Path, output_dir: Path, backups: list[Path] | None = None) -> None:
         loaded = load_manifest(output_dir, backups)
@@ -338,9 +344,114 @@ def _canonical_name(endpoint):
 
     @functools.wraps(endpoint)
     def wrapper(name: str, *args, **kwargs):
-        return endpoint(session.rel_key(session.resolve_source(name)), *args, **kwargs)
+        rel = session.rel_key(session.resolve_source(name))
+        _seed_states([rel])
+        return endpoint(rel, *args, **kwargs)
 
     return wrapper
+
+
+def _claimed_exports() -> set[str]:
+    return {os.path.normcase(st.exported_file) for st in session.states.values() if st.exported_file}
+
+
+def _new_state(path: Path, ws: Path, out: Path, claimed_exports: set[str], app_settings: AppSettings) -> ImageEditState:
+    """State for an image seen for the first time: app defaults plus its sidecar caption."""
+    rel_dir = path.relative_to(ws).parent
+    state = ImageEditState(
+        target_mp=app_settings.default_target_mp,
+        round_to=app_settings.default_round_to,
+        upscaler=app_settings.default_upscaler,
+        output_format=_project_export_format(out),
+    )
+    exp_root = export_dir(out)
+    exp_sidecar = (
+        (exp_root / rel_dir / f"{path.stem}.txt") if str(rel_dir) != "." else (exp_root / f"{path.stem}.txt")
+    )
+    out_sidecar = (out / rel_dir / f"{path.stem}.txt") if str(rel_dir) != "." else (out / f"{path.stem}.txt")
+    # An exported caption next to another image's export (a.png's, when a.jpg is new) is not ours
+    exported_stem = os.path.normcase(exp_sidecar.relative_to(out).with_suffix("").as_posix())
+    taken = any(os.path.splitext(claimed)[0] == exported_stem for claimed in claimed_exports)
+    for sidecar in (exp_sidecar, out_sidecar, path.with_suffix(".txt")):
+        if sidecar.is_file() and not (taken and sidecar == exp_sidecar):
+            state.caption = sidecar.read_text(encoding="utf-8", errors="replace").strip()
+            break
+    return state
+
+
+def _seed_states(rels: Iterable[str]) -> None:
+    """Images added since the folder was opened get their sidecar caption and app defaults."""
+    with session.lock:
+        ws, out = session.require()
+        missing = [rel for rel in rels if rel not in session.states]
+        if not missing:
+            return
+        app_settings, claimed, root = load_settings(), _claimed_exports(), ws.resolve()
+        for rel in missing:
+            session.states[rel] = _new_state(root / rel, root, out, claimed, app_settings)
+
+
+def _workspace_images() -> dict[str, Path]:
+    """Every image in the workspace by relative name, each with a state."""
+    ws, out = session.require()
+    root = ws.resolve()
+    images = {p.relative_to(root).as_posix(): p for p in list_images(ws, exclude_dir=out)}
+    _seed_states(images)
+    return images
+
+
+def _resolve_names(names: list[str], images: dict[str, Path]) -> list[str]:
+    """Map caller-supplied names onto workspace names. Unknown names are an error, never silently skipped.
+
+    Pure string matching: nothing here touches the filesystem with caller input.
+    """
+    folded = {os.path.normcase(rel): rel for rel in images}
+    found: list[str] = []
+    unknown: list[str] = []
+    for name in names:
+        clean = posixpath.normpath(name.replace("\\", "/"))
+        rel = clean if clean in images else folded.get(os.path.normcase(clean))
+        if rel is None:
+            unknown.append(name)
+        else:
+            found.append(rel)
+    if unknown:
+        shown = ", ".join(unknown[:10])
+        raise HTTPException(status_code=404, detail=f"Unknown image name(s): {shown}")
+    return found
+
+
+def _targets(names: list[str] | None, images: dict[str, Path]) -> list[str]:
+    """The named images, or every non-excluded one when `names` is None."""
+    if names is not None:
+        return list(dict.fromkeys(_resolve_names(names, images)))
+    return [rel for rel in images if not session.states[rel].excluded]
+
+
+def _remember(label: str, changes: dict[str, dict[str, tuple[Any, Any]]], project_id: str | None = None) -> None:
+    if changes:
+        session.undo = (project_id or session.project_id, label, changes)
+
+
+@contextmanager
+def _undoable(label: str, fields: tuple[str, ...], names: Iterable[str]) -> Iterator[None]:
+    """Record what the block changes in `fields` of the named images, as the undoable bulk edit."""
+
+    def values(name: str) -> dict[str, Any]:
+        state = session.states.get(name, ImageEditState())
+        return {f: copy.deepcopy(getattr(state, f)) for f in fields}
+
+    before = {name: values(name) for name in names}
+    try:
+        yield
+    finally:
+        changes = {}
+        for name, old in before.items():
+            new = values(name)
+            diff = {f: (old[f], new[f]) for f in fields if old[f] != new[f]}
+            if diff:
+                changes[name] = diff
+        _remember(label, changes)
 
 
 class OpenWorkspaceRequest(BaseModel):
@@ -376,11 +487,17 @@ class ProjectPreferencesRequest(BaseModel):
     export_format: Literal["png", "jpg", "webp"] | None = None
 
 
-class BatchExportRequest(BaseModel):
+class _StrictRequest(BaseModel):
+    """For bulk and destructive operations: a misspelled field must not widen them to the whole dataset."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class BatchExportRequest(_StrictRequest):
     project_id: str | None = None  # WebSocket clients, which cannot send headers
     names: list[str] | None = None
-    auto_rename: bool = False
-    rename_prefix: str = ""
+    auto_rename: bool | None = None  # None: the project's setting for a full export, else off
+    rename_prefix: str | None = None
     mode: ExportMode = "all"
     mask_suffix: str | None = None
 
@@ -392,11 +509,22 @@ class PutMaskRequest(BaseModel):
     mask_feather: float | None = Field(None, ge=0.0, le=100.0)
 
 
-class MaskShapesRequest(BaseModel):
+_SHAPE_KEYS = {"type", "x", "y", "width", "height", "cx", "cy", "rx", "ry", "points", "weight", "value", "feather"}
+
+
+class MaskShapesRequest(_StrictRequest):
     shapes: list[dict[str, Any]] = Field(default_factory=list)
     base: Literal["white", "black", "existing"] = "white"
     space: MaskSpace = "post_crop"
     mask_feather: float | None = Field(None, ge=0.0, le=100.0)
+
+    @field_validator("shapes")
+    @classmethod
+    def _known_shape_keys(cls, shapes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        unknown = sorted({key for shape in shapes for key in shape} - _SHAPE_KEYS)
+        if unknown:
+            raise ValueError(f"Unknown shape field(s): {', '.join(unknown)}")
+        return shapes
 
 
 class InpaintRequest(BaseModel):
@@ -415,22 +543,25 @@ class BatchCaptionRequest(CaptionConfig):
     project_id: str | None = None
     names: list[str] | None = None
     overwrite: bool = False
+    use_project_config: bool = False  # fill unsent options from the project's captioning settings
 
 
-class FindReplaceRequest(BaseModel):
+class FindReplaceRequest(_StrictRequest):
     find: str
     replace: str
     case_sensitive: bool = False
     names: list[str] | None = None
+    dry_run: bool = False
 
 
-class BulkTagRequest(BaseModel):
+class BulkTagRequest(_StrictRequest):
     action: Literal["add_prefix", "add_suffix", "remove_tags", "strip_banned"]
     tags: list[str] = Field(default_factory=list)
     names: list[str] | None = None
+    dry_run: bool = False
 
 
-class PatchCaptionRequest(BaseModel):
+class PatchCaptionRequest(_StrictRequest):
     caption: str | None = None
     add_prefix: list[str] = Field(default_factory=list)
     add_suffix: list[str] = Field(default_factory=list)
@@ -439,14 +570,15 @@ class PatchCaptionRequest(BaseModel):
     excluded: bool | None = None
 
 
-class MergeTagsRequest(BaseModel):
+class MergeTagsRequest(_StrictRequest):
     mapping: dict[str, str] = Field(default_factory=dict)
     source_tags: list[str] = Field(default_factory=list)
     target_tag: str = ""
     names: list[str] | None = None
+    dry_run: bool = False
 
 
-class PatchVisualEffectsRequest(BaseModel):
+class PatchVisualEffectsRequest(_StrictRequest):
     color_adjust: dict[str, Any] | None = None
     chroma_key: dict[str, Any] | None = None
     bg_color_adjust: dict[str, Any] | None = None
@@ -457,6 +589,17 @@ class PatchVisualEffectsRequest(BaseModel):
 
 class BulkVisualEffectsRequest(PatchVisualEffectsRequest):
     names: list[str] | None = None
+    dry_run: bool = False
+
+
+class SetCaptionsRequest(_StrictRequest):
+    captions: dict[str, str]
+    dry_run: bool = False
+
+
+class ExcludeRequest(_StrictRequest):
+    names: list[str] = Field(min_length=1)
+    excluded: bool
 
 
 class CropBoxInput(BaseModel):
@@ -476,7 +619,7 @@ class CropBoxInput(BaseModel):
         return self
 
 
-class PatchTransformRequest(BaseModel):
+class PatchTransformRequest(_StrictRequest):
     crop: CropBoxInput | None = None
     clear_crop: bool = False
     rotate90: Literal[0, 90, 180, 270] | None = None
@@ -484,6 +627,9 @@ class PatchTransformRequest(BaseModel):
     flip_h: bool | None = None
     flip_v: bool | None = None
     reset_transform: bool = False
+    target_mp: float | None = Field(None, gt=0.0, le=25.0)
+    round_to: Literal[8, 16, 32, 64] | None = None
+    clear_target_mp: bool = False
 
     @model_validator(mode="after")
     def _check_crop_conflict(self) -> PatchTransformRequest:
@@ -500,7 +646,7 @@ class BorderTrimSpec(BaseModel):
     unit: Literal["px", "pct"] = "px"
 
 
-class BulkTransformRequest(BaseModel):
+class BulkTransformRequest(_StrictRequest):
     names: list[str] | None = None
     rotate_delta: Literal[0, 90, 180, 270] | None = None
     set_rotate90: Literal[0, 90, 180, 270] | None = None
@@ -543,6 +689,7 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "project_id": session.project_id,
         "revision": session.revision,
+        "undo_label": session.undo[1] if session.undo and session.undo[0] == session.project_id else None,
         "cuda_available": cuda,
         "gpu_name": gpu_name,
         "vram_allocated_mb": vram_mb,
@@ -588,7 +735,7 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"Could not read the project's saved edits: {exc}") from exc
     app_settings = load_settings()
 
-    claimed_exports = {os.path.normcase(st.exported_file) for st in session.states.values() if st.exported_file}
+    claimed_exports = _claimed_exports()
     live_keys: set[str] = set()
     unreadable: list[str] = []
     images = []
@@ -603,27 +750,7 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
         rel_dir = path.relative_to(ws).parent
         state = session.states.get(rel)
         if state is None:
-            state = ImageEditState(
-                target_mp=app_settings.default_target_mp,
-                round_to=app_settings.default_round_to,
-                upscaler=app_settings.default_upscaler,
-                output_format=_project_export_format(out),
-            )
-            exp_root = export_dir(out)
-            exp_sidecar = (
-                (exp_root / rel_dir / f"{path.stem}.txt")
-                if str(rel_dir) != "."
-                else (exp_root / f"{path.stem}.txt")
-            )
-            out_sidecar = (out / rel_dir / f"{path.stem}.txt") if str(rel_dir) != "." else (out / f"{path.stem}.txt")
-            # An exported caption next to another image's export (a.png's, when a.jpg is new) is not ours
-            exported_stem = os.path.normcase(exp_sidecar.relative_to(out).with_suffix("").as_posix())
-            taken = any(os.path.splitext(claimed)[0] == exported_stem for claimed in claimed_exports)
-            for sidecar in (exp_sidecar, out_sidecar, path.with_suffix(".txt")):
-                if sidecar.is_file() and not (taken and sidecar == exp_sidecar):
-                    state.caption = sidecar.read_text(encoding="utf-8", errors="replace").strip()
-                    break
-            session.states[rel] = state
+            state = session.states[rel] = _new_state(path, ws, out, claimed_exports, app_settings)
         actual_exported = is_actually_exported(path, out, state, rel_dir=rel_dir)
         if actual_exported and not state.exported_file:
             # a.png must not count as exported just because a.jpg's export has the same name
@@ -741,13 +868,16 @@ def rescan_workspace() -> dict[str, Any]:
     ws, out = session.require()
     # Preserve existing project name if recorded
     record = _project_record(out)
-    return open_workspace(
+    before = set(session.states)
+    data = open_workspace(
         OpenWorkspaceRequest(
             workspace_dir=str(ws),
             output_dir=str(out),
             project_name=record.name if record else None,
         )
     )
+    names = {image["name"] for image in data["images"]}
+    return {**data, "added": sorted(names - before), "removed": sorted(before - names)}
 
 
 @app.get("/api/projects")
@@ -1230,11 +1360,18 @@ def _plan_export(
     mode: ExportMode,
     mask_suffix: str | None,
     names: list[str] | None = None,
-    auto_rename: bool = False,
-    rename_prefix: str = "",
+    auto_rename: bool | None = None,
+    rename_prefix: str | None = None,
 ) -> _ExportJob:
-    paths = [(p, p.relative_to(ws.root).as_posix()) for p in list_images(ws.root, exclude_dir=ws.out_dir)]
-    allowed = set(names) if names is not None else None
+    images = _workspace_images()
+    paths = [(p, rel) for rel, p in images.items()]
+    allowed = set(_resolve_names(names, images)) if names is not None else None
+    # A full export without options repeats what the UI does, or it would rename the user's exports
+    record = _project_record(ws.out_dir) if names is None else None
+    if auto_rename is None:
+        auto_rename = bool(record and record.export_auto_rename)
+    if rename_prefix is None:
+        rename_prefix = (record and record.export_prefix) or ""
     export_format = _project_export_format(ws.out_dir)
     # "Export All" leaves only what it exports, so excluded images don't linger in the training folder
     if names is None and mode in ("all", "images"):
@@ -1907,6 +2044,8 @@ def put_training_mask(name: str, req: PutMaskRequest) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail=f"Invalid mask image data: {exc}") from exc
     elif req.file_path:
         _require_local("Loading a mask from a file path")
+        if not Path(req.file_path).expanduser().is_absolute():
+            raise HTTPException(status_code=400, detail="file_path must be an absolute path.")
         p = Path(req.file_path).expanduser().resolve()
         if not p.is_file():
             raise HTTPException(status_code=404, detail=f"Mask file not found: {p}")
@@ -1934,7 +2073,7 @@ def put_training_mask(name: str, req: PutMaskRequest) -> dict[str, Any]:
             }
         raise HTTPException(
             status_code=400,
-            detail="Provide mask_png_base64 or file_path (or mask_feather for an existing mask).",
+            detail="No mask to change: provide mask_png_base64 or file_path (mask_feather alone needs an existing mask).",
         )
 
     nat_size = get_image_size(source)
@@ -2003,6 +2142,8 @@ def create_training_mask_from_chroma_key(name: str) -> dict[str, Any]:
     ws, out_dir = session.require()
     state = session.states.get(name, ImageEditState())
     base_path = session.active_image_path(name, use_inpaint=True)
+    if not state.chroma_key.enabled:
+        raise HTTPException(status_code=400, detail="Chroma key is not enabled for this image.")
     img = load_oriented_image(base_path)
     source_mask = compute_chroma_key_mask(img, state.chroma_key)
     saved_state, stats = _save_training_mask(name, source, ws, out_dir, source_mask)
@@ -2030,7 +2171,13 @@ def delete_training_mask(name: str) -> dict[str, Any]:
 
 # --- Phase 3: Auto-Captioning & Batch Caption Utilities ---
 def _caption_image(
-    ws: OpenedWorkspace, path: Path, rel: str, cfg: CaptionConfig, *, keep_existing: bool = False
+    ws: OpenedWorkspace,
+    path: Path,
+    rel: str,
+    cfg: CaptionConfig,
+    *,
+    keep_existing: bool = False,
+    record: dict[str, dict[str, tuple[Any, Any]]] | None = None,
 ) -> dict[str, str]:
     """Caption one image and merge the result into its current state."""
     state = ws.snapshot(rel)
@@ -2042,9 +2189,12 @@ def _caption_image(
     if load_settings().auto_filter_banned:
         result["caption"] = filter_tags_from_caption(result["caption"], (), precomputed_keys=get_banned_tag_keys())
     with ws.edit(rel) as live:
+        before = live.caption
         if not (keep_existing and live.caption.strip()):
             live.caption = merge_caption(live.caption, result["caption"], cfg.write_mode)
         result["caption"] = live.caption
+        if record is not None and live.caption != before:
+            record[rel] = {"caption": (before, live.caption)}
     return result
 
 
@@ -2053,17 +2203,26 @@ def _keeps_existing_captions(req: BatchCaptionRequest) -> bool:
 
 
 def _caption_targets(ws: OpenedWorkspace, req: BatchCaptionRequest) -> list[tuple[Path, str]]:
-    allowed = set(req.names) if req.names is not None else None
+    images = _workspace_images()
     targets = []
-    for path in list_images(ws.root, exclude_dir=ws.out_dir):
-        rel = path.relative_to(ws.root).as_posix()
-        state = ws.snapshot(rel)
-        if rel not in allowed if allowed is not None else state.excluded:
+    for rel in _targets(req.names, images):
+        if _keeps_existing_captions(req) and ws.snapshot(rel).caption.strip():
             continue
-        if _keeps_existing_captions(req) and state.caption.strip():
-            continue
-        targets.append((path, rel))
+        targets.append((images[rel], rel))
     return targets
+
+
+def _with_project_config(req: BatchCaptionRequest) -> BatchCaptionRequest:
+    if not req.use_project_config:
+        return req
+    _, out = session.require()
+    record = _project_record(out)
+    stored = (record and record.caption_config) or {}
+    known = {k: v for k, v in stored.items() if k in CaptionConfig.model_fields}
+    try:
+        return BatchCaptionRequest.model_validate({**known, **req.model_dump(exclude_unset=True)})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"The project's captioning settings are invalid: {exc}") from exc
 
 
 @app.post("/api/caption/{name:path}")
@@ -2075,14 +2234,18 @@ def caption_single(name: str, cfg: CaptionConfig) -> dict[str, Any]:
 @app.post("/api/caption-batch")
 def caption_batch(req: BatchCaptionRequest) -> dict[str, Any]:
     ws = session.current()
+    req = _with_project_config(req)
+    project_id = session.project_id
     errors: list[str] = []
     captions: dict[str, str] = {}
+    changes: dict[str, dict[str, tuple[Any, Any]]] = {}
     for path, rel in _caption_targets(ws, req):
         try:
             keep = _keeps_existing_captions(req)
-            captions[rel] = _caption_image(ws, path, rel, req, keep_existing=keep)["caption"]
+            captions[rel] = _caption_image(ws, path, rel, req, keep_existing=keep, record=changes)["caption"]
         except Exception as exc:
             errors.append(f"{rel}: {exc}")
+    _remember("auto-caption", changes, project_id)
     return {"captioned_count": len(captions), "errors": errors, "captions": captions}
 
 
@@ -2120,6 +2283,8 @@ async def caption_batch_ws(websocket: WebSocket) -> None:
 
     listener = asyncio.create_task(listen_for_cancel())
     total = len(targets)
+    project_id = session.project_id
+    changes: dict[str, dict[str, tuple[Any, Any]]] = {}
     captioned = 0
     errors: list[str] = []
 
@@ -2130,7 +2295,15 @@ async def caption_batch_ws(websocket: WebSocket) -> None:
                 break
             try:
                 result = await anyio.to_thread.run_sync(
-                    functools.partial(_caption_image, ws, path, rel, req, keep_existing=_keeps_existing_captions(req))
+                    functools.partial(
+                        _caption_image,
+                        ws,
+                        path,
+                        rel,
+                        req,
+                        keep_existing=_keeps_existing_captions(req),
+                        record=changes,
+                    )
                 )
                 caption = result["caption"]
                 captioned += 1
@@ -2156,6 +2329,7 @@ async def caption_batch_ws(websocket: WebSocket) -> None:
                     }
                 )
 
+        _remember("auto-caption", changes, project_id)
         try:
             await websocket.send_json(
                 {
@@ -2175,77 +2349,99 @@ async def caption_batch_ws(websocket: WebSocket) -> None:
             pass
 
 
+def _apply_captions(label: str, captions: dict[str, str], dry_run: bool) -> dict[str, Any]:
+    """Write the captions that differ, as one undoable edit."""
+    changed = {name: cap for name, cap in captions.items() if cap != session.states[name].caption}
+    sample = [
+        {"name": name, "before": session.states[name].caption, "after": cap}
+        for name, cap in list(changed.items())[:10]
+    ]
+    if changed and not dry_run:
+        with _undoable(label, ("caption",), changed):
+            for name, cap in changed.items():
+                session.states[name].caption = cap
+        session.persist()
+    return {"updated_count": len(changed), "captions": changed, "sample": sample, "dry_run": dry_run}
+
+
 @app.post("/api/captions/find-replace")
 @_locked
 def find_replace_captions(req: FindReplaceRequest) -> dict[str, Any]:
-    ws, _ = session.require()
-    ws_root = ws.resolve()
     if not req.find:
         raise HTTPException(status_code=400, detail="Search text cannot be empty.")
-
-    allowed = set(req.names) if req.names is not None else None
-    flags = 0 if req.case_sensitive else re.IGNORECASE
-    pattern = re.compile(re.escape(req.find), flags)
-    updated = 0
-    captions: dict[str, str] = {}
-
-    for name, state in session.states.items():
-        if not (ws_root / name).is_file():
-            continue
-        if allowed is not None and name not in allowed:
-            continue
-        if allowed is None and state.excluded:
-            continue
-        if not state.caption:
-            continue
-        new_caption, count = pattern.subn(lambda _m: req.replace, state.caption)
-        if count > 0:
-            state.caption = new_caption
-            captions[name] = new_caption
-            updated += 1
-
-    if updated > 0:
-        session.persist()
-    return {"updated_count": updated, "captions": captions}
+    targets = _targets(req.names, _workspace_images())
+    pattern = re.compile(re.escape(req.find), 0 if req.case_sensitive else re.IGNORECASE)
+    captions = {
+        name: pattern.sub(lambda _m: req.replace, session.states[name].caption)
+        for name in targets
+        if session.states[name].caption
+    }
+    return _apply_captions("find & replace", captions, req.dry_run)
 
 
 @app.post("/api/captions/bulk-edit")
 @_locked
 def bulk_edit_captions(req: BulkTagRequest) -> dict[str, Any]:
-    ws, _ = session.require()
-    ws_root = ws.resolve()
-    allowed = set(req.names) if req.names is not None else None
+    targets = _targets(req.names, _workspace_images())
     remove_keys = (
         get_banned_tag_keys()
         if req.action == "strip_banned"
         else frozenset(normalize_tag_key(t) for t in req.tags if t.strip())
     )
-    updated = 0
     captions: dict[str, str] = {}
-
-    for name, state in session.states.items():
-        if not (ws_root / name).is_file():
-            continue
-        if allowed is not None and name not in allowed:
-            continue
-        if allowed is None and state.excluded:
-            continue
-        orig = state.caption
+    for name in targets:
+        orig = session.states[name].caption
         if req.action == "add_prefix":
-            new_cap = add_tags_to_caption(orig, req.tags, "prefix")
+            captions[name] = add_tags_to_caption(orig, req.tags, "prefix")
         elif req.action == "add_suffix":
-            new_cap = add_tags_to_caption(orig, req.tags, "suffix")
+            captions[name] = add_tags_to_caption(orig, req.tags, "suffix")
         else:
-            new_cap = filter_tags_from_caption(orig, (), precomputed_keys=remove_keys)
+            captions[name] = filter_tags_from_caption(orig, (), precomputed_keys=remove_keys)
+    return _apply_captions(req.action.replace("_", " "), captions, req.dry_run)
 
-        if new_cap != orig:
-            state.caption = new_cap
-            captions[name] = new_cap
-            updated += 1
 
-    if updated > 0:
+@app.post("/api/captions/set")
+@_locked
+def set_captions(req: SetCaptionsRequest) -> dict[str, Any]:
+    names = _resolve_names(list(req.captions), _workspace_images())
+    return _apply_captions("set captions", dict(zip(names, req.captions.values(), strict=True)), req.dry_run)
+
+
+@app.post("/api/images/exclude")
+@_locked
+def set_excluded(req: ExcludeRequest) -> dict[str, Any]:
+    targets = _targets(req.names, _workspace_images())
+    changed = [name for name in targets if session.states[name].excluded != req.excluded]
+    if changed:
+        with _undoable("exclude" if req.excluded else "restore", ("excluded",), changed):
+            for name in changed:
+                session.states[name].excluded = req.excluded
         session.persist()
-    return {"updated_count": updated, "captions": captions}
+    return {"updated_count": len(changed), "names": changed, "excluded": req.excluded}
+
+
+@app.post("/api/bulk/undo")
+@_locked
+def undo_bulk_edit() -> dict[str, Any]:
+    """Revert the last bulk edit, leaving images that were changed again since."""
+    session.require()
+    if session.undo is None or session.undo[0] != session.project_id:
+        raise HTTPException(status_code=409, detail="Nothing to undo.")
+    _, label, changes = session.undo
+    restored: dict[str, Any] = {}
+    skipped = 0
+    for name, diff in changes.items():
+        state = session.states.get(name)
+        if state is None or any(getattr(state, f) != after for f, (_, after) in diff.items()):
+            skipped += 1
+            continue
+        for f, (before, _) in diff.items():
+            setattr(state, f, copy.deepcopy(before))
+        state.exported = False
+        restored[name] = state.model_dump()
+    session.undo = None
+    session.persist()
+    return {"label": label, "restored_count": len(restored), "skipped_count": skipped, "states": restored}
 
 
 @app.post("/api/transforms/bulk")
@@ -2254,19 +2450,39 @@ def bulk_transform(req: BulkTransformRequest) -> dict[str, Any]:
     ws, out_dir = session.require()
     if req.upscale_model_path:
         _require_local("Choosing a custom upscaler model")
-        ImageEditState(upscale_model_path=req.upscale_model_path)  # same path rules as single edits
-    paths = list_images(ws, exclude_dir=out_dir)
-    allowed = set(req.names) if req.names is not None else None
-    updated = 0
+        try:
+            ImageEditState(upscale_model_path=req.upscale_model_path)  # same path rules as single edits
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    images = _workspace_images()
+    targets = _targets(req.names, images)
+    with _undoable("transform", _TRANSFORM_FIELDS, targets):
+        updated_states = _transform_images(req, images, targets)
+    if updated_states:
+        session.persist()
+    return {"updated_count": len(updated_states), "states": updated_states}
+
+
+_TRANSFORM_FIELDS = (
+    "rotate90",
+    "straighten",
+    "flip_h",
+    "flip_v",
+    "crop",
+    "target_mp",
+    "round_to",
+    "upscaler",
+    "upscale_preset",
+    "upscale_model_path",
+)
+
+
+def _transform_images(req: BulkTransformRequest, images: dict[str, Path], targets: list[str]) -> dict[str, Any]:
     updated_states: dict[str, Any] = {}
 
-    for path in paths:
-        rel = path.relative_to(ws.resolve()).as_posix()
-        if allowed is not None and rel not in allowed:
-            continue
-        state = session.states.get(rel, ImageEditState())
-        if allowed is None and state.excluded:
-            continue
+    for rel in targets:
+        path = images[rel]
+        state = session.states[rel]
 
         if req.reset_transforms:
             state.rotate90 = 0
@@ -2325,13 +2541,9 @@ def bulk_transform(req: BulkTransformRequest) -> dict[str, Any]:
                 state.upscale_model_path = req.upscale_model_path
 
         state.exported = False
-        session.states[rel] = state
         updated_states[rel] = state.model_dump()
-        updated += 1
 
-    if updated > 0:
-        session.persist()
-    return {"updated_count": updated, "states": updated_states}
+    return updated_states
 
 
 @app.get("/api/settings")
@@ -2373,12 +2585,16 @@ def _image_summary_dict(
     out_dir: Path | None = None,
 ) -> dict[str, Any]:
     w, h = get_image_size(path)
+    out_w, out_h, upscaled = output_size(w, h, state)
     subfolder = name.rsplit("/", 1)[0] if "/" in name else ""
     summary: dict[str, Any] = {
         "name": name,
         "subfolder": subfolder,
         "width": w,
         "height": h,
+        "output_width": out_w,
+        "output_height": out_h,
+        "upscaled": upscaled,
         "caption": state.caption,
         "tags": _caption_tags(state.caption),
         "excluded": state.excluded,
@@ -2416,31 +2632,37 @@ def _image_summary_dict(
 
 @app.get("/api/workspace")
 def get_workspace(
-    include_excluded: bool = Query(False),
-    subfolder: str | None = Query(None),
-    has_tag: str | None = Query(None),
-    missing_caption: bool = Query(False),
-    has_mask: bool | None = Query(None),
-    offset: int = Query(0, ge=0),
-    limit: int = Query(200, ge=1, le=2000),
+    include_excluded: Annotated[bool, Query()] = False,
+    subfolder: Annotated[str | None, Query()] = None,
+    has_tag: Annotated[str | None, Query()] = None,
+    lacks_tag: Annotated[str | None, Query()] = None,
+    caption_contains: Annotated[str | None, Query()] = None,
+    names: Annotated[list[str] | None, Query()] = None,
+    missing_caption: Annotated[bool, Query()] = False,
+    has_mask: Annotated[bool | None, Query()] = None,
+    compact: Annotated[bool, Query()] = False,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=2000)] = 200,
 ) -> dict[str, Any]:
     ws, out = session.require()
-    ws_root = ws.resolve()
-    paths = list_images(ws, exclude_dir=out)
+    images = _workspace_images()
     want_tag = normalize_tag_key(has_tag) if has_tag and has_tag.strip() else None
+    unwanted_tag = normalize_tag_key(lacks_tag) if lacks_tag and lacks_tag.strip() else None
+    want_text = caption_contains.lower() if caption_contains else None
     want_sub = subfolder.strip().strip("/") if subfolder is not None else None
+    wanted = set(_resolve_names(names, images)) if names is not None else None
 
-    total = len(paths)
     excluded_count = 0
-    matched: list[dict[str, Any]] = []
+    matched: list[str] = []
 
-    for path in paths:
-        rel = path.relative_to(ws_root).as_posix()
-        state = session.states.get(rel, ImageEditState())
+    for rel in images:
+        state = session.states[rel]
         if state.excluded:
             excluded_count += 1
-            if not include_excluded:
+            if not include_excluded and wanted is None:
                 continue
+        if wanted is not None and rel not in wanted:
+            continue
         rel_sub = rel.rsplit("/", 1)[0] if "/" in rel else ""
         if want_sub is not None and rel_sub != want_sub:
             continue
@@ -2448,26 +2670,104 @@ def get_workspace(
             continue
         if has_mask is not None and bool(state.mask_file) != has_mask:
             continue
-        if want_tag is not None:
+        if want_text is not None and want_text not in state.caption.lower():
+            continue
+        if want_tag is not None or unwanted_tag is not None:
             keys = {normalize_tag_key(t) for t in _caption_tags(state.caption)}
-            if want_tag not in keys:
+            if (want_tag is not None and want_tag not in keys) or unwanted_tag in keys:
                 continue
+        matched.append(rel)
+
+    # Only the requested page is opened to read image sizes
+    page: list[dict[str, Any]] = []
+    for rel in matched[offset : offset + limit]:
+        state = session.states[rel]
+        if compact:
+            page.append({"name": rel, "caption": state.caption, "excluded": state.excluded})
+            continue
         try:
-            matched.append(_image_summary_dict(rel, path, state))
+            page.append(_image_summary_dict(rel, images[rel], state))
         except Exception:
             continue
 
     return {
         "workspace_dir": str(ws),
         "output_dir": str(out),
-        "total_images": total,
-        "active_images": total - excluded_count,
+        "total_images": len(images),
+        "active_images": len(images) - excluded_count,
         "excluded_images": excluded_count,
         "matched_count": len(matched),
         "offset": offset,
         "limit": limit,
-        "images": matched[offset : offset + limit],
+        "images": page,
     }
+
+
+_ASPECTS = {"1:1": 1.0, "5:4": 1.25, "4:3": 4 / 3, "3:2": 1.5, "16:9": 16 / 9, "21:9": 21 / 9}
+
+
+def _aspect_label(width: int, height: int) -> str:
+    long, short = max(width, height), max(min(width, height), 1)
+    label = min(_ASPECTS, key=lambda k: abs(math.log(long / short / _ASPECTS[k])))
+    return label if width >= height else ":".join(reversed(label.split(":")))
+
+
+@app.get("/api/dataset/overview")
+def get_dataset_overview() -> dict[str, Any]:
+    ws, out = session.require()
+    images = _workspace_images()
+    record = _project_record(out)
+    active = [(rel, session.states[rel]) for rel in images if not session.states[rel].excluded]
+
+    megapixels: Counter[str] = Counter()
+    aspects: Counter[str] = Counter()
+    upscaled: list[str] = []
+    tag_counts: list[int] = []
+    for rel, state in active:
+        try:
+            w, h = get_image_size(images[rel])
+        except Exception:
+            continue
+        out_w, out_h, needs_upscale = output_size(w, h, state)
+        mp = out_w * out_h / 1_000_000
+        megapixels[next((label for limit, label in _MP_BUCKETS if mp < limit), "2+ MP")] += 1
+        aspects[_aspect_label(out_w, out_h)] += 1
+        if needs_upscale:
+            upscaled.append(rel)
+        tag_counts.append(len(_caption_tags(state.caption)))
+
+    return {
+        "project_name": record.name if record else ws.name,
+        "workspace_dir": str(ws),
+        "output_dir": str(out),
+        "preferences": record.model_dump(
+            include={"caption_config", "export_format", "export_auto_rename", "export_prefix", "export_mask_suffix"}
+        )
+        if record
+        else {},
+        "counts": {
+            "total": len(images),
+            "active": len(active),
+            "excluded": len(images) - len(active),
+            "uncaptioned": sum(1 for _, st in active if not st.caption.strip()),
+            "masked": sum(1 for _, st in active if st.mask_file),
+            "inpainted": sum(1 for _, st in active if st.inpainted_file),
+            "exported": sum(1 for _, st in active if st.exported),
+            "orphaned_edits": sum(1 for key in session.states if key not in images),
+        },
+        "output_megapixels": dict(megapixels),
+        "output_aspect_ratios": dict(aspects),
+        "upscaled": {"count": len(upscaled), "names": upscaled[:50]},
+        "tags_per_caption": {
+            "min": min(tag_counts, default=0),
+            "max": max(tag_counts, default=0),
+            "mean": round(sum(tag_counts) / len(tag_counts), 1) if tag_counts else 0,
+        },
+        "subfolders": dict(Counter(rel.rsplit("/", 1)[0] for rel, _ in active if "/" in rel)),
+    }
+
+
+_MP_BUCKETS = ((0.25, "under 0.25 MP"), (0.5, "0.25-0.5 MP"), (1.0, "0.5-1 MP"), (2.0, "1-2 MP"))
 
 
 @app.get("/api/image-info/{name:path}")
@@ -2507,31 +2807,30 @@ def get_preview(
 
 @app.get("/api/tags/summary")
 def get_tag_summary(
-    include_excluded: bool = Query(False),
-    min_count: int = Query(1, ge=1),
-    limit: int = Query(250, ge=1, le=5000),
-    include_images: bool = Query(True),
+    include_excluded: Annotated[bool, Query()] = False,
+    min_count: Annotated[int, Query(ge=1)] = 1,
+    limit: Annotated[int, Query(ge=1, le=5000)] = 250,
+    include_images: Annotated[bool, Query()] = True,
+    tags: Annotated[list[str] | None, Query()] = None,
 ) -> dict[str, Any]:
-    ws, out = session.require()
-    ws_root = ws.resolve()
-    paths = list_images(ws, exclude_dir=out)
+    images = _workspace_images()
+    only = {normalize_tag_key(t) for t in tags} if tags else None
 
     total_images = 0
     captioned_images = 0
     tag_images: dict[str, list[str]] = {}
     tag_spellings: dict[str, Counter[str]] = {}
 
-    for path in paths:
-        rel = path.relative_to(ws_root).as_posix()
-        state = session.states.get(rel, ImageEditState())
+    for rel in images:
+        state = session.states[rel]
         if state.excluded and not include_excluded:
             continue
         total_images += 1
-        tags = _caption_tags(state.caption)
-        if tags:
+        caption_tags = _caption_tags(state.caption)
+        if caption_tags:
             captioned_images += 1
         seen_in_image: set[str] = set()
-        for raw_tag in tags:
+        for raw_tag in caption_tags:
             key = normalize_tag_key(raw_tag)
             if not key or key in seen_in_image:
                 continue
@@ -2541,7 +2840,7 @@ def get_tag_summary(
 
     entries: list[dict[str, Any]] = []
     for key, imgs in tag_images.items():
-        if len(imgs) < min_count:
+        if len(imgs) < min_count or (only is not None and key not in only):
             continue
         display = tag_spellings[key].most_common(1)[0][0]
         entry: dict[str, Any] = {"tag": display, "key": key, "count": len(imgs)}
@@ -2590,34 +2889,15 @@ def patch_caption(name: str, req: PatchCaptionRequest) -> dict[str, Any]:
 @app.post("/api/captions/merge-tags")
 @_locked
 def merge_tags(req: MergeTagsRequest) -> dict[str, Any]:
-    ws, _ = session.require()
-    ws_root = ws.resolve()
     mapping: dict[str, str] = {src: req.target_tag for src in req.source_tags if src.strip()}
     mapping.update(req.mapping)
     if not mapping:
         raise HTTPException(status_code=400, detail="Provide a non-empty mapping or source_tags.")
-
-    allowed = set(req.names) if req.names is not None else None
-    updated = 0
-    captions: dict[str, str] = {}
-
-    for name, state in session.states.items():
-        if not (ws_root / name).is_file():
-            continue
-        if allowed is not None and name not in allowed:
-            continue
-        if allowed is None and state.excluded:
-            continue
-        orig = state.caption
-        new_cap = replace_tags_in_caption(orig, mapping)
-        if new_cap != orig:
-            state.caption = new_cap
-            captions[name] = new_cap
-            updated += 1
-
-    if updated > 0:
-        session.persist()
-    return {"updated_count": updated, "captions": captions}
+    captions = {
+        name: replace_tags_in_caption(session.states[name].caption, mapping)
+        for name in _targets(req.names, _workspace_images())
+    }
+    return _apply_captions("merge tags", captions, req.dry_run)
 
 
 def _apply_visual_effects_patch(
@@ -2627,6 +2907,17 @@ def _apply_visual_effects_patch(
 ) -> bool:
     orig_color = state.color_adjust.model_dump()
     orig_ck = state.chroma_key.model_dump()
+
+    nested_bg = (req.chroma_key or {}).get("bg_color_adjust")
+    for label, values, model in (
+        ("color_adjust", req.color_adjust, ColorAdjustments),
+        ("chroma_key", req.chroma_key, ChromaKeySettings),
+        ("bg_color_adjust", req.bg_color_adjust, ColorAdjustments),
+        ("chroma_key.bg_color_adjust", nested_bg, ColorAdjustments),
+    ):
+        unknown = sorted(set(values or {}) - set(model.model_fields)) if isinstance(values, dict) else []
+        if unknown:
+            raise HTTPException(status_code=422, detail=f"Unknown {label} field(s): {', '.join(unknown)}")
 
     color_data = ColorAdjustments().model_dump() if req.reset_color else dict(orig_color)
     if req.color_adjust:
@@ -2654,7 +2945,7 @@ def _apply_visual_effects_patch(
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"Invalid visual effects parameters: {exc}") from exc
 
-    if new_ck.bg_image:
+    if new_ck.bg_image and not is_anchored(new_ck.bg_image):
         bg_root = (out_dir / ".bg_cache").resolve()
         bg_target = (out_dir / new_ck.bg_image).resolve()
         if not bg_target.is_relative_to(bg_root) or not bg_target.is_file():
@@ -2691,29 +2982,17 @@ def patch_visual_effects(name: str, req: PatchVisualEffectsRequest) -> dict[str,
 @app.post("/api/effects/bulk")
 @_locked
 def bulk_update_visual_effects(req: BulkVisualEffectsRequest) -> dict[str, Any]:
-    ws, out_dir = session.require()
-    ws_root = ws.resolve()
-    paths = list_images(ws, exclude_dir=out_dir)
-    allowed = set(req.names) if req.names is not None else None
-    updated = 0
-    updated_names: list[str] = []
-
-    for path in paths:
-        rel = path.relative_to(ws_root).as_posix()
-        if allowed is not None and rel not in allowed:
-            continue
-        state = session.states.get(rel, ImageEditState())
-        if allowed is None and state.excluded:
-            continue
-        changed = _apply_visual_effects_patch(state, req, out_dir)
-        session.states[rel] = state
-        if changed:
-            updated += 1
-            updated_names.append(rel)
-
-    if updated > 0:
+    _, out_dir = session.require()
+    targets = _targets(req.names, _workspace_images())
+    # Patch copies first: a bad value or a dry run leaves every image untouched
+    states = {name: session.states[name].model_copy(deep=True) for name in targets}
+    changed = [name for name in targets if _apply_visual_effects_patch(states[name], req, out_dir)]
+    if changed and not req.dry_run:
+        with _undoable("visual effects", ("color_adjust", "chroma_key"), changed):
+            for name in changed:
+                session.states[name] = states[name]
         session.persist()
-    return {"updated_count": updated, "updated_images": updated_names}
+    return {"updated_count": len(changed), "updated_images": changed, "dry_run": req.dry_run}
 
 
 @app.patch("/api/transform/{name:path}")
@@ -2722,7 +3001,10 @@ def bulk_update_visual_effects(req: BulkVisualEffectsRequest) -> dict[str, Any]:
 def patch_transform(name: str, req: PatchTransformRequest) -> dict[str, Any]:
     session.resolve_source(name)
     state = session.states.get(name, ImageEditState())
-    orig = (state.crop, state.rotate90, state.straighten, state.flip_h, state.flip_v)
+    def geometry() -> tuple[Any, ...]:
+        return (state.crop, state.rotate90, state.straighten, state.flip_h, state.flip_v, state.target_mp, state.round_to)
+
+    orig = geometry()
 
     if req.reset_transform:
         state.crop = None
@@ -2743,8 +3025,14 @@ def patch_transform(name: str, req: PatchTransformRequest) -> dict[str, Any]:
         state.crop = None
     elif req.crop is not None:
         state.crop = CropBox(**req.crop.model_dump())
+    if req.clear_target_mp:
+        state.target_mp = None
+    elif req.target_mp is not None:
+        state.target_mp = req.target_mp
+    if req.round_to is not None:
+        state.round_to = req.round_to
 
-    if (state.crop, state.rotate90, state.straighten, state.flip_h, state.flip_v) != orig:
+    if geometry() != orig:
         state.exported = False
 
     session.states[name] = state
@@ -2756,6 +3044,8 @@ def patch_transform(name: str, req: PatchTransformRequest) -> dict[str, Any]:
         "straighten": state.straighten,
         "flip_h": state.flip_h,
         "flip_v": state.flip_v,
+        "target_mp": state.target_mp,
+        "round_to": state.round_to,
     }
 
 
@@ -2774,41 +3064,32 @@ class _InProcessStudioBackend:
             "image_count": len(data.get("images", [])),
         }
 
-    def get_workspace(
-        self,
-        *,
-        include_excluded: bool = False,
-        subfolder: str | None = None,
-        has_tag: str | None = None,
-        missing_caption: bool = False,
-        has_mask: bool | None = None,
-        offset: int = 0,
-        limit: int = 100,
-    ) -> dict[str, Any]:
-        return get_workspace(
-            include_excluded=include_excluded,
-            subfolder=subfolder,
-            has_tag=has_tag,
-            missing_caption=missing_caption,
-            has_mask=has_mask,
-            offset=offset,
-            limit=limit,
-        )
+    def get_workspace(self, **filters: Any) -> dict[str, Any]:
+        return get_workspace(**filters)
 
-    def get_tag_summary(
-        self,
-        *,
-        include_excluded: bool = False,
-        min_count: int = 1,
-        limit: int = 200,
-        include_images: bool = True,
-    ) -> dict[str, Any]:
-        return get_tag_summary(
-            include_excluded=include_excluded,
-            min_count=min_count,
-            limit=limit,
-            include_images=include_images,
-        )
+    def get_tag_summary(self, **filters: Any) -> dict[str, Any]:
+        return get_tag_summary(**filters)
+
+    def rescan_workspace(self) -> dict[str, Any]:
+        return rescan_workspace()
+
+    def get_dataset_overview(self) -> dict[str, Any]:
+        return get_dataset_overview()
+
+    def set_captions(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return set_captions(SetCaptionsRequest(**payload))
+
+    def auto_caption(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return caption_batch(BatchCaptionRequest(**payload))
+
+    def set_excluded(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return set_excluded(ExcludeRequest(**payload))
+
+    def bulk_transform(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return bulk_transform(BulkTransformRequest(**payload))
+
+    def undo_bulk_edit(self) -> dict[str, Any]:
+        return undo_bulk_edit()
 
     def get_image_info_and_preview(
         self,
@@ -2878,6 +3159,7 @@ class _InProcessStudioBackend:
         reset_color: bool = False,
         reset_chroma_key: bool = False,
         reset_bg_color: bool = False,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
         return bulk_update_visual_effects(
             BulkVisualEffectsRequest(
@@ -2888,6 +3170,7 @@ class _InProcessStudioBackend:
                 reset_color=reset_color,
                 reset_chroma_key=reset_chroma_key,
                 reset_bg_color=reset_bg_color,
+                dry_run=dry_run,
             )
         )
 
@@ -2902,6 +3185,9 @@ class _InProcessStudioBackend:
         flip_h: bool | None = None,
         flip_v: bool | None = None,
         reset_transform: bool = False,
+        target_mp: float | None = None,
+        round_to: int | None = None,
+        clear_target_mp: bool = False,
     ) -> dict[str, Any]:
         try:
             req = PatchTransformRequest(
@@ -2912,6 +3198,9 @@ class _InProcessStudioBackend:
                 flip_h=flip_h,
                 flip_v=flip_v,
                 reset_transform=reset_transform,
+                target_mp=target_mp,
+                round_to=round_to,
+                clear_target_mp=clear_target_mp,
             )
         except Exception as exc:
             raise HTTPException(status_code=422, detail=f"Invalid transform parameters: {exc}") from exc
@@ -2921,8 +3210,8 @@ class _InProcessStudioBackend:
         self,
         *,
         names: list[str] | None = None,
-        auto_rename: bool = False,
-        rename_prefix: str = "",
+        auto_rename: bool | None = None,
+        rename_prefix: str | None = None,
         mode: ExportMode = "all",
         mask_suffix: str | None = None,
     ) -> dict[str, Any]:
@@ -3004,16 +3293,19 @@ class _InProcessStudioBackend:
             ),
         )
 
-    def merge_tags(self, mapping: dict[str, str], names: list[str] | None = None) -> dict[str, Any]:
-        return merge_tags(MergeTagsRequest(mapping=mapping, names=names))
+    def merge_tags(
+        self, mapping: dict[str, str], names: list[str] | None = None, dry_run: bool = False
+    ) -> dict[str, Any]:
+        return merge_tags(MergeTagsRequest(mapping=mapping, names=names, dry_run=dry_run))
 
     def bulk_edit_tags(
         self,
         action: Literal["add_prefix", "add_suffix", "remove_tags", "strip_banned"],
         tags: list[str] | None = None,
         names: list[str] | None = None,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
-        return bulk_edit_captions(BulkTagRequest(action=action, tags=tags or [], names=names))
+        return bulk_edit_captions(BulkTagRequest(action=action, tags=tags or [], names=names, dry_run=dry_run))
 
 
 class _MCPDispatcher:

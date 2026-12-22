@@ -166,14 +166,24 @@ Keep `run.bat` (or `start.bat`) running, then configure:
 ### Available MCP Tools
 | Tool | Purpose |
 | :--- | :--- |
-| `list_projects` | List recent projects and workspace paths |
-| `open_workspace` | Open a dataset folder in the live session |
-| `list_images` | Filter images by subfolder, tag, missing caption, or excluded status |
-| `get_tag_summary` | Tag frequency table + image lists to spot typos/duplicates |
-| `inspect_image` | Returns edited JPEG preview (crop/rotate/inpaint applied) + JSON metadata & tags |
-| `update_image_caption` | Safely update caption/tags or `excluded` flag without touching image edits |
-| `merge_tags` | Tag-aware bulk rename/merge/remove without creating duplicates |
-| `bulk_edit_tags` | Bulk `add_prefix`, `add_suffix`, `remove_tags`, or `strip_banned` |
+| `list_projects` / `open_workspace` | List recent projects; open a dataset folder in the live session |
+| `get_dataset_overview` | What is open: paths, export preferences, counts, output resolutions and aspects |
+| `rescan_workspace` | Pick up images added to or removed from the source folder |
+| `list_images` | Filter by subfolder, tag, caption text, names, missing caption or mask; compact mode |
+| `get_tag_summary` | Tag frequency table; image lists for the tags you ask about |
+| `inspect_image` / `inspect_images` | Edited JPEG previews with metadata, caption and mask status |
+| `update_image_caption` / `set_captions` | Edit one image's tags, or write many captions at once |
+| `auto_caption` | Caption up to 16 images with the local models and the project's settings |
+| `merge_tags` / `bulk_edit_tags` | Tag-aware rename/merge/remove, prefix, suffix, strip banned (with `dry_run`) |
+| `set_excluded` | Exclude images from the dataset, or restore them |
+| `update_image_transform` / `bulk_update_transform` | Crop, rotate, flip, straighten, trim borders, set export megapixels |
+| `update_visual_effects` / `bulk_update_visual_effects` | Color grading, chroma key, background replacement |
+| `list_backgrounds` / `add_background_from_file` | Reusable replacement backgrounds |
+| `update_training_mask` | Masked-training loss masks from shapes, files or the chroma key |
+| `export_images` | Export images, captions and masks |
+| `undo_last_bulk_edit` | Revert the last bulk edit |
+
+Unknown arguments and unknown image names are errors, so a typo cannot widen an edit to the whole dataset.
 
 ### AI-Addressable REST Endpoints
 In addition to the UI endpoints (documented interactively at `http://127.0.0.1:8000/docs`):
@@ -183,8 +193,12 @@ In addition to the UI endpoints (documented interactively at `http://127.0.0.1:8
 - `GET /api/tags/summary` — Tag counts and image mappings
 - `PATCH /api/caption/{name}` — Safe single-image tag/caption/exclude update
 - `POST /api/captions/merge-tags` — Duplicate-safe tag merge/rename across active or selected images
+- `POST /api/captions/set` — Write many captions at once
+- `POST /api/images/exclude` — Exclude or restore several images
+- `GET /api/dataset/overview` — Counts, output resolutions and aspect ratios
+- `POST /api/bulk/undo` — Revert the last bulk edit
 
-*(If an external AI edits tags via MCP/REST while the browser UI is open, click **Rescan** in the Gallery to refresh the UI state.)*
+*(Changes made through MCP or REST show up in an open browser tab within a few seconds.)*
 
 ---
 

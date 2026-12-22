@@ -39,7 +39,7 @@ Local-first, **non-destructive** image pre-processing, relighting/chroma-keying,
 | `inpaint.py` | Mask decoding (post-orientation natural resolution), OpenCV Telea/NS, LaMa ONNX, SDXL inpainting. |
 | `captioner.py` | Booru taggers (PixAI v1.0/v0.9, WD14 v3 ONNX, JoyTag) and VLMs (Florence-2, JoyCaption Alpha 2, BLIP-2), caption merging. |
 | `upscaler.py` | Spandrel tiled GPU upscaler (`4x-UltraSharp`, `4x-NMKD-Siax`, `RealESRGAN x4plus`, custom `.pth`/`.safetensors`). |
-| `mcp_server.py` | FastMCP server exposing dataset inspection & safe tag-editing tools (runs both in-process at `/mcp` and as a stdio bridge). |
+| `mcp_server.py` | MCP server for dataset inspection, captioning, transforms, masks, export and undo (in-process at `/mcp` and as a stdio bridge). Register tools with `tool(...)` so errors reach the client and unknown arguments are rejected. |
 | `test_backend.py` | Pytest suite covering megapixel math, edit/inpaint/export, Spandrel gating, captioning, bulk transforms, auto-rename/export WS, chroma-key/relighting/backgrounds, optional project file cleanup, and native dialog picker endpoints. |
 
 ### Frontend (`frontend/src/`)
@@ -79,6 +79,7 @@ When removing a project with `delete_files=True`, only the app-specific entries 
 - **Workspace & Projects:** `POST /api/workspace/open`, `POST /api/workspace/rescan`, `PUT /api/project/preferences`, `GET /api/projects`, `POST /api/projects/open-file`, `POST /api/projects/remove` (`{ project_file, delete_files }`), `DELETE /api/project/thumb-cache`
 - **Native Dialogs:** `POST /api/dialog/pick-folder`, `POST /api/dialog/pick-file` (`tkinter.filedialog` via worker thread; required because browser pickers cannot expose absolute OS paths)
 - **Images & Backgrounds:** `GET /api/image/{name}?use_inpaint=true&apply_effects=true`, `GET /api/thumbnail/{name}`, `GET /api/backgrounds`, `POST /api/backgrounds/upload`, `GET /api/backgrounds/file/{rel}`, `DELETE /api/backgrounds/file/{rel}`
+- **Bulk & dataset:** `POST /api/captions/set`, `POST /api/images/exclude`, `GET /api/dataset/overview`, `POST /api/bulk/undo` (one level, `session.undo`; wrap new bulk writes in `_undoable`). Bulk endpoints resolve names with `_targets` (unknown names 404) and forbid unknown fields.
 - **State, Export & Inpaint:** `PUT /api/state/{name}`, `POST /api/export/{name}`, `POST /api/export-all`, `WS /api/ws/export-all`, `POST /api/inpaint/{name}`, `DELETE /api/inpaint/{name}`, `POST /api/transforms/bulk`
 - **Captioning & Tags:** `POST /api/caption/{name}`, `POST /api/caption-batch`, `WS /api/ws/caption-batch`, `PATCH /api/caption/{name}`, `POST /api/captions/find-replace`, `POST /api/captions/bulk-edit`, `POST /api/captions/merge-tags`, `GET /api/tags/summary`
 - **System / AI:** `GET /api/health`, `GET /api/settings`, `PUT /api/settings`, `POST /api/models/unload`, `/mcp` (Streamable HTTP MCP server)
