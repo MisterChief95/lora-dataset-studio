@@ -902,6 +902,24 @@ def export_dir(output_dir: Path) -> Path:
     return output_dir / EXPORT_SUBDIR
 
 
+def mask_export_dir(output_dir: Path) -> Path:
+    """Masks-in-their-own-folder layout, as kohya's `conditioning_data_dir` expects."""
+    return output_dir / "export_masks"
+
+
+def is_export_file(output_dir: Path, path: Path) -> bool:
+    """Whether a resolved path is inside a folder the app exports into (and may therefore clean up)."""
+    return any(path.is_relative_to(d.resolve()) for d in (export_dir(output_dir), mask_export_dir(output_dir)))
+
+
+def mask_path_for(image_path: Path, output_dir: Path, mask_suffix: str, mask_folder: bool) -> Path:
+    """Where the mask of an exported image goes: beside it with a suffix, or same name in the mask folder."""
+    if mask_folder:
+        relative = image_path.resolve().relative_to(export_dir(output_dir).resolve())
+        return mask_export_dir(output_dir) / relative.parent / f"{image_path.stem}.png"
+    return image_path.parent / f"{image_path.stem}{sanitize_mask_suffix(mask_suffix)}.png"
+
+
 def expected_export_path(
     source_path: Path,
     output_dir: Path,
@@ -966,6 +984,7 @@ def expected_mask_export_path(
     rel_dir: Path | None = None,
     override_stem: str | None = None,
     mask_suffix: str = "_mask",
+    mask_folder: bool = False,
 ) -> Path:
     out_img_path = expected_export_path(
         source_path,
@@ -974,8 +993,7 @@ def expected_mask_export_path(
         rel_dir=rel_dir,
         override_stem=override_stem,
     )
-    safe_suffix = sanitize_mask_suffix(mask_suffix)
-    return out_img_path.parent / f"{out_img_path.stem}{safe_suffix}.png"
+    return mask_path_for(out_img_path, output_dir, mask_suffix, mask_folder)
 
 
 ExportMode = Literal["all", "images", "tags", "masks"]
@@ -1008,6 +1026,7 @@ def export_image(
     override_stem: str | None = None,
     mode: ExportMode = "all",
     mask_suffix: str = "_mask",
+    mask_folder: bool = False,
 ) -> tuple[Path | None, Path | None, Path | None, tuple[int, int] | None]:
     out_img_path = expected_export_path(
         source_path,
@@ -1055,7 +1074,9 @@ def export_image(
             rel_dir=rel_dir,
             override_stem=override_stem,
             mask_suffix=mask_suffix,
+            mask_folder=mask_folder,
         )
+        out_mask_path.parent.mkdir(parents=True, exist_ok=True)
         save_image(processed_mask, out_mask_path, format="PNG")
         return None, None, out_mask_path, processed_mask.size
 
@@ -1092,7 +1113,9 @@ def export_image(
             rel_dir=rel_dir,
             override_stem=override_stem,
             mask_suffix=mask_suffix,
+            mask_folder=mask_folder,
         )
+        out_mask_path.parent.mkdir(parents=True, exist_ok=True)
         save_image(processed_mask, out_mask_path, format="PNG")
 
     return out_img_path, caption_path, out_mask_path, processed.size

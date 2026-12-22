@@ -143,6 +143,7 @@ export interface WorkspaceInfo {
   export_auto_rename?: boolean;
   export_prefix?: string;
   export_mask_suffix?: string;
+  export_mask_folder?: boolean;
   export_format?: 'png' | 'jpg' | 'webp';
   images: WorkspaceImage[];
 }
@@ -151,6 +152,7 @@ export interface HealthInfo {
   status: string;
   project_id: string | null;
   revision: number;
+  undo_label: string | null;
   cuda_available: boolean;
   gpu_name: string | null;
   vram_allocated_mb: number;

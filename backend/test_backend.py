@@ -3044,3 +3044,28 @@ def test_full_export_without_options_follows_project_rename_settings(tmp_path: P
     assert client.post("/api/export-all").status_code == 200
     names = _exported_names(src)
     assert names and all(n.startswith("set") for n in names), names
+
+
+def test_masks_can_export_to_their_own_folder_with_matching_names(tmp_path: Path, monkeypatch):
+    src = _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    shapes = {"shapes": [{"type": "rect", "x": 0, "y": 0, "width": 0.5, "height": 1, "weight": 0}]}
+    assert client.post("/api/mask/a.png/shapes", json=shapes).status_code == 200
+    out = src / "output"
+
+    assert client.post("/api/export-all").status_code == 200
+    assert (out / "export" / "a_mask.png").is_file()
+
+    assert client.put("/api/project/preferences", json={"export_mask_folder": True}).status_code == 200
+    assert client.post("/api/export-all").status_code == 200
+    assert (out / "export_masks" / "a.png").is_file() and not (out / "export" / "a_mask.png").exists()
+
+    assert client.put("/api/project/preferences", json={"export_mask_folder": False}).status_code == 200
+    assert client.post("/api/export-all").status_code == 200
+    assert (out / "export" / "a_mask.png").is_file() and not (out / "export_masks" / "a.png").exists()
+
+    # Excluding the image removes its export from either folder
+    assert client.put("/api/project/preferences", json={"export_mask_folder": True}).status_code == 200
+    assert client.post("/api/export-all").status_code == 200
+    assert client.post("/api/images/exclude", json={"names": ["a.png"], "excluded": True}).status_code == 200
+    assert client.post("/api/export-all").status_code == 200
+    assert not (out / "export_masks" / "a.png").exists()

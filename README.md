@@ -11,14 +11,17 @@ A local-first, **non-destructive** image pre-processing, inpainting, upscaling, 
 ### Non-Destructive Projects & Workspace Management
 - **Projects Home & `.loraproj.json`:** Re-open recent datasets in one click or load any saved `project.loraproj.json`. Per-project UI preferences (captioner settings, thumbnail size, batch auto-rename options) persist automatically.
 - **Nested Subdirectory Support:** Organize concepts, outfits, or multi-character datasets in nested folders; directory structure is mirrored on export.
-- **Rescan & Exclude:** Pick up newly added source images anytime with **Rescan**, and exclude unwanted images from exports and bulk operations without deleting them.
+- **Rescan & Exclude:** Pick up newly added source images anytime with **Rescan**, and exclude unwanted images (one, or many from Bulk Transforms) from exports and bulk operations without deleting them.
+- **Keyboard Review:** In the editor, `←`/`→` move, `X` excludes, `Del` moves to the Recycle Bin, `Ctrl+Z`/`Ctrl+Y` undo and redo, and `1`–`5` switch tabs.
+- **Bulk Undo:** The last bulk edit (tags, captions, transforms, effects, exclusion), from the UI or an agent, can be reverted from the status bar.
+- **Masked-Training Export:** Masks go beside each image with a suffix, or into `output/export_masks/` under the image's own name (kohya `conditioning_data_dir`).
 - **JSON-Level Renaming & Auto-Numbering:** Set a custom `Export Name` per image (click-to-rename inline in the Gallery, Editor header, or Inspector) or enable **Auto-number** on batch export for zero-padded sequential filenames with an optional prefix (e.g. `test_001.png` + `test_001.txt`).
 
 ### Single-Image & Bulk Transforms
 - **Single-Image Editor:** Rotate (`±90°`), flip H/V, fine straighten (`-45°` to `+45°`), and interactive Konva crop box with aspect-locked handles (`Free`, `1:1`, `2:3`, `3:2`, `3:4`, `4:3`, `3:5`, `5:3`, `9:16`, `16:9`, plus custom `W:H`) and live cropped resolution readout.
 - **Megapixel Normalization & Snapping:** Resize to a target megapixel budget (`Orig`, `0.25`, `0.5`, `1.0`, `1.5`, `2.0` MP, or custom) rounded to multiples of `8`, `16`, `32`, or `64` pixels.
 - **AI Upscaling (Spandrel):** Automatic warning when target dimensions exceed the cropped source size, with tiled GPU upscaling via `spandrel` (`4x-UltraSharp`, `4x_NMKD-Siax_200k`, `RealESRGAN_x4plus`, or any local `.pth`/`.safetensors` model).
-- **Bulk Transform Tab:** Select multiple images (or all active) to batch-rotate, flip, straighten, inset-crop borders (`px` or `%`), auto-detect & trim solid borders, or apply megapixel/upscaler settings.
+- **Bulk Transform Tab:** Select multiple images (or all active) to batch-rotate, flip, straighten, inset-crop borders (`px` or `%`), auto-detect & trim solid borders, apply megapixel/upscaler settings, or copy one image's color and chroma-key settings.
 
 ### Tiered Inpainting
 Paint masks directly on the canvas (brush, eraser, adjustable size) to remove watermarks, UI overlays, or unwanted objects:
@@ -38,7 +41,7 @@ Paint masks directly on the canvas (brush, eraser, adjustable size) to remove wa
   - **BLIP-2** (`Salesforce/blip2-opt-2.7b`)
 - **Flexible Combine & Write Modes:** Run Booru only, Natural only, or **Combined** (each on its own line); choose `Replace`, `Append (new line)`, or `Append (comma)` so you can layer multiple taggers.
 - **Live WebSocket Progress + Cancel:** Batch captioning and batch exporting stream progress to a bottom status bar with a **Cancel** button.
-- **Bulk Tags Tab:** Tag frequency table, click-to-filter, add prefix/suffix tags, remove tags, find & replace, and strip banned tags.
+- **Bulk Tags Tab:** Tag frequency table with click-to-filter and whole-tag rename/remove, add prefix/suffix tags, remove tags, find & replace, and strip banned tags.
 - **Global Settings:** Import/export `.txt` banned/deprecated tag lists (automatically filtered during captioning), set new-image defaults, switch thumbnail fit (`cover` / `contain`), purge thumbnail cache, and scale UI font size (`80%–150%`).
 - **VRAM Control:** Live GPU memory indicator and one-click **Unload VRAM** button.
 

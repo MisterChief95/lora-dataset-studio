@@ -68,7 +68,8 @@ Created inside `output_dir` (never in the source directory root):
 - `.thumb_cache/` — Content-hashed JPEG thumbnails
 - `.inpaint_cache/` — Non-destructive inpainted PNGs
 - `.bg_cache/` — Uploaded reusable chroma-key replacement backgrounds
-- Exported images (`.png` / `.jpg` / `.webp`) + sidecar `.txt` captions mirroring source subfolders
+- Exported images (`.png` / `.jpg` / `.webp`) + sidecar `.txt` captions mirroring source subfolders, under `export/`
+- `export_masks/` — Masks under the image's name, when the project's `export_mask_folder` is on. Clean-up code must accept both folders (`is_export_file`)
 
 When removing a project with `delete_files=True`, only the app-specific entries above plus `.mask_cache/` and damaged-manifest backups (`.studio_manifest.json.*.bak`) are deleted. Source images and exported images/captions are never deleted.
 

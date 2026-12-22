@@ -32,6 +32,8 @@ interface BulkTransformViewProps {
   thumbFit: ThumbnailFit;
   onThumbSizeChange: (size: number) => void;
   onBulkTransform: (req: BulkTransformRequest) => Promise<void>;
+  onSetExcluded: (names: string[], excluded: boolean) => Promise<void>;
+  onCopyEffects: (sourceName: string, names: string[]) => Promise<void>;
   onOpenImage: (name: string) => void;
 }
 
@@ -44,6 +46,8 @@ export function BulkTransformView({
   thumbFit,
   onThumbSizeChange,
   onBulkTransform,
+  onSetExcluded,
+  onCopyEffects,
   onOpenImage,
 }: BulkTransformViewProps) {
   const {
@@ -60,6 +64,12 @@ export function BulkTransformView({
     scopeLabel,
   } = useBulkSelection(images, filter);
   const [busy, setBusy] = useState(false);
+  const [effectsSource, setEffectsSource] = useState('');
+  const source = images.some((i) => i.name === effectsSource) ? effectsSource : '';
+  const copyTargets = targetNames.filter((name) => name !== source);
+  const restorable = visibleImages
+    .filter((i) => i.state.excluded && (selected.size === 0 || selected.has(i.name)))
+    .map((i) => i.name);
 
   // Border trim controls
   const [trimUnit, setTrimUnit] = useState<'px' | 'pct'>('px');
@@ -81,6 +91,15 @@ export function BulkTransformView({
     setBusy(true);
     try {
       await onBulkTransform({ ...patch, names: targetNames });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const whileBusy = async (action: () => Promise<void>) => {
+    setBusy(true);
+    try {
+      await action();
     } finally {
       setBusy(false);
     }
@@ -118,6 +137,23 @@ export function BulkTransformView({
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              onClick={() => whileBusy(() => onSetExcluded(targetNames, true))}
+              disabled={busy || targetNames.length === 0}
+              title="Exclude these images from the dataset (files are kept)"
+              className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-red-900/70 disabled:opacity-40 text-zinc-200"
+            >
+              Exclude ({targetNames.length})
+            </button>
+            {restorable.length > 0 && (
+              <button
+                onClick={() => whileBusy(() => onSetExcluded(restorable, false))}
+                disabled={busy}
+                className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-emerald-900/70 disabled:opacity-40 text-zinc-200"
+              >
+                Restore ({restorable.length})
+              </button>
+            )}
             {selected.size > 0 && (
               <button
                 onClick={() => setSelected(new Set())}
@@ -227,6 +263,33 @@ export function BulkTransformView({
 
       {/* Right: Bulk Transform Controls */}
       <aside className="w-96 shrink-0 bg-zinc-900/60 flex flex-col h-full overflow-y-auto p-4 space-y-5 text-xs">
+        {/* Copy color & chroma key */}
+        <section className="space-y-2">
+          <h3 className="font-semibold text-zinc-300 uppercase tracking-wider text-[11px]">
+            Copy Color &amp; Chroma Key
+          </h3>
+          <select
+            value={source}
+            onChange={(e) => setEffectsSource(e.target.value)}
+            aria-label="Image to copy color and chroma key settings from"
+            className="w-full bg-zinc-950 border border-zinc-800 rounded-md px-2 py-1.5 text-zinc-200"
+          >
+            <option value="">Copy settings from...</option>
+            {images.map((i) => (
+              <option key={i.name} value={i.name}>
+                {i.name}
+              </option>
+            ))}
+          </select>
+          <button
+            disabled={busy || !source || copyTargets.length === 0}
+            onClick={() => whileBusy(() => onCopyEffects(source, copyTargets))}
+            className="w-full py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white font-medium"
+          >
+            Apply to {copyTargets.length} image(s)
+          </button>
+        </section>
+
         {/* Rotate & Flip */}
         <section className="space-y-2">
           <h3 className="font-semibold text-zinc-300 uppercase tracking-wider text-[11px]">

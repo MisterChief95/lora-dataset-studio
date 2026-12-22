@@ -39,6 +39,7 @@ import { SettingsView } from './components/SettingsView';
 import { TransformPanel } from './components/TransformPanel';
 import {
   DEFAULT_CHROMA_KEY,
+  DEFAULT_COLOR_ADJUST,
   DEFAULT_EDIT_STATE,
   type AppSettings,
   type AppView,
@@ -112,6 +113,7 @@ export default function App() {
   const [exportAutoRename, setExportAutoRename] = useState(false);
   const [exportPrefix, setExportPrefix] = useState('');
   const [exportMaskSuffix, setExportMaskSuffix] = useState('_mask');
+  const [exportMaskFolder, setExportMaskFolder] = useState(false);
   const [exportFormat, setExportFormat] = useState<'png' | 'jpg' | 'webp'>('png');
 
   // Editor state
@@ -119,6 +121,7 @@ export default function App() {
   const [tool, setTool] = useState<EditorTool>('crop');
   const [aspectRatio, setAspectRatio] = useState<number | null>(null);
   const [undoStack, setUndoStack] = useState<Record<string, Partial<ImageEditState>[]>>({});
+  const [redoStack, setRedoStack] = useState<Record<string, Partial<ImageEditState>[]>>({});
   const [backgrounds, setBackgrounds] = useState<BackgroundItem[]>([]);
   const [showOriginalPreview, setShowOriginalPreview] = useState(false);
 
@@ -250,7 +253,16 @@ export default function App() {
     [persistProjectPrefsDebounced, captionCfg, thumbSize, exportAutoRename, exportPrefix],
   );
 
-  // Saved at once, not debounced: exports read the format from the project file
+  // Saved at once, not debounced: exports read these from the project file
+  const updateExportMaskFolder = useCallback(async (maskFolder: boolean) => {
+    try {
+      await api.saveProjectPreferences({ export_mask_folder: maskFolder });
+      setExportMaskFolder(maskFolder);
+    } catch (err) {
+      showError(err);
+    }
+  }, []);
+
   const updateExportFormat = useCallback(async (format: 'png' | 'jpg' | 'webp') => {
     try {
       await api.saveProjectPreferences({ export_format: format });
@@ -394,9 +406,11 @@ export default function App() {
     setExportPrefix(data.export_prefix ?? '');
     setExportMaskSuffix(data.export_mask_suffix ?? '_mask');
     setExportFormat(data.export_format ?? 'png');
+    setExportMaskFolder(data.export_mask_folder ?? false);
     setMaskCacheKeys({});
     setView('gallery');
     setUndoStack({});
+    setRedoStack({});
     setStrokes([]);
     refreshProjects();
     refreshBackgrounds();
@@ -728,6 +742,7 @@ export default function App() {
           ...u,
           [name]: [...(u[name] ?? []).slice(-29), inverse],
         }));
+        setRedoStack((r) => ({ ...r, [name]: [] }));
       }
 
       setImages((list) =>
@@ -744,33 +759,37 @@ export default function App() {
     [selectedImage, persistStateDebounced],
   );
 
-  const handleUndo = () => {
+  // Apply the newest patch of one history and push what it replaced onto the other
+  const stepHistory = (
+    from: Record<string, Partial<ImageEditState>[]>,
+    setFrom: typeof setUndoStack,
+    setTo: typeof setUndoStack,
+  ) => {
     if (!selectedImage) return;
     const name = selectedImage.name;
-    const history = undoStack[name] ?? [];
+    const history = from[name] ?? [];
     if (history.length === 0) return;
-    const restored: ImageEditState = {
-      ...selectedImage.state,
-      ...history[history.length - 1],
-      exported: false,
-    };
+    const patch = history[history.length - 1];
+    const current = selectedImage.state;
+    const replaced = Object.fromEntries(
+      (Object.keys(patch) as (keyof ImageEditState)[]).map((k) => [k, current[k]]),
+    ) as Partial<ImageEditState>;
+    const restored: ImageEditState = { ...current, ...patch, exported: false };
     const orientChanged =
-      restored.rotate90 !== selectedImage.state.rotate90 ||
-      restored.flip_h !== selectedImage.state.flip_h ||
-      restored.flip_v !== selectedImage.state.flip_v ||
-      restored.straighten !== selectedImage.state.straighten;
-    setUndoStack((u) => ({ ...u, [name]: history.slice(0, -1) }));
+      restored.rotate90 !== current.rotate90 ||
+      restored.flip_h !== current.flip_h ||
+      restored.flip_v !== current.flip_v ||
+      restored.straighten !== current.straighten;
+    setFrom((h) => ({ ...h, [name]: history.slice(0, -1) }));
+    setTo((h) => ({ ...h, [name]: [...(h[name] ?? []), replaced] }));
     setImages((list) =>
       list.map((item) => (item.name === name ? { ...item, state: restored } : item)),
     );
-    persistStateDebounced(
-      name,
-      { ...history[history.length - 1], exported: false },
-      true,
-      orientChanged,
-      orientChanged,
-    );
+    persistStateDebounced(name, { ...patch, exported: false }, true, orientChanged, orientChanged);
   };
+
+  const handleUndo = () => stepHistory(undoStack, setUndoStack, setRedoStack);
+  const handleRedo = () => stepHistory(redoStack, setRedoStack, setUndoStack);
 
   const handleResetEdits = () => {
     if (!selectedImage) return;
@@ -929,10 +948,11 @@ export default function App() {
 
       if (e.key === 'ArrowLeft') navigate(-1);
       else if (e.key === 'ArrowRight') navigate(1);
+      else reviewShortcut(e);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [navigate, view, tool, bgImageActive, selectedImage, handleBgTransformChange]);
+  }); // no dependency list: the shortcuts need the current handlers
 
   const awaitPendingMaskSaves = useCallback(async () => {
     await canvasRef.current?.flushTrainingMask();
@@ -1394,6 +1414,109 @@ export default function App() {
     });
   };
 
+  // Images changed by a bulk edit have stale per-image history
+  const dropHistory = (names: string[]) => {
+    const forget = (h: Record<string, Partial<ImageEditState>[]>) =>
+      Object.fromEntries(Object.entries(h).filter(([name]) => !names.includes(name)));
+    setUndoStack(forget);
+    setRedoStack(forget);
+  };
+
+  const applyCaptions = (captions: Record<string, string>) =>
+    setImages((list) =>
+      list.map((item) =>
+        item.name in captions ? { ...item, state: { ...item.state, caption: captions[item.name] } } : item,
+      ),
+    );
+
+  const handleRenameTag = async (tag: string, replacement: string, names: string[]) => {
+    try {
+      await flushStateSaves();
+      const res = await api.mergeTags({ [tag]: replacement }, names);
+      applyCaptions(res.captions);
+      setPageFilter((f) => ({ ...f, tag: replacement || null }));
+      showStatus(
+        replacement
+          ? `Renamed "${tag}" to "${replacement}" in ${res.updated_count} caption(s)`
+          : `Removed "${tag}" from ${res.updated_count} caption(s)`,
+      );
+      await refreshHealth();
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handleSetExcluded = async (names: string[], excluded: boolean) => {
+    try {
+      await flushStateSaves();
+      const res = await api.setExcluded(names, excluded);
+      setImages((list) =>
+        list.map((item) =>
+          res.names.includes(item.name) ? { ...item, state: { ...item.state, excluded } } : item,
+        ),
+      );
+      showStatus(`${excluded ? 'Excluded' : 'Restored'} ${res.updated_count} image(s)`);
+      await refreshHealth();
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handleCopyEffects = async (sourceName: string, names: string[]) => {
+    try {
+      await flushStateSaves();
+      const source = imagesRef.current.find((i) => i.name === sourceName);
+      if (!source) return;
+      const effects = {
+        color_adjust: source.state.color_adjust ?? DEFAULT_COLOR_ADJUST,
+        chroma_key: source.state.chroma_key ?? DEFAULT_CHROMA_KEY,
+      };
+      const res = await api.copyEffects(names, effects);
+      setImages((list) =>
+        list.map((item) =>
+          res.updated_images.includes(item.name)
+            ? { ...item, state: { ...item.state, ...effects, exported: false } }
+            : item,
+        ),
+      );
+      setCacheKeys((k) => {
+        const next = { ...k };
+        for (const n of res.updated_images) next[n] = (next[n] ?? 0) + 1;
+        return next;
+      });
+      dropHistory(res.updated_images);
+      showStatus(`Copied color & chroma key from ${sourceName} to ${res.updated_count} image(s)`);
+      await refreshHealth();
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handleUndoBulk = async () => {
+    try {
+      await awaitPendingMaskSaves();
+      await flushStateSaves();
+      const res = await api.undoBulkEdit();
+      const names = Object.keys(res.states);
+      setImages((list) =>
+        list.map((item) => (item.name in res.states ? { ...item, state: res.states[item.name] } : item)),
+      );
+      const bump = (k: Record<string, number>) => {
+        const next = { ...k };
+        for (const n of names) next[n] = (next[n] ?? 0) + 1;
+        return next;
+      };
+      setCacheKeys(bump);
+      setMaskCacheKeys(bump);
+      dropHistory(names);
+      const skipped = res.skipped_count ? ` (${res.skipped_count} changed since and left alone)` : '';
+      showStatus(`Undid ${res.label} on ${res.restored_count} image(s)${skipped}`);
+      await refreshHealth();
+    } catch (err) {
+      showError(err);
+    }
+  };
+
   const handleFindReplace = async (
     find: string,
     replace: string,
@@ -1401,6 +1524,7 @@ export default function App() {
     names: string[] | null = null,
   ) => {
     try {
+      await flushStateSaves();
       const res = await api.batchFindReplace(find, replace, caseSensitive, names);
       setImages((list) =>
         list.map((item) =>
@@ -1410,6 +1534,7 @@ export default function App() {
         ),
       );
       showStatus(`Updated captions in ${res.updated_count} images`);
+      await refreshHealth();
     } catch (err) {
       showError(err);
     }
@@ -1421,6 +1546,7 @@ export default function App() {
     names: string[] | null = null,
   ) => {
     try {
+      await flushStateSaves();
       const res = await api.bulkEditTags(action, tags, names);
       setImages((list) =>
         list.map((item) =>
@@ -1430,6 +1556,7 @@ export default function App() {
         ),
       );
       showStatus(`Bulk tag edit updated ${res.updated_count} image(s)`);
+      await refreshHealth();
     } catch (err) {
       showError(err);
     }
@@ -1438,6 +1565,7 @@ export default function App() {
   const handleBulkTransform = async (req: BulkTransformRequest) => {
     try {
       await awaitPendingMaskSaves(); // a mask retried after a rotate or flip would be mapped wrongly
+      await flushStateSaves();
       const res = await api.bulkTransform(req);
       setImages((list) =>
         list.map((item) =>
@@ -1454,7 +1582,9 @@ export default function App() {
           return next;
         });
       }
+      dropHistory(changedNames);
       showStatus(`Bulk transform updated ${res.updated_count} image(s)`);
+      await refreshHealth();
     } catch (err) {
       showError(err);
     }
@@ -1519,6 +1649,31 @@ export default function App() {
     showStatus(
       nextState.excluded ? `Excluded ${name} from dataset` : `Restored ${name} to dataset`,
     );
+  };
+
+  const reviewShortcut = (e: KeyboardEvent) => {
+    if (!selectedImage || e.repeat || e.altKey) return;
+    const key = e.key.toLowerCase();
+    if (e.ctrlKey || e.metaKey) {
+      const redo = key === 'y' || (key === 'z' && e.shiftKey);
+      if (key !== 'z' && !redo) return;
+      e.preventDefault();
+      // Undo whatever the active tool edits
+      if (tool === 'train-mask') {
+        if (redo) canvasRef.current?.redoTrainingMask();
+        else canvasRef.current?.undoTrainingMask();
+      } else if (tool === 'mask') {
+        if (!redo) setStrokes((s) => s.slice(0, -1));
+      } else if (redo) handleRedo();
+      else handleUndo();
+      return;
+    }
+    const tab = (['transform', 'color', 'inpaint', 'mask', 'caption'] as const)[Number(e.key) - 1];
+    if (tab) selectTab(tab);
+    else if (key === 'x') handleToggleExclude(selectedImage.name);
+    else if (e.key === 'Delete' && window.confirm(`Move ${selectedImage.name} to the Recycle Bin?`)) {
+      void handleDeleteImage();
+    }
   };
 
   const handleSaveAndNext = async () => {
@@ -1743,6 +1898,8 @@ export default function App() {
           exportAutoRename={exportAutoRename}
           exportPrefix={exportPrefix}
           exportMaskSuffix={exportMaskSuffix}
+          exportMaskFolder={exportMaskFolder}
+          onExportMaskFolderChange={updateExportMaskFolder}
           onExportRenameChange={updateExportRename}
           exportFormat={exportFormat}
           onExportFormatChange={updateExportFormat}
@@ -1764,6 +1921,8 @@ export default function App() {
           thumbFit={settings.thumbnail_fit ?? 'cover'}
           onThumbSizeChange={updateThumbSize}
           onBulkTransform={handleBulkTransform}
+          onSetExcluded={handleSetExcluded}
+          onCopyEffects={handleCopyEffects}
           onOpenImage={handleOpenImageInEditor}
         />
       ) : view === 'bulk-tags' ? (
@@ -1781,6 +1940,7 @@ export default function App() {
           captioning={captioning}
           onBatchCaption={handleBatchCaption}
           onBulkAction={handleBulkTagAction}
+          onRenameTag={handleRenameTag}
           onFindReplace={handleFindReplace}
           onOpenImage={handleOpenImageInEditor}
         />
@@ -1885,6 +2045,17 @@ export default function App() {
 
             {selectedImage && (
               <div className="flex items-center gap-2 text-xs text-zinc-400">
+                <button
+                  onClick={() => handleToggleExclude(selectedImage.name)}
+                  title="Exclude from / restore to the dataset (X)"
+                  className={`px-2 py-0.5 rounded font-medium ${
+                    selectedImage.state.excluded
+                      ? 'bg-red-600/90 text-white hover:bg-red-500'
+                      : 'bg-zinc-800 text-zinc-300 hover:bg-zinc-700'
+                  }`}
+                >
+                  {selectedImage.state.excluded ? 'Excluded' : 'Exclude'}
+                </button>
                 <button
                   onClick={() => navigate(-1)}
                   className="p-1 rounded hover:bg-zinc-800 text-zinc-300"
@@ -2178,8 +2349,18 @@ export default function App() {
               )}
             </div>
           )}
+          {health?.undo_label && (
+            <button
+              onClick={handleUndoBulk}
+              disabled={captioning || exporting}
+              title="Revert the last bulk edit, including ones made through MCP"
+              className="shrink-0 px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-zinc-200"
+            >
+              Undo {health.undo_label}
+            </button>
+          )}
           <span className="text-zinc-500 shrink-0 hidden sm:inline">
-            ←/→ Navigate · Ctrl+Enter Save Caption
+            ←/→ Navigate · X Exclude · Del Delete · Ctrl+Z/Y Undo · 1–5 Tabs · Ctrl+Enter Save Caption
           </span>
         </footer>
       )}

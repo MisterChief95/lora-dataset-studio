@@ -56,9 +56,11 @@ from image_ops import (
     inset_crop_box,
     is_actually_exported,
     is_anchored,
+    is_export_file,
     list_images,
     load_manifest,
     load_oriented_image,
+    mask_path_for,
     output_size,
     map_mask_to_source_space,
     render_mask_shapes,
@@ -492,6 +494,7 @@ class ProjectPreferencesRequest(BaseModel):
     export_auto_rename: bool | None = None
     export_prefix: str | None = None
     export_mask_suffix: str | None = None
+    export_mask_folder: bool | None = None
     export_format: Literal["png", "jpg", "webp"] | None = None
 
 
@@ -508,6 +511,7 @@ class BatchExportRequest(_StrictRequest):
     rename_prefix: str | None = None
     mode: ExportMode = "all"
     mask_suffix: str | None = None
+    mask_folder: bool | None = None  # None: the project's setting
 
 
 class PutMaskRequest(BaseModel):
@@ -811,6 +815,7 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
         "export_auto_rename": project_record.export_auto_rename,
         "export_prefix": project_record.export_prefix,
         "export_mask_suffix": project_record.export_mask_suffix,
+        "export_mask_folder": project_record.export_mask_folder,
         "export_format": project_record.export_format,
         "images": images,
     }
@@ -858,6 +863,7 @@ def update_project_preferences(req: ProjectPreferencesRequest) -> dict[str, Any]
         export_auto_rename=req.export_auto_rename,
         export_prefix=req.export_prefix,
         export_mask_suffix=clean_mask_suffix,
+        export_mask_folder=req.export_mask_folder,
         export_format=req.export_format,
     )
     return {
@@ -866,6 +872,7 @@ def update_project_preferences(req: ProjectPreferencesRequest) -> dict[str, Any]
         "export_auto_rename": record.export_auto_rename,
         "export_prefix": record.export_prefix,
         "export_mask_suffix": record.export_mask_suffix,
+        "export_mask_folder": record.export_mask_folder,
         "export_format": record.export_format,
     }
 
@@ -1201,12 +1208,12 @@ def _cleanup_image_artifacts(
                 if not state.exported_mask_file:
                     mask_suffix = _project_mask_suffix(out_dir)
                     exp_mask = (exp_path.parent / f"{exp_path.stem}{mask_suffix}.png").resolve()
-                    if exp_mask.is_relative_to(exp_root) and exp_mask.is_file() and _norm_path_key(exp_mask) not in recorded:
+                    if is_export_file(out_dir, exp_mask) and exp_mask.is_file() and _norm_path_key(exp_mask) not in recorded:
                         exp_mask.unlink()
                         deleted.append(exp_mask.relative_to(out_root).as_posix())
         if state.exported_mask_file:
             exp_mask = (out_dir / state.exported_mask_file).resolve()
-            if exp_mask.is_relative_to(exp_root) and exp_mask.is_file():
+            if is_export_file(out_dir, exp_mask) and exp_mask.is_file():
                 exp_mask.unlink()
                 deleted.append(exp_mask.relative_to(out_root).as_posix())
 
@@ -1334,6 +1341,7 @@ class _ExportJob:
     ws: OpenedWorkspace
     mode: ExportMode
     mask_suffix: str
+    mask_folder: bool
     targets: list[tuple[Path, str]]
     stems: dict[str, str | None]  # filename stem override per source key
     planned_images: dict[str, str]  # normalized output path -> source key
@@ -1370,6 +1378,7 @@ def _plan_export(
     names: list[str] | None = None,
     auto_rename: bool | None = None,
     rename_prefix: str | None = None,
+    mask_folder: bool | None = None,
 ) -> _ExportJob:
     images = _workspace_images()
     paths = [(p, rel) for rel, p in images.items()]
@@ -1449,9 +1458,13 @@ def _plan_export(
                 if exported and (ws.out_dir / exported).is_file():
                     planned.setdefault(_norm_path_key(ws.out_dir / exported), rel)
 
+    if mask_folder is None:
+        settings_record = _project_record(ws.out_dir)
+        mask_folder = bool(settings_record and settings_record.export_mask_folder)
     return _ExportJob(
         ws=ws,
         mode=mode,
+        mask_folder=mask_folder,
         mask_suffix=sanitize_mask_suffix(mask_suffix) if mask_suffix is not None else _project_mask_suffix(ws.out_dir),
         targets=targets,
         stems=stems,
@@ -1473,7 +1486,13 @@ def _export_one(job: _ExportJob, path: Path, rel: str) -> tuple[Path | None, Pat
 
     if job.mode != "tags" and resolve_mask_path(out_dir, state.mask_file) is not None:
         planned_mask = expected_mask_export_path(
-            path, out_dir, state, rel_dir=rel_dir, override_stem=stem, mask_suffix=job.mask_suffix
+            path,
+            out_dir,
+            state,
+            rel_dir=rel_dir,
+            override_stem=stem,
+            mask_suffix=job.mask_suffix,
+            mask_folder=job.mask_folder,
         )
         collision = _check_mask_collision(rel, planned_mask, job.planned_images, job.planned_masks)
         if collision:
@@ -1481,7 +1500,14 @@ def _export_one(job: _ExportJob, path: Path, rel: str) -> tuple[Path | None, Pat
         job.planned_masks[_norm_path_key(planned_mask)] = rel
 
     out_img, out_cap, out_mask, size = export_image(
-        path, out_dir, state, rel_dir=rel_dir, override_stem=stem, mode=job.mode, mask_suffix=job.mask_suffix
+        path,
+        out_dir,
+        state,
+        rel_dir=rel_dir,
+        override_stem=stem,
+        mode=job.mode,
+        mask_suffix=job.mask_suffix,
+        mask_folder=job.mask_folder,
     )
     try:
         with ws.edit(rel) as live:
@@ -1552,7 +1578,7 @@ def _settle_export(
     if job.mode != "tags":
         stale.append(live.exported_mask_file)
         if out_mask is None:
-            stale.append(f"{new_stem}{job.mask_suffix}.png")
+            stale.append(str(mask_path_for(target, job.ws.out_dir, job.mask_suffix, job.mask_folder)))
 
     caption = f"{new_stem}.txt"
     if (job.mode in ("all", "tags") and out_cap is None) or (
@@ -1576,11 +1602,10 @@ def _settle_export(
             stale.append(f"{old_stem}.txt")
 
     recorded = {key(f) for o in others for f in (o.exported_file, o.exported_mask_file) if f}
-    exp_root = export_dir(job.ws.out_dir).resolve()
     for file in filter(None, stale):
         path = (out_root / file).resolve()
         path_key = os.path.normcase(str(path))
-        if path.is_relative_to(exp_root) and path_key not in job.written and path_key not in recorded:
+        if is_export_file(job.ws.out_dir, path) and path_key not in job.written and path_key not in recorded:
             path.unlink(missing_ok=True)
 
 
@@ -1588,7 +1613,6 @@ def _remove_excluded_exports(ws: OpenedWorkspace) -> None:
     """Delete what the app exported for excluded images: the picture, its caption and its mask."""
     with session.lock:
         out_root = ws.out_dir.resolve()
-        exp_root = export_dir(ws.out_dir).resolve()
 
         def key(file: str) -> str:
             return os.path.normcase(os.path.normpath(os.path.join(out_root, file)))
@@ -1615,7 +1639,7 @@ def _remove_excluded_exports(ws: OpenedWorkspace) -> None:
                 # The picture goes last: if anything is locked it stays, and gets reported as left over
                 for file in filter(None, (sidecar, state.exported_mask_file, state.exported_file)):
                     path = Path(key(file))
-                    if not path.resolve().is_relative_to(exp_root) or key(file) in kept:
+                    if not is_export_file(ws.out_dir, path.resolve()) or key(file) in kept:
                         continue
                     if path.suffix == ".txt" and path.is_file():
                         text = path.read_text(encoding="utf-8", errors="replace").strip()
@@ -2749,7 +2773,14 @@ def get_dataset_overview() -> dict[str, Any]:
         "workspace_dir": str(ws),
         "output_dir": str(out),
         "preferences": record.model_dump(
-            include={"caption_config", "export_format", "export_auto_rename", "export_prefix", "export_mask_suffix"}
+            include={
+                "caption_config",
+                "export_format",
+                "export_auto_rename",
+                "export_prefix",
+                "export_mask_suffix",
+                "export_mask_folder",
+            }
         )
         if record
         else {},

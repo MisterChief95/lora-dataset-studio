@@ -48,6 +48,35 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  undoBulkEdit: () =>
+    request<{
+      label: string;
+      restored_count: number;
+      skipped_count: number;
+      states: Record<string, ImageEditState>;
+    }>('/api/bulk/undo', { method: 'POST' }),
+
+  mergeTags: (mapping: Record<string, string>, names: string[]) =>
+    request<{ updated_count: number; captions: Record<string, string> }>('/api/captions/merge-tags', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mapping, names }),
+    }),
+
+  setExcluded: (names: string[], excluded: boolean) =>
+    request<{ updated_count: number; names: string[] }>('/api/images/exclude', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ names, excluded }),
+    }),
+
+  copyEffects: (names: string[], source: Pick<ImageEditState, 'color_adjust' | 'chroma_key'>) =>
+    request<{ updated_count: number; updated_images: string[] }>('/api/effects/bulk', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ names, ...source }),
+    }),
+
   setProjectId: (id: string) => {
     projectId = id;
   },
@@ -104,6 +133,7 @@ export const api = {
     export_auto_rename?: boolean;
     export_prefix?: string;
     export_mask_suffix?: string;
+    export_mask_folder?: boolean;
     export_format?: 'png' | 'jpg' | 'webp';
   }) =>
     request<{
@@ -112,6 +142,7 @@ export const api = {
       export_auto_rename: boolean;
       export_prefix: string;
       export_mask_suffix: string;
+      export_mask_folder: boolean;
     }>(
       '/api/project/preferences',
       {
