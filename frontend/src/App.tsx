@@ -26,6 +26,7 @@ import { CaptionPanel } from './components/CaptionPanel';
 import { ColorPanel } from './components/ColorPanel';
 import {
   EditorCanvas,
+  isTextEntry,
   screenDeltaToBgOffsetDelta,
   type EditorCanvasHandle,
 } from './components/EditorCanvas';
@@ -62,8 +63,6 @@ import {
 
 // The server will never accept these, so retrying would block everything that waits for saves
 const isRejected = (err: unknown) => err instanceof ApiError && [403, 404, 422].includes(err.status);
-
-const NON_TEXT_INPUTS = ['button', 'checkbox', 'color', 'file', 'image', 'radio', 'range', 'reset', 'submit'];
 
 const DEFAULT_CAPTION_CFG: CaptionRequest = {
   mode: 'booru',
@@ -918,12 +917,9 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (view !== 'editor') return;
       const el = e.target as HTMLElement;
-      if (el?.tagName === 'TEXTAREA' || el?.tagName === 'SELECT' || el?.isContentEditable) return;
-      if (el instanceof HTMLInputElement) {
-        // Only text entry swallows every shortcut; a slider keeps just its arrow keys
-        if (!NON_TEXT_INPUTS.includes(el.type)) return;
-        if (el.type === 'range' && e.key.startsWith('Arrow')) return;
-      }
+      // Only text entry swallows every shortcut; a slider keeps just its arrow keys
+      if (isTextEntry(el)) return;
+      if (el instanceof HTMLInputElement && el.type === 'range' && e.key.startsWith('Arrow')) return;
 
       if (
         tool === 'bg-adjust' &&
