@@ -54,7 +54,7 @@ def main() -> int:
         # Only Vite listens on the network; it proxies API calls to the backend on this machine
         os.environ["LORA_STUDIO_ACCEPT_LAN"] = "1"
         frontend_cmd += ["--host", "0.0.0.0"]
-        print("LAN access is ON with no password. Other devices: http://<this PC's IP address>:5173")
+        print("LAN access is ON with no password: anyone on this network can open any folder on this PC. Other devices: http://<this PC's IP address>:5173")
     print("Press Ctrl+C to stop both servers.\n")
 
     procs = [

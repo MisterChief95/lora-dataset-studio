@@ -15,6 +15,7 @@ import threading
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -51,6 +52,7 @@ from image_ops import (
     get_image_size,
     inset_crop_box,
     is_actually_exported,
+    is_anchored,
     list_images,
     load_manifest,
     load_oriented_image,
@@ -60,6 +62,7 @@ from image_ops import (
     resolve_inpaint_path,
     resolve_mask_path,
     sanitize_mask_suffix,
+    save_image,
     save_manifest,
 )
 from inpaint import InpaintMethod, inpaint_service
@@ -68,6 +71,7 @@ from settings_store import (
     AppSettings,
     ProjectRecord,
     add_tags_to_caption,
+    atomic_path,
     filter_tags_from_caption,
     get_banned_tag_keys,
     load_settings,
@@ -105,6 +109,8 @@ _ALLOWED_ORIGINS = [
     "http://localhost:5173",
 ]
 _MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MiB
+# Checked before the body is read; room for a base64-encoded upload plus its JSON wrapper
+_MAX_BODY_BYTES = 75 * 1024 * 1024
 
 app.add_middleware(
     CORSMiddleware,
@@ -117,6 +123,11 @@ app.add_middleware(
 
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _ACCEPT_LAN = bool(os.environ.get("LORA_STUDIO_ACCEPT_LAN"))  # set by the launchers' --accept-lan flag
+
+# Per-request facts, set by _TrustedAccessMiddleware
+_remote_client: ContextVar[bool] = ContextVar("remote_client", default=False)
+_from_ui: ContextVar[bool] = ContextVar("from_ui", default=False)
+_expected_project: ContextVar[str | None] = ContextVar("expected_project", default=None)
 
 
 def _is_trusted_host(host: str | None) -> bool:
@@ -143,6 +154,29 @@ def _hostname(url: str) -> str | None:
         return None
 
 
+def _is_local_client(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return address in _LOCAL_HOSTS
+    return (getattr(ip, "ipv4_mapped", None) or ip).is_loopback
+
+
+def _is_own_origin(origin: str, host: str) -> bool:
+    """The app's own page. A trusted hostname is not enough: other servers on it have other ports."""
+    if origin in _ALLOWED_ORIGINS:
+        return True
+    try:
+        return urlsplit(origin).netloc.lower() == host.lower() and _is_trusted_host(_hostname(origin))
+    except ValueError:
+        return False
+
+
+def _require_local(what: str) -> None:
+    if _remote_client.get():
+        raise HTTPException(status_code=403, detail=f"{what} is only available on the computer running the app.")
+
+
 class _TrustedAccessMiddleware:
     """Refuse unknown Host headers, plus WebSockets and writes sent by other websites (CORS covers neither)."""
 
@@ -155,13 +189,21 @@ class _TrustedAccessMiddleware:
             return
         headers = {k: v.decode("latin-1") for k, v in scope["headers"]}
         writes = scope["type"] == "websocket" or scope["method"] not in ("GET", "HEAD", "OPTIONS")
-        if not _is_trusted_host(_hostname("//" + headers.get(b"host", ""))):
+        host = headers.get(b"host", "")
+        # Checked by address: a LAN device can put any name in its Host header
+        remote = _ACCEPT_LAN and not _is_local_client((scope.get("client") or ("",))[0])
+        length = headers.get(b"content-length", "")
+        _remote_client.set(remote)
+        _from_ui.set(b"x-project-id" in headers)
+        _expected_project.set((headers.get(b"x-project-id") or None) if writes else None)
+        if not _is_trusted_host(_hostname("//" + host)):
             error = Response("Host not allowed. To use the app from another device, start it with --accept-lan.", 400)
-        elif writes and b"origin" in headers and not _is_trusted_host(_hostname(headers[b"origin"])):
+        elif writes and b"origin" in headers and not _is_own_origin(headers[b"origin"], host):
             error = Response("Cross-origin request rejected.", 403)
-        elif _ACCEPT_LAN and scope["path"].startswith("/mcp") and (scope["client"] or ("",))[0] not in _LOCAL_HOSTS:
-            # Checked by address: a LAN device can put any name in its Host header
-            error = Response("MCP is only available on the computer running the app.", 403)
+        elif remote and scope["path"].startswith(("/mcp", "/api/dialog")):
+            error = Response("This is only available on the computer running the app.", 403)
+        elif length.isdigit() and int(length) > _MAX_BODY_BYTES:
+            error = Response("Request body is too large.", 413)
         else:
             await self.app(scope, receive, send)
             return
@@ -195,6 +237,7 @@ class OpenedWorkspace:
                 raise HTTPException(status_code=404, detail=f"Image was deleted while it was being processed: {name}")
             yield self.states.setdefault(name, ImageEditState())
             save_manifest(self.out_dir, self.states)
+            session.touch()
 
 
 class WorkspaceSession:
@@ -206,13 +249,26 @@ class WorkspaceSession:
         # One dict per output dir for the process lifetime, so a batch still running on a project
         # keeps sharing state with the UI after that project is rescanned or reopened.
         self._states_by_output: dict[Path, dict[str, ImageEditState]] = {}
+        # Counts changes made by anything but the UI, so an open page knows to reload
+        self.revision = 0
 
-    def open(self, workspace_dir: Path, output_dir: Path) -> None:
-        loaded = load_manifest(output_dir)
+    def open(self, workspace_dir: Path, output_dir: Path, backups: list[Path] | None = None) -> None:
+        loaded = load_manifest(output_dir, backups)
         states = self._states_by_output.setdefault(output_dir, {})
         states.clear()
         states.update(loaded)
         self.workspace_dir, self.output_dir, self.states = workspace_dir, output_dir, states
+        self.touch()
+
+    def touch(self) -> None:
+        if not _from_ui.get():
+            self.revision += 1
+
+    @property
+    def project_id(self) -> str | None:
+        if self.workspace_dir is None or self.output_dir is None:
+            return None
+        return hashlib.sha1(f"{self.workspace_dir}|{self.output_dir}".encode()).hexdigest()[:16]
 
     def current(self) -> OpenedWorkspace:
         with self.lock:
@@ -222,12 +278,18 @@ class WorkspaceSession:
     def require(self) -> tuple[Path, Path]:
         if self.workspace_dir is None or self.output_dir is None:
             raise HTTPException(status_code=400, detail="No workspace is currently open.")
+        # A page still showing another project must not write into this one
+        expected = _expected_project.get()
+        if expected is not None and expected != self.project_id:
+            raise HTTPException(status_code=409, detail="Another project was opened. Reload before making changes.")
         return self.workspace_dir, self.output_dir
 
     def resolve_source(self, name: str) -> Path:
         workspace_dir, out_dir = self.require()
         ws_root = workspace_dir.resolve()
         out_root = out_dir.resolve()
+        if is_anchored(name):
+            raise HTTPException(status_code=404, detail=f"Image not found: {name}")
         candidate = (ws_root / name).resolve()
         if (
             not candidate.is_relative_to(ws_root)
@@ -254,6 +316,7 @@ class WorkspaceSession:
     def persist(self) -> None:
         if self.output_dir is not None:
             save_manifest(self.output_dir, self.states)
+            self.touch()
 
 
 session = WorkspaceSession()
@@ -314,6 +377,7 @@ class ProjectPreferencesRequest(BaseModel):
 
 
 class BatchExportRequest(BaseModel):
+    project_id: str | None = None  # WebSocket clients, which cannot send headers
     names: list[str] | None = None
     auto_rename: bool = False
     rename_prefix: str = ""
@@ -348,6 +412,7 @@ class BackgroundUploadRequest(BaseModel):
 
 
 class BatchCaptionRequest(CaptionConfig):
+    project_id: str | None = None
     names: list[str] | None = None
     overwrite: bool = False
 
@@ -476,6 +541,8 @@ def health() -> dict[str, Any]:
     cuda, gpu_name, vram_mb = _gpu_status()
     return {
         "status": "ok",
+        "project_id": session.project_id,
+        "revision": session.revision,
         "cuda_available": cuda,
         "gpu_name": gpu_name,
         "vram_allocated_mb": vram_mb,
@@ -501,22 +568,38 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
             detail="Output directory cannot be the same as or an ancestor of the source workspace directory.",
         )
 
+    proj_file = out / "project.loraproj.json"
+    is_new_project = not proj_file.is_file()
+    owner = _project_record(out)
+    # Another dataset's captions and crops would be applied to this one, and pruning would delete them
+    if owner is not None and not out.is_relative_to(ws):
+        other = Path(owner.workspace_dir)
+        if os.path.normcase(str(other.resolve())) != os.path.normcase(str(ws)) and other.is_dir():
+            raise HTTPException(
+                status_code=409,
+                detail=f"This output folder belongs to another dataset ({other}). Choose a different output folder.",
+            )
+    export_folder_in_use = is_new_project and export_dir(out).is_dir() and any(export_dir(out).iterdir())
+
+    backups: list[Path] = []
     try:
-        session.open(ws, out)
+        session.open(ws, out, backups)
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Could not read the project's saved edits: {exc}") from exc
     app_settings = load_settings()
 
     claimed_exports = {os.path.normcase(st.exported_file) for st in session.states.values() if st.exported_file}
     live_keys: set[str] = set()
+    unreadable: list[str] = []
     images = []
     for path in list_images(ws, exclude_dir=out):
+        rel = path.relative_to(ws).as_posix()
+        live_keys.add(rel)
         try:
             w, h = get_image_size(path)
         except Exception:
+            unreadable.append(rel)
             continue
-        rel = path.relative_to(ws).as_posix()
-        live_keys.add(rel)
         rel_dir = path.relative_to(ws).parent
         state = session.states.get(rel)
         if state is None:
@@ -570,7 +653,18 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
         image_count=len(images),
     )
 
+    warnings = []
+    if backups:
+        warnings.append(f"The saved edits file was damaged; some edits are missing. A copy is at {backups[0]}")
+    if unreadable:
+        warnings.append(f"{len(unreadable)} image(s) could not be read and are not listed, e.g. {unreadable[0]}")
+    if export_folder_in_use:
+        warnings.append(f"{export_dir(out)} already has files. Exporting may overwrite files with the same names.")
+
     return {
+        "project_id": session.project_id,
+        "revision": session.revision,
+        "warnings": warnings,
         "project_name": project_record.name,
         "project_file": project_record.project_file,
         "workspace_dir": str(ws),
@@ -587,43 +681,33 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
     }
 
 
-def _project_mask_suffix(out_dir: Path) -> str:
+def _project_record(out_dir: Path) -> ProjectRecord | None:
     proj_file = out_dir / "project.loraproj.json"
     if proj_file.is_file():
         try:
-            rec = ProjectRecord.model_validate(json.loads(proj_file.read_text(encoding="utf-8")))
-            return sanitize_mask_suffix(rec.export_mask_suffix)
+            return ProjectRecord.model_validate(json.loads(proj_file.read_text(encoding="utf-8")))
         except Exception:
             pass
-    return sanitize_mask_suffix(load_settings().default_mask_suffix)
+    return None
+
+
+def _project_mask_suffix(out_dir: Path) -> str:
+    rec = _project_record(out_dir)
+    return sanitize_mask_suffix(rec.export_mask_suffix if rec else load_settings().default_mask_suffix)
 
 
 def _project_export_format(out_dir: Path) -> str:
-    proj_file = out_dir / "project.loraproj.json"
-    if proj_file.is_file():
-        try:
-            rec = ProjectRecord.model_validate(json.loads(proj_file.read_text(encoding="utf-8")))
-            if rec.export_format:
-                return rec.export_format
-        except Exception:
-            pass
-    return load_settings().default_output_format
+    rec = _project_record(out_dir)
+    return (rec and rec.export_format) or load_settings().default_output_format
 
 
 @app.put("/api/project/preferences")
 @_locked
 def update_project_preferences(req: ProjectPreferencesRequest) -> dict[str, Any]:
     ws, out = session.require()
-    proj_file = out / "project.loraproj.json"
-    proj_name = ws.name
-    image_count = len(session.states)
-    if proj_file.is_file():
-        try:
-            prev = ProjectRecord.model_validate(json.loads(proj_file.read_text(encoding="utf-8")))
-            proj_name = prev.name
-            image_count = prev.image_count or image_count
-        except Exception:
-            pass
+    prev = _project_record(out)
+    proj_name = prev.name if prev else ws.name
+    image_count = (prev and prev.image_count) or len(session.states)
     clean_mask_suffix = (
         re.sub(r'[\\/:*?"<>|]+', "_", req.export_mask_suffix).strip(" \t\r\n")
         if req.export_mask_suffix is not None
@@ -653,22 +737,15 @@ def update_project_preferences(req: ProjectPreferencesRequest) -> dict[str, Any]
 
 @app.post("/api/workspace/rescan")
 def rescan_workspace() -> dict[str, Any]:
+    _expected_project.set(None)  # rescanning is how a page catches up after a project switch
     ws, out = session.require()
     # Preserve existing project name if recorded
-    proj_file = out / "project.loraproj.json"
-    proj_name: str | None = None
-    if proj_file.is_file():
-        try:
-            proj_name = ProjectRecord.model_validate(
-                json.loads(proj_file.read_text(encoding="utf-8"))
-            ).name
-        except Exception:
-            pass
+    record = _project_record(out)
     return open_workspace(
         OpenWorkspaceRequest(
             workspace_dir=str(ws),
             output_dir=str(out),
-            project_name=proj_name,
+            project_name=record.name if record else None,
         )
     )
 
@@ -832,7 +909,8 @@ def get_thumbnail(name: str) -> Response:
     data = render_thumbnail_bytes(target, state=state, output_dir=out_dir)
     try:
         cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_file.write_bytes(data)
+        with atomic_path(cache_file) as tmp:
+            tmp.write_bytes(data)
     except Exception:
         pass
     return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
@@ -877,7 +955,7 @@ def _save_background_bytes(out_dir: Path, raw_bytes: bytes, filename: str) -> di
     safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", Path(filename).stem).strip("._") or "bg"
     saved_name = f"{safe_stem}_{digest}.jpg"
     dest = bg_dir / saved_name
-    rgb.save(dest, format="JPEG", quality=93)
+    save_image(rgb, dest, format="JPEG", quality=93)
     rel = dest.relative_to(out_dir).as_posix()
     return {"path": rel, "name": saved_name}
 
@@ -895,31 +973,55 @@ def upload_background(req: BackgroundUploadRequest) -> dict[str, Any]:
     return _save_background_bytes(out_dir, raw_bytes, req.filename)
 
 
+def _background_path(out_dir: Path, rel: str) -> Path:
+    if not is_anchored(rel):
+        target = (out_dir / rel).resolve()
+        if target.is_relative_to((out_dir / ".bg_cache").resolve()) and target.is_file():
+            return target
+    raise HTTPException(status_code=404, detail="Background not found")
+
+
 @app.get("/api/backgrounds/file/{rel:path}")
 def get_background_file(rel: str) -> Response:
     _, out_dir = session.require()
-    bg_root = (out_dir / ".bg_cache").resolve()
-    target = (out_dir / rel).resolve()
-    if not target.is_relative_to(bg_root) or not target.is_file():
-        raise HTTPException(status_code=404, detail="Background not found")
+    target = _background_path(out_dir, rel)
     return Response(content=target.read_bytes(), media_type="image/jpeg", headers={"Cache-Control": "public, max-age=3600"})
 
 
 @app.delete("/api/backgrounds/file/{rel:path}")
-def delete_background_file(rel: str) -> dict[str, Any]:
+@_locked
+def delete_background_file(rel: str, force: bool = Query(False)) -> dict[str, Any]:
     _, out_dir = session.require()
-    bg_root = (out_dir / ".bg_cache").resolve()
-    target = (out_dir / rel).resolve()
-    if not target.is_relative_to(bg_root) or not target.is_file():
-        raise HTTPException(status_code=404, detail="Background not found")
+    target = _background_path(out_dir, rel)
+    users = [
+        name
+        for name, state in session.states.items()
+        if state.chroma_key.bg_image and _norm_path_key(out_dir / state.chroma_key.bg_image) == _norm_path_key(target)
+    ]
+    if users and not force:
+        raise HTTPException(status_code=409, detail=f"Background is used by {len(users)} image(s).")
     target.unlink()
-    return {"deleted": rel}
+    for name in users:  # fall back to the background colour explicitly
+        state = session.states[name]
+        state.chroma_key = state.chroma_key.model_copy(update={"bg_image": None})
+        state.exported = False
+    if users:
+        session.persist()
+    return {"deleted": rel, "cleared": users}
 
 
 def _move_to_trash(path: Path) -> None:
     from send2trash import send2trash
 
     send2trash(str(path))
+
+
+def _discard(path: Path) -> None:
+    """Recycle a mask or inpaint: hand-made work, and its source image may be restored too."""
+    try:
+        _move_to_trash(path)
+    except Exception:
+        pass  # no recycle bin (network drive): keep the file rather than lose it
 
 
 def _cleanup_image_artifacts(
@@ -933,15 +1035,18 @@ def _cleanup_image_artifacts(
         return deleted
 
     out_root = out_dir.resolve()
-    cached_inpaint = resolve_inpaint_path(out_dir, state.inpainted_file)
-    if cached_inpaint is not None:
-        cached_inpaint.unlink()
-        deleted.append(cached_inpaint.relative_to(out_root).as_posix())
+    for cached in (resolve_inpaint_path(out_dir, state.inpainted_file), resolve_mask_path(out_dir, state.mask_file)):
+        if cached is not None:
+            _discard(cached)
+            deleted.append(cached.relative_to(out_root).as_posix())
 
-    cached_mask = resolve_mask_path(out_dir, state.mask_file)
-    if cached_mask is not None:
-        cached_mask.unlink()
-        deleted.append(cached_mask.relative_to(out_root).as_posix())
+    # Call after removing `state` from the manifest: files another image records are not this one's
+    recorded = {
+        _norm_path_key(out_dir / f)
+        for other in session.states.values()
+        for f in (other.exported_file, other.exported_mask_file)
+        if f
+    }
 
     if delete_exports:
         exp_root = export_dir(out_dir).resolve()
@@ -958,7 +1063,7 @@ def _cleanup_image_artifacts(
                 if not state.exported_mask_file:
                     mask_suffix = _project_mask_suffix(out_dir)
                     exp_mask = (exp_path.parent / f"{exp_path.stem}{mask_suffix}.png").resolve()
-                    if exp_mask.is_relative_to(exp_root) and exp_mask.is_file():
+                    if exp_mask.is_relative_to(exp_root) and exp_mask.is_file() and _norm_path_key(exp_mask) not in recorded:
                         exp_mask.unlink()
                         deleted.append(exp_mask.relative_to(out_root).as_posix())
         if state.exported_mask_file:
@@ -999,7 +1104,13 @@ def prune_orphans(req: PruneOrphansRequest | None = None) -> dict[str, Any]:
     delete_exports = True if req is None else req.delete_exports
 
     # Strict scan: an unreadable folder must abort, not orphan (and delete) its images' edits
-    live_keys = {p.relative_to(ws_root).as_posix() for p in list_images(ws, exclude_dir=out_dir, strict=True)}
+    try:
+        live_keys = {p.relative_to(ws_root).as_posix() for p in list_images(ws, exclude_dir=out_dir, strict=True)}
+    except OSError as exc:
+        raise HTTPException(status_code=409, detail=f"The source folder is not available: {exc}") from exc
+    if not live_keys and session.states:
+        # A drive that mounted empty looks exactly like every image having been deleted
+        raise HTTPException(status_code=409, detail="No images found in the source folder; not pruning everything.")
     orphan_keys = [k for k in list(session.states.keys()) if k not in live_keys]
 
     deleted_files: list[str] = []
@@ -1016,8 +1127,8 @@ def prune_orphans(req: PruneOrphansRequest | None = None) -> dict[str, Any]:
             if resolved is not None:
                 live_inpaints.add(resolved)
         for p in list(inpaint_root.rglob("*")):
-            if p.is_file() and p.resolve() not in live_inpaints:
-                p.unlink()
+            if p.is_file() and p.suffix != ".tmp" and p.resolve() not in live_inpaints:
+                _discard(p)
                 deleted_files.append(p.resolve().relative_to(out_root).as_posix())
 
     mask_root = (out_dir / ".mask_cache").resolve()
@@ -1028,8 +1139,8 @@ def prune_orphans(req: PruneOrphansRequest | None = None) -> dict[str, Any]:
             if resolved is not None:
                 live_masks.add(resolved)
         for p in list(mask_root.rglob("*")):
-            if p.is_file() and p.resolve() not in live_masks:
-                p.unlink()
+            if p.is_file() and p.suffix != ".tmp" and p.resolve() not in live_masks:
+                _discard(p)
                 deleted_files.append(p.resolve().relative_to(out_root).as_posix())
 
     if orphan_keys or deleted_files:
@@ -1057,14 +1168,18 @@ def purge_thumb_cache() -> dict[str, Any]:
 @_locked
 @_canonical_name
 def update_state(name: str, state: ImageEditState) -> dict[str, Any]:
+    """Update the fields present in the body; all others keep their value. Nested objects replace as a whole."""
     session.resolve_source(name)
-    # Preserve server-managed inpaint, mask & export pointers so stale/undo state saves never drop them
     existing = session.states.get(name)
+    changes = {field: getattr(state, field) for field in state.model_fields_set}
     if existing is not None:
-        state.inpainted_file = existing.inpainted_file
-        state.mask_file = existing.mask_file
-        state.exported_mask_file = existing.exported_mask_file
-        state.exported_file = existing.exported_file
+        # Server-managed inpaint, mask & export pointers: stale or undo saves never change them
+        for field in ("inpainted_file", "mask_file", "exported_mask_file", "exported_file"):
+            changes.pop(field, None)
+        state = existing.model_copy(update=changes)
+    if existing is None or state.upscale_model_path != existing.upscale_model_path:
+        if state.upscale_model_path:
+            _require_local("Choosing a custom upscaler model")
     session.states[name] = state
     session.persist()
     return {"name": name, "state": state.model_dump()}
@@ -1093,6 +1208,20 @@ class _ExportJob:
 
 class ExportCollisionError(ValueError):
     pass
+
+
+# Two exports at once clean up each other's files
+_export_lock = threading.Lock()
+
+
+@contextmanager
+def _exporting() -> Iterator[None]:
+    if not _export_lock.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail="Another export is still running.")
+    try:
+        yield
+    finally:
+        _export_lock.release()
 
 
 def _plan_export(
@@ -1469,11 +1598,12 @@ def export_single(
     mask_suffix: str | None = Query(None),
 ) -> dict[str, Any]:
     source = session.resolve_source(name)
-    job = _plan_export(session.current(), mode=mode, mask_suffix=mask_suffix, names=[name])
-    try:
-        out_img, out_cap, out_mask, size = _export_one(job, source, name)
-    except ExportCollisionError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    with _exporting():
+        job = _plan_export(session.current(), mode=mode, mask_suffix=mask_suffix, names=[name])
+        try:
+            out_img, out_cap, out_mask, size = _export_one(job, source, name)
+        except ValueError as exc:  # filename collision, missing background
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {
         "name": name,
         "mode": mode,
@@ -1488,8 +1618,12 @@ def export_single(
 
 @app.post("/api/export-all")
 def export_all(req: BatchExportRequest | None = None) -> dict[str, Any]:
-    req = req or BatchExportRequest()
-    job = _plan_export(session.current(), **req.model_dump())
+    with _exporting():
+        return _export_batch(req or BatchExportRequest())
+
+
+def _export_batch(req: BatchExportRequest) -> dict[str, Any]:
+    job = _plan_export(session.current(), **req.model_dump(exclude={"project_id"}))
     exported = 0
     masks_exported = 0
     errors: list[str] = []
@@ -1528,8 +1662,28 @@ async def export_all_ws(websocket: WebSocket) -> None:
         await websocket.close()
         return
 
+    if not _export_lock.acquire(blocking=False):
+        await websocket.send_json({"type": "error", "detail": "Another export is still running."})
+        await websocket.close()
+        return
     try:
-        job = await anyio.to_thread.run_sync(lambda: _plan_export(session.current(), **req.model_dump()))
+        _bind_project(req.project_id)
+        await _run_export_ws(websocket, req, cancel_event)
+    finally:
+        _export_lock.release()
+
+
+def _bind_project(project_id: str | None) -> None:
+    """The WebSocket form of the X-Project-Id header."""
+    _expected_project.set(project_id)
+    _from_ui.set(project_id is not None)
+
+
+async def _run_export_ws(websocket: WebSocket, req: BatchExportRequest, cancel_event: asyncio.Event) -> None:
+    try:
+        job = await anyio.to_thread.run_sync(
+            lambda: _plan_export(session.current(), **req.model_dump(exclude={"project_id"}))
+        )
     except Exception as exc:
         await websocket.send_json({"type": "error", "detail": getattr(exc, "detail", None) or str(exc)})
         await websocket.close()
@@ -1630,7 +1784,7 @@ def run_inpaint(name: str, req: InpaintRequest) -> dict[str, Any]:
     # Full filename + extension so a.jpg and a.png never share a cache entry
     out_file = ws.out_dir / ".inpaint_cache" / f"{name}.png"
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    result.save(out_file, format="PNG")
+    save_image(result, out_file, format="PNG")
     with ws.edit(name) as live:
         live.inpainted_file = out_file.relative_to(ws.out_dir).as_posix()
         live.exported = False
@@ -1685,7 +1839,7 @@ def _save_training_mask(
     cache_dir.mkdir(parents=True, exist_ok=True)
     # Include the full filename + extension so a.jpg and a.png never collide in .mask_cache
     out_file = cache_dir / f"{source.name}.png"
-    mask_l.convert("L").save(out_file, format="PNG")
+    save_image(mask_l.convert("L"), out_file, format="PNG")
     rel_path = out_file.relative_to(out_dir).as_posix()
 
     state.mask_file = rel_path
@@ -1752,6 +1906,7 @@ def put_training_mask(name: str, req: PutMaskRequest) -> dict[str, Any]:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid mask image data: {exc}") from exc
     elif req.file_path:
+        _require_local("Loading a mask from a file path")
         p = Path(req.file_path).expanduser().resolve()
         if not p.is_file():
             raise HTTPException(status_code=404, detail=f"Mask file not found: {p}")
@@ -1874,7 +2029,9 @@ def delete_training_mask(name: str) -> dict[str, Any]:
 
 
 # --- Phase 3: Auto-Captioning & Batch Caption Utilities ---
-def _caption_image(ws: OpenedWorkspace, path: Path, rel: str, cfg: CaptionConfig) -> dict[str, str]:
+def _caption_image(
+    ws: OpenedWorkspace, path: Path, rel: str, cfg: CaptionConfig, *, keep_existing: bool = False
+) -> dict[str, str]:
     """Caption one image and merge the result into its current state."""
     state = ws.snapshot(rel)
     img = load_oriented_image(resolve_inpaint_path(ws.out_dir, state.inpainted_file) or path)
@@ -1885,9 +2042,14 @@ def _caption_image(ws: OpenedWorkspace, path: Path, rel: str, cfg: CaptionConfig
     if load_settings().auto_filter_banned:
         result["caption"] = filter_tags_from_caption(result["caption"], (), precomputed_keys=get_banned_tag_keys())
     with ws.edit(rel) as live:
-        live.caption = merge_caption(live.caption, result["caption"], cfg.write_mode)
+        if not (keep_existing and live.caption.strip()):
+            live.caption = merge_caption(live.caption, result["caption"], cfg.write_mode)
         result["caption"] = live.caption
     return result
+
+
+def _keeps_existing_captions(req: BatchCaptionRequest) -> bool:
+    return req.write_mode == "replace" and not req.overwrite
 
 
 def _caption_targets(ws: OpenedWorkspace, req: BatchCaptionRequest) -> list[tuple[Path, str]]:
@@ -1898,7 +2060,7 @@ def _caption_targets(ws: OpenedWorkspace, req: BatchCaptionRequest) -> list[tupl
         state = ws.snapshot(rel)
         if rel not in allowed if allowed is not None else state.excluded:
             continue
-        if req.write_mode == "replace" and not req.overwrite and state.caption.strip():
+        if _keeps_existing_captions(req) and state.caption.strip():
             continue
         targets.append((path, rel))
     return targets
@@ -1917,7 +2079,8 @@ def caption_batch(req: BatchCaptionRequest) -> dict[str, Any]:
     captions: dict[str, str] = {}
     for path, rel in _caption_targets(ws, req):
         try:
-            captions[rel] = _caption_image(ws, path, rel, req)["caption"]
+            keep = _keeps_existing_captions(req)
+            captions[rel] = _caption_image(ws, path, rel, req, keep_existing=keep)["caption"]
         except Exception as exc:
             errors.append(f"{rel}: {exc}")
     return {"captioned_count": len(captions), "errors": errors, "captions": captions}
@@ -1936,6 +2099,7 @@ async def caption_batch_ws(websocket: WebSocket) -> None:
         await websocket.close()
         return
 
+    _bind_project(req.project_id)
     try:
         ws = await anyio.to_thread.run_sync(session.current)
         targets = await anyio.to_thread.run_sync(_caption_targets, ws, req)
@@ -1965,7 +2129,10 @@ async def caption_batch_ws(websocket: WebSocket) -> None:
             if cancel_event.is_set():
                 break
             try:
-                caption = (await anyio.to_thread.run_sync(_caption_image, ws, path, rel, req))["caption"]
+                result = await anyio.to_thread.run_sync(
+                    functools.partial(_caption_image, ws, path, rel, req, keep_existing=_keeps_existing_captions(req))
+                )
+                caption = result["caption"]
                 captioned += 1
                 await websocket.send_json(
                     {
@@ -2085,6 +2252,9 @@ def bulk_edit_captions(req: BulkTagRequest) -> dict[str, Any]:
 @_locked
 def bulk_transform(req: BulkTransformRequest) -> dict[str, Any]:
     ws, out_dir = session.require()
+    if req.upscale_model_path:
+        _require_local("Choosing a custom upscaler model")
+        ImageEditState(upscale_model_path=req.upscale_model_path)  # same path rules as single edits
     paths = list_images(ws, exclude_dir=out_dir)
     allowed = set(req.names) if req.names is not None else None
     updated = 0
@@ -2171,11 +2341,9 @@ def get_settings() -> dict[str, Any]:
 
 @app.put("/api/settings")
 def update_settings(settings: AppSettings) -> dict[str, Any]:
-    # Preserve recent_projects if caller omitted or sent stale list
-    existing = load_settings()
-    if not settings.recent_projects and existing.recent_projects:
-        settings.recent_projects = existing.recent_projects
-    saved = save_settings(settings)
+    """Update the fields present in the body. The recent-projects list is only changed by opening and removing."""
+    changes = {f: getattr(settings, f) for f in settings.model_fields_set - {"recent_projects"}}
+    saved = save_settings(load_settings().model_copy(update=changes))
     return saved.model_dump()
 
 

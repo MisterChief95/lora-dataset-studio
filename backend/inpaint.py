@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from gpu import model_lock
 from image_ops import ImageEditState
 
 InpaintMethod = Literal["opencv_telea", "opencv_ns", "lama", "sdxl"]
@@ -33,9 +34,10 @@ class InpaintService:
         return names
 
     def unload(self) -> list[str]:
-        unloaded = self.loaded_models
-        self._lama = None
-        self._sdxl = None
+        with model_lock:
+            unloaded = self.loaded_models
+            self._lama = None
+            self._sdxl = None
         gc.collect()
         try:
             import torch
@@ -93,9 +95,11 @@ class InpaintService:
         if method in ("opencv_telea", "opencv_ns"):
             result = self._run_opencv(rgb, mask, method, radius)
         elif method == "lama":
-            result = self._run_lama(rgb, mask)
+            with model_lock:
+                result = self._run_lama(rgb, mask)
         elif method == "sdxl":
-            result = self._run_sdxl(rgb, mask, prompt)
+            with model_lock:
+                result = self._run_sdxl(rgb, mask, prompt)
         else:
             raise ValueError(f"Unsupported inpaint method: {method}")
         if image.mode == "RGBA":

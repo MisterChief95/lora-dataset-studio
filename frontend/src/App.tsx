@@ -19,7 +19,7 @@ import {
   Tags,
   Trash2,
 } from 'lucide-react';
-import { api } from './api';
+import { api, ApiError } from './api';
 import { BulkTagsView } from './components/BulkTagsView';
 import { BulkTransformView } from './components/BulkTransformView';
 import { CaptionPanel } from './components/CaptionPanel';
@@ -103,6 +103,7 @@ export default function App() {
   const [cacheKeys, setCacheKeys] = useState<Record<string, number>>({});
   const [view, setView] = useState<AppView>('gallery');
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [recentProjects, setRecentProjects] = useState<ProjectRecord[]>([]);
   const [thumbSize, setThumbSize] = useState(190);
   const [exportAutoRename, setExportAutoRename] = useState(false);
@@ -143,8 +144,15 @@ export default function App() {
   const [maskSyncingImage, setMaskSyncingImage] = useState<string | null>(null);
   const maskOpSeqRef = useRef<Record<string, number>>({}); // per image
   const pendingStateSavesRef = useRef<
-    Record<string, { timer: number; reload: boolean; resolve: () => void }>
+    Record<string, { timer: number; reload: boolean; refresh: boolean; resolve: () => void; fire: () => void }>
   >({});
+  // Changed fields not yet accepted by the server, per image; a failed save stays here to be retried
+  const unsentRef = useRef<Record<string, Partial<ImageEditState>>>({});
+  const failedMasksRef = useRef<Record<string, string>>({});
+  const maskInFlightRef = useRef(0);
+  const projectRef = useRef<{ id: string | null; revision: number }>({ id: null, revision: 0 });
+  const resyncRef = useRef<(h: HealthInfo) => void>(() => {});
+  const settingsLoadedRef = useRef(false);
   const maskSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const stateSavePromiseRef = useRef<Promise<void>>(Promise.resolve());
   const maskSyncSeqRef = useRef(0);
@@ -249,14 +257,23 @@ export default function App() {
     }
   }, []);
 
+  const loadSettings = useCallback(async () => {
+    const loaded = await api.getSettings();
+    settingsLoadedRef.current = true;
+    setSettings(loaded);
+    setSettingsLoaded(true);
+  }, []);
+
   const refreshHealth = useCallback(async () => {
     try {
       const h = await api.health();
       setHealth(h);
+      if (!settingsLoadedRef.current) await loadSettings();
+      resyncRef.current(h);
     } catch {
       // backend may still be starting
     }
-  }, []);
+  }, [loadSettings]);
 
   const refreshProjects = useCallback(async () => {
     try {
@@ -275,9 +292,12 @@ export default function App() {
   useEffect(() => {
     refreshHealth();
     refreshProjects();
-    api.getSettings().then(setSettings).catch(() => {});
-    const id = window.setInterval(refreshHealth, 15000);
-    return () => window.clearInterval(id);
+    const id = window.setInterval(refreshHealth, 5000);
+    window.addEventListener('focus', refreshHealth);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('focus', refreshHealth);
+    };
   }, [refreshHealth, refreshProjects]);
 
   const showStatus = (msg: string) => {
@@ -351,6 +371,10 @@ export default function App() {
   }, []);
 
   const applyOpenedWorkspace = (data: WorkspaceInfo) => {
+    projectRef.current = { id: data.project_id, revision: data.revision };
+    api.setProjectId(data.project_id);
+    unsentRef.current = {};
+    failedMasksRef.current = {};
     setProjectName(data.project_name);
     setWorkspaceDir(data.workspace_dir);
     setOutputDir(data.output_dir);
@@ -373,6 +397,7 @@ export default function App() {
     refreshProjects();
     refreshBackgrounds();
     showStatus(`Loaded "${data.project_name}" (${data.images.length} images) → ${data.output_dir}`);
+    if (data.warnings?.length) showError(data.warnings.join(' '));
   };
 
   // Background work reports back by image name, so finish it before another project's images load
@@ -383,8 +408,19 @@ export default function App() {
     }
     if (prefsTimerRef.current) window.clearTimeout(prefsTimerRef.current);
     await pendingPrefsRef.current?.();
-    await awaitPendingMaskSaves();
-    await allStateSavesRef.current;
+    return flushAllOrDiscard();
+  };
+
+  const flushAllOrDiscard = async (): Promise<boolean> => {
+    try {
+      await awaitPendingMaskSaves();
+      await flushStateSaves();
+    } catch (err) {
+      showError(err);
+      if (!window.confirm('Some changes could not be saved. Discard them and continue?')) return false;
+      unsentRef.current = {};
+      failedMasksRef.current = {};
+    }
     return true;
   };
 
@@ -430,15 +466,34 @@ export default function App() {
     }
   };
 
-  const handleRescanWorkspace = async () => {
+  const handleRescanWorkspace = async (external = false) => {
     if (!workspaceDir || opening || captioning || exporting || inpainting || maskBusy) return;
     setOpening(true);
     setErrorMsg(null);
     try {
-      await awaitPendingMaskSaves();
-      await allStateSavesRef.current;
+      // After a switch elsewhere, unsaved edits belong to the other project and cannot be written
+      const switched = external && resyncTargetRef.current !== projectRef.current.id;
+      if (!switched && !(await flushAllOrDiscard())) return;
       const prevCount = images.length;
       const data = await api.rescanWorkspace();
+      if (data.project_id !== projectRef.current.id) {
+        applyOpenedWorkspace(data);
+        showStatus(`Another project was opened outside this window: now showing "${data.project_name}"`);
+        return;
+      }
+      projectRef.current.revision = data.revision;
+      setCacheKeys((prev) => {
+        const next: Record<string, number> = {};
+        for (const img of data.images) next[img.name] = (prev[img.name] ?? 0) + 1;
+        return next;
+      });
+      if (external) {
+        setMaskCacheKeys((prev) => {
+          const next = { ...prev };
+          for (const img of data.images) next[img.name] = (next[img.name] ?? 0) + 1;
+          return next;
+        });
+      }
       setOrphanCount(data.orphan_count ?? 0);
       setImages(data.images);
       setMaskCacheKeys((prev) => {
@@ -453,7 +508,11 @@ export default function App() {
       refreshProjects();
       const diff = data.images.length - prevCount;
       const diffNote = diff > 0 ? ` (+${diff} new)` : diff < 0 ? ` (${diff} removed)` : ' (no changes)';
-      showStatus(`Rescanned "${data.project_name}": ${data.images.length} images${diffNote}`);
+      showStatus(
+        external
+          ? 'Reloaded changes made outside this window'
+          : `Rescanned "${data.project_name}": ${data.images.length} images${diffNote}`,
+      );
     } catch (err) {
       showError(err);
     } finally {
@@ -463,6 +522,8 @@ export default function App() {
 
   const handleCloseProject = async () => {
     if (!(await readyToLeaveProject())) return;
+    projectRef.current = { id: null, revision: 0 };
+    api.setProjectId('');
     setProjectName(null);
     setWorkspaceDir(null);
     setOutputDir(null);
@@ -476,7 +537,7 @@ export default function App() {
   const persistStateDebounced = useCallback(
     (
       name: string,
-      nextState: ImageEditState,
+      patch: Partial<ImageEditState>,
       refreshThumb = false,
       reloadMaskAfterSave = false,
       immediate = false,
@@ -489,7 +550,9 @@ export default function App() {
         delete pendingStateSavesRef.current[name];
         superseded.resolve();
         reloadMaskAfterSave ||= superseded.reload;
+        refreshThumb ||= superseded.refresh;
       }
+      unsentRef.current[name] = { ...unsentRef.current[name], ...patch };
 
       let syncSeq = 0;
       let preFlush: Promise<void> = Promise.resolve();
@@ -508,15 +571,22 @@ export default function App() {
         })();
       }
 
-      const runSave = async () => {
+      const runSave = async (keepalive = false) => {
+        // Taken before any await, so later edits are sent by their own save
+        const body = unsentRef.current[name];
+        delete unsentRef.current[name];
+        const project = projectRef.current.id;
         if (reloadMaskAfterSave) {
           await preFlush;
         }
         try {
-          // A caption generated since this save was queued must not be overwritten with the old one
-          const caption =
-            imagesRef.current.find((i) => i.name === name)?.state.caption ?? nextState.caption;
-          await api.saveState(name, { ...nextState, caption });
+          if (body) {
+            // A caption generated since this save was queued must not be overwritten with the old one
+            if (body.caption !== undefined) {
+              body.caption = imagesRef.current.find((i) => i.name === name)?.state.caption ?? body.caption;
+            }
+            await api.saveState(name, body, keepalive);
+          }
           if (refreshThumb) {
             setCacheKeys((k) => ({ ...k, [name]: (k[name] ?? 0) + 1 }));
           }
@@ -524,6 +594,9 @@ export default function App() {
             setMaskCacheKeys((k) => ({ ...k, [name]: (k[name] ?? 0) + 1 }));
           }
         } catch (err) {
+          if (projectRef.current.id === project) {
+            unsentRef.current[name] = { ...body, ...unsentRef.current[name] };
+          }
           showError(err);
         } finally {
           if (reloadMaskAfterSave && maskSyncSeqRef.current === syncSeq) {
@@ -536,11 +609,21 @@ export default function App() {
         if (immediate) {
           void runSave().finally(resolve);
         } else {
-          const timer = window.setTimeout(() => {
+          const fire = (keepalive = false) => {
             delete pendingStateSavesRef.current[name];
-            void runSave().finally(resolve);
-          }, 250);
-          pendingStateSavesRef.current[name] = { timer, reload: reloadMaskAfterSave, resolve };
+            void runSave(keepalive).finally(resolve);
+          };
+          const timer = window.setTimeout(fire, 250);
+          pendingStateSavesRef.current[name] = {
+            timer,
+            reload: reloadMaskAfterSave,
+            refresh: refreshThumb,
+            resolve,
+            fire: () => {
+              window.clearTimeout(timer);
+              fire(true);
+            },
+          };
         }
       });
       stateSavePromiseRef.current = schedule;
@@ -548,6 +631,32 @@ export default function App() {
     },
     [],
   );
+
+  // Call before anything that reads state on the server. Throws if an edit still cannot be saved.
+  const flushStateSaves = useCallback(async () => {
+    await allStateSavesRef.current;
+    for (const [name, body] of Object.entries(unsentRef.current)) {
+      await api.saveState(name, body);
+      delete unsentRef.current[name];
+    }
+  }, []);
+
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      void canvasRef.current?.flushTrainingMask();
+      const pending = Object.values(pendingStateSavesRef.current);
+      pending.forEach((entry) => entry.fire());
+      void pendingPrefsRef.current?.();
+      const unsaved =
+        pending.length > 0 ||
+        maskInFlightRef.current > 0 ||
+        Object.keys(unsentRef.current).length > 0 ||
+        Object.keys(failedMasksRef.current).length > 0;
+      if (unsaved) e.preventDefault(); // the browser asks before closing, giving saves time to land
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
 
   const updateSelectedState = useCallback(
     (patch: Partial<ImageEditState>, pushUndo = true) => {
@@ -587,7 +696,7 @@ export default function App() {
       );
       persistStateDebounced(
         name,
-        next,
+        { ...patch, exported: false },
         visualChanged,
         orientationChanged,
         discreteOrientChanged,
@@ -617,7 +726,7 @@ export default function App() {
     );
     persistStateDebounced(
       name,
-      restored,
+      { ...history[history.length - 1], exported: false },
       true,
       orientChanged,
       orientChanged,
@@ -672,17 +781,30 @@ export default function App() {
 
   const handleDeleteBackground = async (path: string) => {
     try {
-      await api.deleteBackground(path);
+      await flushStateSaves();
+      const res = await api.deleteBackground(path).catch((err) => {
+        const inUse = err instanceof ApiError && err.status === 409;
+        if (!inUse) throw err;
+        const ok = window.confirm(`${err.message} Delete it anyway? They will use the background colour instead.`);
+        return ok ? api.deleteBackground(path, true) : null;
+      });
+      if (!res) return;
       await refreshBackgrounds();
-      if (selectedImage?.state.chroma_key?.bg_image === path) {
-        updateSelectedState({
-          chroma_key: {
-            ...DEFAULT_CHROMA_KEY,
-            ...selectedImage.state.chroma_key,
-            bg_image: null,
-          },
-        });
-      }
+      setImages((list) =>
+        list.map((item) =>
+          res.cleared.includes(item.name) && item.state.chroma_key
+            ? {
+                ...item,
+                state: { ...item.state, chroma_key: { ...item.state.chroma_key, bg_image: null }, exported: false },
+              }
+            : item,
+        ),
+      );
+      setCacheKeys((k) => {
+        const next = { ...k };
+        for (const n of res.cleared) next[n] = (next[n] ?? 0) + 1;
+        return next;
+      });
     } catch (err) {
       showError(err);
     }
@@ -776,6 +898,10 @@ export default function App() {
   const awaitPendingMaskSaves = useCallback(async () => {
     await canvasRef.current?.flushTrainingMask();
     await maskSaveQueueRef.current;
+    for (const [name, png] of Object.entries(failedMasksRef.current)) {
+      await api.saveTrainingMask(name, png, 'post_orientation');
+      delete failedMasksRef.current[name];
+    }
   }, []);
 
   const handleExportSingle = async () => {
@@ -783,7 +909,7 @@ export default function App() {
     setExporting(true);
     try {
       await awaitPendingMaskSaves();
-      await api.saveState(selectedImage.name, selectedImage.state);
+      await flushStateSaves();
       const res = await api.exportSingle(selectedImage.name);
       setImages((list) =>
         list.map((item) =>
@@ -814,9 +940,12 @@ export default function App() {
 
   const handleExportAll = async (mode: ExportMode = 'all') => {
     if (images.length === 0) return;
-    await awaitPendingMaskSaves();
-    if (selectedImage) {
-      await api.saveState(selectedImage.name, selectedImage.state).catch(() => {});
+    try {
+      await awaitPendingMaskSaves();
+      await flushStateSaves();
+    } catch (err) {
+      showError(err); // exporting now would write out the old edits
+      return;
     }
     const modeLabel =
       mode === 'tags'
@@ -865,6 +994,7 @@ export default function App() {
             rename_prefix: exportPrefix,
             mode,
             mask_suffix: exportMaskSuffix || '_mask',
+            project_id: projectRef.current.id,
           }),
         );
       };
@@ -942,7 +1072,9 @@ export default function App() {
       };
 
       ws.onclose = () => {
-        if (activeWsRef.current === ws) finish();
+        if (activeWsRef.current !== ws) return; // finished normally
+        showError('The connection closed before the job finished');
+        finish();
       };
     });
   };
@@ -954,7 +1086,7 @@ export default function App() {
     setInpainting(true);
     showStatus(`Running ${inpaintMethod} inpainting on ${selectedImage.name}...`);
     try {
-      await api.saveState(selectedImage.name, selectedImage.state);
+      await flushStateSaves();
       const res = await api.inpaint(
         selectedImage.name,
         maskPng,
@@ -1020,6 +1152,7 @@ export default function App() {
       const seq = maskOpSeqRef.current[targetName] ?? 0;
       const cancelled = () => (maskOpSeqRef.current[targetName] ?? 0) !== seq;
       const pendingStateSave = stateSavePromiseRef.current;
+      maskInFlightRef.current += 1;
       const run = maskSaveQueueRef.current.then(async () => {
         if (cancelled()) return;
         await pendingStateSave;
@@ -1027,6 +1160,7 @@ export default function App() {
         setSavingMask(true);
         try {
           const res = await api.saveTrainingMask(targetName, maskPngDataUrl, 'post_orientation');
+          delete failedMasksRef.current[targetName];
           if (cancelled()) return;
           setImages((list) =>
             list.map((item) =>
@@ -1043,12 +1177,17 @@ export default function App() {
             ),
           );
         } catch (err) {
+          if (!cancelled()) failedMasksRef.current[targetName] = maskPngDataUrl;
           showError(err);
         } finally {
           setSavingMask(false);
         }
       });
-      maskSaveQueueRef.current = run.catch(() => {});
+      maskSaveQueueRef.current = run
+        .catch(() => {})
+        .finally(() => {
+          maskInFlightRef.current -= 1;
+        });
       return run;
     },
     [],
@@ -1057,13 +1196,13 @@ export default function App() {
   const handleGenerateMaskFromChromaKey = async () => {
     if (!selectedImage) return;
     const targetName = selectedImage.name;
-    const currentState = selectedImage.state;
     maskOpSeqRef.current[targetName] = (maskOpSeqRef.current[targetName] ?? 0) + 1;
+    delete failedMasksRef.current[targetName];
     canvasRef.current?.cancelPendingTrainingMaskSave();
     setMaskBusy(true);
     try {
       await maskSaveQueueRef.current;
-      await api.saveState(targetName, currentState);
+      await flushStateSaves();
       const res = await api.createMaskFromChromaKey(targetName);
       setImages((list) =>
         list.map((item) => (item.name === targetName ? { ...item, state: res.state } : item)),
@@ -1081,6 +1220,7 @@ export default function App() {
     if (!selectedImage) return;
     const targetName = selectedImage.name;
     maskOpSeqRef.current[targetName] = (maskOpSeqRef.current[targetName] ?? 0) + 1;
+    delete failedMasksRef.current[targetName];
     canvasRef.current?.cancelPendingTrainingMaskSave();
     setMaskBusy(true);
     try {
@@ -1103,7 +1243,7 @@ export default function App() {
     setCaptioning(true);
     showStatus(`Loading model & captioning ${selectedImage.name}...`);
     try {
-      await api.saveState(selectedImage.name, selectedImage.state);
+      await flushStateSaves();
       const res = await api.caption(selectedImage.name, captionCfg);
       setImages((list) =>
         list.map((item) =>
@@ -1148,7 +1288,7 @@ export default function App() {
       };
 
       ws.onopen = () => {
-        ws.send(JSON.stringify({ ...captionCfg, overwrite, names }));
+        ws.send(JSON.stringify({ ...captionCfg, overwrite, names, project_id: projectRef.current.id }));
       };
 
       ws.onmessage = (ev) => {
@@ -1200,7 +1340,9 @@ export default function App() {
       };
 
       ws.onclose = () => {
-        if (activeWsRef.current === ws) finish();
+        if (activeWsRef.current !== ws) return; // finished normally
+        showError('The connection closed before the job finished');
+        finish();
       };
     });
   };
@@ -1311,7 +1453,7 @@ export default function App() {
     setImages((list) =>
       list.map((item) => (item.name === name ? { ...item, state: nextState } : item)),
     );
-    api.saveState(name, nextState).catch((err) => showError(err));
+    persistStateDebounced(name, { export_stem: exportStem, exported: false }, false, false, true);
     showStatus(exportStem ? `Set export name → ${exportStem}.${exportFormat}` : `Reset export name for ${name}`);
   };
 
@@ -1325,7 +1467,7 @@ export default function App() {
     setImages((list) =>
       list.map((item) => (item.name === name ? { ...item, state: nextState } : item)),
     );
-    api.saveState(name, nextState).catch((err) => showError(err));
+    persistStateDebounced(name, { excluded: nextState.excluded }, false, false, true);
     showStatus(
       nextState.excluded ? `Excluded ${name} from dataset` : `Restored ${name} to dataset`,
     );
@@ -1334,7 +1476,7 @@ export default function App() {
   const handleSaveAndNext = async () => {
     if (!selectedImage) return;
     try {
-      await api.saveState(selectedImage.name, selectedImage.state);
+      await flushStateSaves();
       showStatus(`Saved caption for ${selectedImage.name}`);
       navigate(1);
     } catch (err) {
@@ -1372,6 +1514,9 @@ export default function App() {
   };
 
   const handlePruneOrphans = async () => {
+    const question =
+      'Delete the saved edits, masks, inpaints and exported files of images that are no longer in the source folder?';
+    if (!window.confirm(question)) return;
     try {
       const res = await api.pruneOrphans(true);
       setOrphanCount(0);
@@ -1385,6 +1530,21 @@ export default function App() {
     } catch (err) {
       showError(err);
     }
+  };
+
+  const resyncTargetRef = useRef<string | null>(null);
+  resyncRef.current = (h) => {
+    const current = projectRef.current;
+    if (!current.id || !h.project_id) return;
+    if (h.project_id === current.id && h.revision === current.revision) return;
+    // Wait for local work to settle; the next poll tries again
+    if (captioning || exporting || inpainting || maskBusy || savingMask) return;
+    if (Object.keys(pendingStateSavesRef.current).length > 0) return;
+    // Don't reload over unsaved edits of this project (after a switch they have nowhere to go)
+    const unsaved = Object.keys(unsentRef.current).length + Object.keys(failedMasksRef.current).length;
+    if (h.project_id === current.id && unsaved > 0) return;
+    resyncTargetRef.current = h.project_id;
+    void handleRescanWorkspace(true);
   };
 
   const handleUnloadVram = async () => {
@@ -1423,7 +1583,7 @@ export default function App() {
               {projectName || 'Project'}
             </span>
             <button
-              onClick={handleRescanWorkspace}
+              onClick={() => handleRescanWorkspace()}
               disabled={opening || captioning || exporting || inpainting || maskBusy}
               className="flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 text-[11px] text-zinc-300 shrink-0"
               title="Rescan folder for newly added or removed images"
@@ -1568,6 +1728,7 @@ export default function App() {
       ) : view === 'settings' ? (
         <SettingsView
           settings={settings}
+          loaded={settingsLoaded}
           hasWorkspace={images.length > 0}
           orphanCount={orphanCount}
           onSave={handleSaveSettings}

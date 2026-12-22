@@ -57,6 +57,6 @@ if "%NEED_BUILD%"=="1" (
 if "%BUILD_ONLY%"=="1" exit /b 0
 
 echo Launching LoRA Dataset Studio at http://127.0.0.1:8000
-if "%HOST%"=="0.0.0.0" echo LAN access is ON with no password. Other devices: http://^<this PC's IP address^>:8000
+if "%HOST%"=="0.0.0.0" echo LAN access is ON with no password: anyone on this network can open any folder on this PC. Other devices: http://^<this PC's IP address^>:8000
 start "" http://127.0.0.1:8000
 uv run --project "%ROOT%backend" python -m uvicorn main:app --app-dir "%ROOT%backend" --host %HOST% --port 8000

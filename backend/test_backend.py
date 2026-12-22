@@ -943,7 +943,8 @@ def test_chroma_key_color_adjust_and_background_upload(tmp_path: Path, monkeypat
     assert mid_out.getpixel((1, 0))[0] > 165
 
     # Delete background
-    del_res = client.delete(f"/api/backgrounds/file/{bg_rel}")
+    assert client.delete(f"/api/backgrounds/file/{bg_rel}").status_code == 409  # still in use
+    del_res = client.delete(f"/api/backgrounds/file/{bg_rel}?force=true")
     assert del_res.status_code == 200
 
 
@@ -1162,7 +1163,7 @@ def test_delete_image_to_trash_and_prune_orphans(tmp_path: Path, monkeypatch):
     del_res = client.delete("/api/image/trash_me.png")
     assert del_res.status_code == 200
     assert del_res.json()["deleted"] == "trash_me.png"
-    assert len(trashed) == 1 and trashed[0].name == "trash_me.png"
+    assert trashed == [src_dir / "trash_me.png", (out_dir / ".inpaint_cache" / "trash_me.png").resolve()]
     assert not (src_dir / "trash_me.png").exists()
     assert not (out_dir / ".inpaint_cache" / "trash_me.png").exists()
     assert not (out_dir / "export" / "trash_me.png").exists()
@@ -2617,8 +2618,8 @@ def test_accept_lan_allows_local_network_devices_only(tmp_path: Path, monkeypatc
 
     monkeypatch.setattr(main, "_ACCEPT_LAN", True)
     assert {write(host) for host in [*lan_hosts, "127.0.0.1:8000"]} == {200}
-    # Vite dev server: the page is on the LAN address, but the proxied API host is local
-    assert write("127.0.0.1:8000", "http://192.168.1.20:5173") == 200
+    # The Vite dev proxy keeps the page's Host header, so dev mode is same-origin too
+    assert write("192.168.1.20:5173") == 200
     with client.websocket_connect(
         "/api/ws/export-all", headers={"Host": "192.168.1.20:8000", "Origin": "http://192.168.1.20:8000"}
     ) as ws:
@@ -2719,3 +2720,169 @@ def test_export_reports_captions_out_of_sync(tmp_path: Path, monkeypatch):
     _caption("a.png", caption="changed")
     assert _export_all(mode="images")["captions_out_of_sync"] == 1
     assert _export_all()["captions_out_of_sync"] == 0
+
+
+def test_network_paths_are_refused_before_touching_the_filesystem(tmp_path: Path, monkeypatch):
+    import main
+    from image_ops import is_anchored, load_manifest
+
+    src = _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    for bad in (r"\\host\share\x.png", "//host/share/x.png", r"C:\x.png", "/x.png"):
+        assert is_anchored(bad), bad
+    assert not is_anchored("sub/a.png")
+
+    # Resolving a UNC path already contacts the host, so resolve() must never see one
+    real_resolve = Path.resolve
+
+    def guarded(self: Path, *args, **kwargs):
+        assert "evil" not in str(self), f"resolved {self}"
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", guarded)
+    unc = "%5C%5Cevil%5Cshare%5Cx.png"
+    for url in (f"/api/image/{unc}", f"/api/thumbnail/{unc}", f"/api/backgrounds/file/{unc}"):
+        assert client.get(url).status_code == 404, url
+    body = {"inpainted_file": r"\\evil\share\x.png"}
+    assert client.put("/api/state/a.png", json=body).status_code == 422
+    assert client.put("/api/state/a.png", json={"upscale_model_path": "//evil/share/m.pth"}).status_code == 422
+
+    out = src / "output"
+    out.mkdir(exist_ok=True)
+    (out / ".studio_manifest.json").write_text(
+        '{"//evil/share/a.png": {}, "a.png": {"exported_file": "//evil/share/a.png", "caption": "kept"}}'
+    )
+    states = load_manifest(out)
+    assert list(states) == ["a.png"] and states["a.png"].exported_file is None
+    assert states["a.png"].caption == "kept"
+    assert main.session.project_id
+
+
+def test_writes_only_from_own_origin_and_current_project(tmp_path: Path, monkeypatch):
+    import main
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    other_port = {"Origin": "http://localhost:3000"}
+    assert client.post("/api/workspace/rescan", headers=other_port).status_code == 403
+    huge = {"Content-Length": str(main._MAX_BODY_BYTES + 1)}
+    assert client.post("/api/workspace/rescan", headers=huge).status_code == 413
+
+    health = client.get("/api/health").json()
+    ui = {"X-Project-Id": health["project_id"]}
+    assert client.put("/api/state/a.png", json={"caption": "from ui"}, headers=ui).status_code == 200
+    assert client.get("/api/health").json()["revision"] == health["revision"]  # the page's own edits
+    assert client.put("/api/state/a.png", json={"caption": "from agent"}).status_code == 200
+    assert client.get("/api/health").json()["revision"] > health["revision"]
+
+    stale = {"X-Project-Id": "0" * 16}
+    assert client.put("/api/state/a.png", json={"caption": "stale"}, headers=stale).status_code == 409
+    assert client.delete("/api/image/a.png", headers=stale).status_code == 409
+    assert client.post("/api/workspace/rescan", headers=stale).status_code == 200  # how a page catches up
+    with client.websocket_connect("/api/ws/export-all") as ws:
+        ws.send_json({"project_id": "0" * 16})
+        assert ws.receive_json()["type"] == "error"
+    assert main.session.states["a.png"].caption == "from agent"
+
+
+def test_partial_state_and_settings_updates_keep_the_rest(tmp_path: Path, monkeypatch):
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    assert client.put("/api/state/a.png", json={"caption": "keep me", "excluded": True}).status_code == 200
+    state = client.put("/api/state/a.png", json={"rotate90": 90}).json()["state"]
+    assert (state["caption"], state["excluded"], state["rotate90"]) == ("keep me", True, 90)
+
+    before = client.put("/api/settings", json={"banned_tags": ["x"]}).json()
+    after = client.put("/api/settings", json={"ui_font_scale": 110, "recent_projects": []}).json()
+    assert after["banned_tags"] == ["x"] and after["recent_projects"] == before["recent_projects"] != []
+
+
+def test_prune_refuses_when_the_source_folder_is_gone_or_empty(tmp_path: Path, monkeypatch):
+    src = _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    _caption("a.png", caption="precious")
+    (src / "a.png").rename(tmp_path / "moved.png")
+    assert client.post("/api/project/prune-orphans").status_code == 409  # empty
+    out = tmp_path / "out"
+    assert client.post("/api/workspace/open", json={"workspace_dir": str(src), "output_dir": str(out)}).status_code == 200
+    src.rename(tmp_path / "unplugged")
+    assert client.post("/api/project/prune-orphans").status_code == 409  # missing
+
+
+def test_two_datasets_cannot_share_an_output_folder(tmp_path: Path, monkeypatch):
+    src = _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    other = tmp_path / "other"
+    other.mkdir()
+    out = str(tmp_path / "shared_out")
+    assert client.post("/api/workspace/open", json={"workspace_dir": str(src), "output_dir": out}).status_code == 200
+    body = {"workspace_dir": str(other), "output_dir": out}
+    assert client.post("/api/workspace/open", json=body).status_code == 409
+    src.rename(tmp_path / "moved_ds")  # a moved dataset may take its output folder along
+    assert client.post("/api/workspace/open", json=body).status_code == 200
+
+
+def test_links_out_of_the_dataset_are_not_listed(tmp_path: Path, monkeypatch):
+    import subprocess
+    import sys
+
+    from image_ops import list_images
+
+    outside, ws = tmp_path / "private", tmp_path / "ws"
+    outside.mkdir()
+    ws.mkdir()
+    _make_image(outside / "secret.png", (16, 16))
+    _make_image(ws / "a.png", (16, 16))
+    for link, target in ((ws / "away", outside), (ws / "loop", ws)):
+        if sys.platform == "win32":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+        else:
+            link.symlink_to(target, target_is_directory=True)
+    assert [p.name for p in list_images(ws)] == ["a.png"]
+
+
+def test_batch_caption_keeps_a_caption_written_while_it_ran(tmp_path: Path, monkeypatch):
+    import main
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+
+    def slow_generate(image, cfg):
+        _caption("a.png", caption="typed by hand")
+        return {"caption": "from model", "booru": "", "natural": ""}
+
+    monkeypatch.setattr(main.caption_service, "generate", slow_generate)
+    assert client.post("/api/caption-batch", json={}).status_code == 200
+    assert main.session.states["a.png"].caption == "typed by hand"
+
+
+def test_merge_leaves_unrelated_captions_alone():
+    from settings_store import replace_tags_in_caption
+
+    natural = "a cat, a hat, a cat\ncat, hat"
+    assert replace_tags_in_caption(natural, {"dog": "puppy"}) == natural
+    assert replace_tags_in_caption(natural, {"hat": "cap"}) == "a cat, a hat, a cat\ncat, cap"
+    assert replace_tags_in_caption("red hair, crimson hair, x, x", {"crimson hair": "red hair"}) == "red hair, x, x"
+
+
+def test_lan_clients_cannot_reach_host_paths(tmp_path: Path, monkeypatch):
+    import main
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    monkeypatch.setattr(main, "_ACCEPT_LAN", True)
+    host = "192.168.1.2:8000"
+    lan = TestClient(main.app, base_url=f"http://{host}", client=("192.168.1.50", 5000))
+    local = TestClient(main.app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 5000))
+    assert lan.post("/api/dialog/pick-folder", json={}).status_code == 403
+    mask = {"file_path": str(tmp_path / "ds" / "a.png"), "space": "source"}
+    assert lan.put("/api/mask/a.png", json=mask).status_code == 403
+    assert local.put("/api/mask/a.png", json=mask).status_code == 200
+    model = {"upscale_model_path": str(tmp_path / "m.pth")}
+    assert lan.put("/api/state/a.png", json=model).status_code == 403
+    assert lan.post("/api/transforms/bulk", json=model).status_code == 403
+    assert lan.put("/api/state/a.png", json={"caption": "fine"}).status_code == 200
+    assert local.put("/api/state/a.png", json=model).status_code == 200
+
+
+def test_second_export_is_refused_while_one_runs(tmp_path: Path, monkeypatch):
+    import main
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    with main._exporting():
+        assert client.post("/api/export-all").status_code == 409
+        assert client.post("/api/export/a.png").status_code == 409
+    assert client.post("/api/export-all").status_code == 200

@@ -18,7 +18,9 @@ export default defineConfig({
     proxy: {
       '/api': {
         target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
+        // Keep the page's Host header (the backend's same-origin check) and pass on the client's address
+        changeOrigin: false,
+        xfwd: true,
         ws: true,
       },
     },

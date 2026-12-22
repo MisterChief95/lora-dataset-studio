@@ -21,8 +21,10 @@ Local-first, **non-destructive** image pre-processing, relighting/chroma-keying,
    5. `target_mp` + `round_to` resize (optional Spandrel AI upscale *only* when target dimensions exceed cropped dimensions, then Lanczos).
 4. **Thumbnail & preview parity:** Thumbnails (`_thumb_cache_key` in `main.py`) and previews (`/api/image/{name}?apply_effects=true`) must include `chroma_key` and `color_adjust` state so the UI reflects edits immediately. Use `apply_effects=false` when sampling raw source pixels with the eyedropper or toggling **Show Original**.
 5. **Safe path handling:** Always resolve candidate paths and verify `.is_relative_to(...)` before reading, serving, or deleting files (for workspace images, `.bg_cache/`, and project cleanup).
-6. **Never hold or write back stale state.** Slow work (captioning, inpainting, export) takes `ws = session.current()`, reads from `ws.snapshot(name)`, and commits only its own fields inside `with ws.edit(name) as live:`. Quick read-modify-write handlers use `@_locked`. This keeps concurrent edits and project switches from losing data.
-7. **Lazy model loading + explicit VRAM unload:** AI models (captioners, LaMa, SDXL, Spandrel) load lazily on first use and unload via `POST /api/models/unload`.
+6. **Paths from requests or manifests:** reject anchored values (`is_anchored`) *before* any filesystem call; resolving a UNC path already contacts that host.
+7. **Never lose the user's work.** Write through `atomic_path`; updates are partial (`PUT /api/state` and `/api/settings` change only the fields sent); the UI sends `X-Project-Id` and gets 409 after a project switch; recycle masks and inpaints instead of unlinking.
+8. **Never hold or write back stale state.** Slow work (captioning, inpainting, export) takes `ws = session.current()`, reads from `ws.snapshot(name)`, and commits only its own fields inside `with ws.edit(name) as live:`. Quick read-modify-write handlers use `@_locked`. This keeps concurrent edits and project switches from losing data.
+9. **Lazy model loading + explicit VRAM unload:** all model work runs under `gpu.model_lock`; AI models (captioners, LaMa, SDXL, Spandrel) load lazily on first use and unload via `POST /api/models/unload`.
 
 ---
 
@@ -102,12 +104,12 @@ run.bat
 ```
 
 ### Gotchas for Future Agents
-- **Local access only:** Requests must use a `127.0.0.1`/`localhost` Host, and WebSockets and writes must come from a local Origin. The launchers' `--accept-lan` flag (env `LORA_STUDIO_ACCEPT_LAN`) also admits private IPs and this machine's name (`_is_trusted_host` in `main.py`), never other domains. Tests need `TestClient(app, base_url="http://127.0.0.1:8000")`.
+- **Local access only:** Requests must use a `127.0.0.1`/`localhost` Host, and WebSockets and writes must come from the app's own origin (same as the Host header, or `_ALLOWED_ORIGINS`), so the Vite proxy keeps `changeOrigin: false`. Non-loopback clients cannot use dialogs, `/mcp`, mask `file_path` or set `upscale_model_path`. The launchers' `--accept-lan` flag (env `LORA_STUDIO_ACCEPT_LAN`) also admits private IPs and this machine's name (`_is_trusted_host` in `main.py`), never other domains. Tests need `TestClient(app, base_url="http://127.0.0.1:8000")`.
 - **Export format & cleanup:** The format is a project preference (`export_format`), stamped onto state copies at export; `ImageEditState.output_format` is not user-set. A full Export All (`names=None`, mode `all` or `images`) deletes the app's earlier exports of excluded images.
 - **Export names:** An image, its `.txt` and its mask share a stem, so each stem per folder has one owner. An image that already exported under the name it wants keeps it; otherwise the first in path order gets it and later ones get their source extension appended (`a.jpg` → `a.png`, `a.png` → `a_png.png`). Re-exporting removes what an image exported previously. A full Export All (`all` or `images`) removes excluded images' exports; partial, tags-only and masks-only exports keep and report them, except that auto-numbers are positional and may replace them.
 - **No browser-only path picking:** `<input webkitdirectory>` and `showDirectoryPicker()` hide absolute paths; keep using `/api/dialog/pick-folder` and `/api/dialog/pick-file` for filesystem paths.
 - **Chroma-key on hair / translucent clothing:** `apply_chroma_key` uses YCbCr chroma distance + despill for saturated keys and RGB distance for neutral keys. Always apply `color_adjust` on the foreground *before* compositing when `apply_to == "foreground"`.
 - **Keep `EditorCanvas` zoom/pan independent of `state` edits:** Only reset zoom/pan on `imageName` change, never when tweaking sliders or drawing masks.
-- **After MCP/REST tag edits while the UI is open:** Users must click **Rescan** in the Gallery to refresh in-memory frontend state.
+- **Edits made outside the UI:** requests without `X-Project-Id` bump `revision` (see `/api/health`); the open page polls it and reloads.
 - **Verify changes:** Run both `pytest` and `pnpm --dir frontend run build` after any backend/frontend change.
 - **Keep verification cheap:** Checker/reviewer agents verify by reading the diff and running `pytest` and the frontend build. No headless-browser harnesses, mock APIs or screenshots unless the user asks. Report what stayed untested instead.

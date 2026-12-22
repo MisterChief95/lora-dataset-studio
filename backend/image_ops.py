@@ -4,16 +4,31 @@ import json
 import math
 import re
 from io import BytesIO
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Literal
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-from settings_store import atomic_write_text, backup_damaged_file, validate_salvaging
+from settings_store import atomic_path, atomic_write_text, backup_damaged_file, validate_salvaging
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".jfif", ".webp", ".bmp", ".tif", ".tiff"}
+
+
+def is_anchored(rel: str) -> bool:
+    """True for UNC, drive-letter and rooted paths.
+
+    Check this before touching the filesystem: merely resolving `\\\\host\\share` makes Windows
+    contact that host and offer it the user's credentials.
+    """
+    return bool(PureWindowsPath(rel).anchor)
+
+
+def _require_relative(value: str | None) -> str | None:
+    if value and is_anchored(value):
+        raise ValueError("must be a path relative to the output folder")
+    return value
 
 
 class CropBox(BaseModel):
@@ -67,6 +82,8 @@ class ChromaKeySettings(BaseModel):
     bg_rotate: float = Field(0.0, ge=-180.0, le=180.0)
     bg_color_adjust: ColorAdjustments = Field(default_factory=ColorAdjustments)
 
+    _check_bg_image = field_validator("bg_image")(_require_relative)
+
     @model_validator(mode="before")
     @classmethod
     def _backfill_bg_enabled(cls, data: Any) -> Any:
@@ -102,13 +119,28 @@ class ImageEditState(BaseModel):
     exported_mask_file: str | None = None
     excluded: bool = False
 
+    _check_cache_paths = field_validator("inpainted_file", "mask_file", "exported_file", "exported_mask_file")(
+        _require_relative
+    )
+
+    @field_validator("upscale_model_path")
+    @classmethod
+    def _check_model_path(cls, value: str) -> str:
+        # A manifest shipped with a dataset could otherwise load a model from someone's network share
+        if value.strip().replace("/", "\\").startswith("\\\\"):
+            raise ValueError("network (UNC) paths are not allowed; map the share to a drive letter")
+        return value
+
 
 def list_images(workspace_dir: Path, exclude_dir: Path | None = None, *, strict: bool = False) -> list[Path]:
     if not workspace_dir.is_dir():
+        if strict:
+            raise FileNotFoundError(f"Folder is not available: {workspace_dir}")
         return []
     ws_resolved = workspace_dir.resolve()
     excl_resolved = exclude_dir.resolve() if exclude_dir is not None else None
     found: list[Path] = []
+    followed: set[Path] = set()  # linked folders already walked, so link cycles terminate
 
     def _walk(directory: Path) -> None:
         try:
@@ -120,6 +152,15 @@ def list_images(workspace_dir: Path, exclude_dir: Path | None = None, *, strict:
         for entry in entries:
             if entry.name.startswith("."):
                 continue
+            if entry.is_symlink() or entry.is_junction():
+                # Links must not pull files from outside the dataset into captioning and export
+                target = entry.resolve()
+                if not target.is_relative_to(ws_resolved):
+                    continue
+                if entry.is_dir():
+                    if target in followed or directory.resolve().is_relative_to(target):
+                        continue
+                    followed.add(target)
             if entry.is_dir():
                 if excl_resolved is not None and entry.resolve() == excl_resolved:
                     continue
@@ -927,6 +968,25 @@ def expected_mask_export_path(
 ExportMode = Literal["all", "images", "tags", "masks"]
 
 
+def save_image(img: Image.Image, path: Path, **params: Any) -> None:
+    """`img.save` that leaves the previous file intact if writing fails. `format` is required."""
+    with atomic_path(path) as tmp:
+        img.save(tmp, **params)
+
+
+def _check_background(state: ImageEditState, output_dir: Path) -> None:
+    ck = state.chroma_key
+    if not (ck.bg_enabled and ck.bg_mode == "image" and ck.bg_image):
+        return
+    path = (output_dir / ck.bg_image).resolve()
+    try:
+        if not path.is_relative_to((output_dir / ".bg_cache").resolve()):
+            raise ValueError("outside .bg_cache")
+        load_oriented_image(path)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Replacement background is missing or unreadable: {ck.bg_image}") from exc
+
+
 def export_image(
     source_path: Path,
     output_dir: Path,
@@ -951,7 +1011,7 @@ def export_image(
             return None, None, None, None
         target_dir.mkdir(parents=True, exist_ok=True)
         caption_path = target_dir / f"{out_img_path.stem}.txt"
-        caption_path.write_text(caption_text, encoding="utf-8")
+        atomic_write_text(caption_path, caption_text)
         return None, caption_path, None, None
 
     mask_src_path = resolve_mask_path(output_dir, state.mask_file)
@@ -983,9 +1043,10 @@ def export_image(
             override_stem=override_stem,
             mask_suffix=mask_suffix,
         )
-        processed_mask.save(out_mask_path, format="PNG")
+        save_image(processed_mask, out_mask_path, format="PNG")
         return None, None, out_mask_path, processed_mask.size
 
+    _check_background(state, output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     base_path = resolve_inpaint_path(output_dir, state.inpainted_file) or source_path
 
@@ -995,16 +1056,16 @@ def export_image(
     ext = state.output_format
     if ext == "jpg":
         processed = flatten_alpha(processed)
-        processed.save(out_img_path, format="JPEG", quality=95, subsampling=0)
+        save_image(processed, out_img_path, format="JPEG", quality=95, subsampling=0)
     elif ext == "webp":
-        processed.save(out_img_path, format="WEBP", quality=95)
+        save_image(processed, out_img_path, format="WEBP", quality=95)
     else:
-        processed.save(out_img_path, format="PNG")
+        save_image(processed, out_img_path, format="PNG")
 
     caption_path: Path | None = None
     if mode == "all" and caption_text:
         caption_path = target_dir / f"{out_img_path.stem}.txt"
-        caption_path.write_text(caption_text, encoding="utf-8")
+        atomic_write_text(caption_path, caption_text)
 
     out_mask_path: Path | None = None
     if mask_src_path is not None:
@@ -1019,7 +1080,7 @@ def export_image(
             override_stem=override_stem,
             mask_suffix=mask_suffix,
         )
-        processed_mask.save(out_mask_path, format="PNG")
+        save_image(processed_mask, out_mask_path, format="PNG")
 
     return out_img_path, caption_path, out_mask_path, processed.size
 
@@ -1028,7 +1089,8 @@ def manifest_path(output_dir: Path) -> Path:
     return output_dir / ".studio_manifest.json"
 
 
-def load_manifest(output_dir: Path) -> dict[str, ImageEditState]:
+def load_manifest(output_dir: Path, backups: list[Path] | None = None) -> dict[str, ImageEditState]:
+    """Saved edits. Damaged files are backed up first and the backup path appended to `backups`."""
     path = manifest_path(output_dir)
     if not path.is_file():
         return {}
@@ -1037,17 +1099,21 @@ def load_manifest(output_dir: Path) -> dict[str, ImageEditState]:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except ValueError:
         raw = None
+    notes = backups if backups is not None else []
     if not isinstance(raw, dict):
-        backup_damaged_file(path)
+        notes.append(backup_damaged_file(path))
         return {}
 
     states: dict[str, ImageEditState] = {}
     any_damaged = False
     for key, value in raw.items():
+        if is_anchored(key):
+            any_damaged = True
+            continue
         states[key], damaged = validate_salvaging(ImageEditState, value)
         any_damaged = any_damaged or damaged
     if any_damaged:
-        backup_damaged_file(path)
+        notes.append(backup_damaged_file(path))
     return states
 
 

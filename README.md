@@ -109,7 +109,8 @@ run.bat --accept-lan          # or ./run.sh --accept-lan, then open http://<PC's
 python start.py --accept-lan  # or start.bat / ./start.sh, then open http://<PC's IP address>:5173
 ```
 
-- **There is no password.** Anyone on the network can open folders on this PC, view their images, and edit or delete them. Use it only on networks you trust, and never forward the port to the internet.
+- **There is no password.** Anyone on the network can open **any** folder on this PC, view its images, and edit or delete them. Use it only on networks you trust, and never forward the port to the internet.
+- The native folder/file dialogs, loading a mask from a file path, choosing a custom upscaler model and the MCP server work only on this PC.
 - Your firewall may ask to allow the connection the first time. On Windows, allow private networks only.
 - **Browse...** buttons open the dialog on the PC, not on your device. From another device, choose a recent project or type the folder path.
 - The `/mcp` endpoint still accepts connections from this computer only.

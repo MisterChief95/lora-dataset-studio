@@ -17,8 +17,23 @@ function encodeRelPath(name: string): string {
   return name.split('/').map(encodeURIComponent).join('/');
 }
 
+// Sent with every request, so the server can refuse writes aimed at a project that is no longer open
+let projectId = '';
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+  }
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const res = await fetch(url, {
+    ...init,
+    headers: { ...(init?.headers as Record<string, string> | undefined), 'X-Project-Id': projectId },
+  });
   if (!res.ok) {
     let detail = res.statusText;
     try {
@@ -27,12 +42,16 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore parse error
     }
-    throw new Error(detail || `HTTP ${res.status}`);
+    throw new ApiError(detail || `HTTP ${res.status}`, res.status);
   }
   return res.json() as Promise<T>;
 }
 
 export const api = {
+  setProjectId: (id: string) => {
+    projectId = id;
+  },
+
   health: () => request<HealthInfo>('/api/health'),
 
   openWorkspace: (workspace_dir: string, output_dir?: string, project_name?: string) =>
@@ -138,16 +157,19 @@ export const api = {
 
   backgroundUrl: (rel: string) => `/api/backgrounds/file/${encodeRelPath(rel)}`,
 
-  deleteBackground: (rel: string) =>
-    request<{ deleted: string }>(`/api/backgrounds/file/${encodeRelPath(rel)}`, {
-      method: 'DELETE',
-    }),
+  deleteBackground: (rel: string, force = false) =>
+    request<{ deleted: string; cleared: string[] }>(
+      `/api/backgrounds/file/${encodeRelPath(rel)}?force=${force}`,
+      { method: 'DELETE' },
+    ),
 
-  saveState: (name: string, state: ImageEditState) =>
+  // Only the fields given are changed, so edits made elsewhere to other fields survive
+  saveState: (name: string, patch: Partial<ImageEditState>, keepalive = false) =>
     request<{ name: string; state: ImageEditState }>(`/api/state/${encodeRelPath(name)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(state),
+      body: JSON.stringify(patch),
+      keepalive,
     }),
 
   exportSingle: (name: string, mode: ExportMode = 'all') =>

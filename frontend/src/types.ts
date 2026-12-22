@@ -130,6 +130,9 @@ export interface ProjectRecord {
 }
 
 export interface WorkspaceInfo {
+  project_id: string;
+  revision: number;
+  warnings?: string[];
   project_name: string;
   project_file: string;
   workspace_dir: string;
@@ -146,6 +149,8 @@ export interface WorkspaceInfo {
 
 export interface HealthInfo {
   status: string;
+  project_id: string | null;
+  revision: number;
   cuda_available: boolean;
   gpu_name: string | null;
   vram_allocated_mb: number;
