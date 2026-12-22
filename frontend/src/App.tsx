@@ -63,6 +63,8 @@ import {
 // The server will never accept these, so retrying would block everything that waits for saves
 const isRejected = (err: unknown) => err instanceof ApiError && [403, 404, 422].includes(err.status);
 
+const NON_TEXT_INPUTS = ['button', 'checkbox', 'color', 'file', 'image', 'radio', 'range', 'reset', 'submit'];
+
 const DEFAULT_CAPTION_CFG: CaptionRequest = {
   mode: 'booru',
   booru_model: 'pixai_v1',
@@ -188,6 +190,8 @@ export default function App() {
   const allStateSavesRef = useRef<Promise<unknown>>(Promise.resolve());
   const imagesRef = useRef(images);
   imagesRef.current = images;
+  const selectedNameRef = useRef(selectedName);
+  selectedNameRef.current = selectedName;
 
   const persistProjectPrefsDebounced = useCallback(
     (
@@ -400,7 +404,9 @@ export default function App() {
     setPageFilter(DEFAULT_IMAGE_FILTER);
     setUnpinnedName(null);
     setSelectedName((data.images.find((i) => !i.state.excluded) ?? data.images[0])?.name ?? null);
-    setCaptionCfg({ ...DEFAULT_CAPTION_CFG, ...(data.caption_config ?? {}) });
+    // Project files may hold legacy keys, which the batch caption endpoints reject
+    const storedCfg = Object.entries(data.caption_config ?? {}).filter(([k]) => k in DEFAULT_CAPTION_CFG);
+    setCaptionCfg({ ...DEFAULT_CAPTION_CFG, ...Object.fromEntries(storedCfg) });
     if (typeof data.thumb_size === 'number') setThumbSize(data.thumb_size);
     setExportAutoRename(Boolean(data.export_auto_rename));
     setExportPrefix(data.export_prefix ?? '');
@@ -742,8 +748,9 @@ export default function App() {
           ...u,
           [name]: [...(u[name] ?? []).slice(-29), inverse],
         }));
-        setRedoStack((r) => ({ ...r, [name]: [] }));
       }
+      // Any new edit invalidates redo, or Ctrl+Y would restore over it
+      setRedoStack((r) => (r[name]?.length ? { ...r, [name]: [] } : r));
 
       setImages((list) =>
         list.map((item) => (item.name === name ? { ...item, state: next } : item)),
@@ -910,8 +917,13 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (view !== 'editor') return;
-      const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const el = e.target as HTMLElement;
+      if (el?.tagName === 'TEXTAREA' || el?.tagName === 'SELECT' || el?.isContentEditable) return;
+      if (el instanceof HTMLInputElement) {
+        // Only text entry swallows every shortcut; a slider keeps just its arrow keys
+        if (!NON_TEXT_INPUTS.includes(el.type)) return;
+        if (el.type === 'range' && e.key.startsWith('Arrow')) return;
+      }
 
       if (
         tool === 'bg-adjust' &&
@@ -1702,7 +1714,8 @@ export default function App() {
       delete unsentRef.current[targetName];
       maskOpSeqRef.current[targetName] = (maskOpSeqRef.current[targetName] ?? 0) + 1;
       delete failedMasksRef.current[targetName];
-      canvasRef.current?.cancelPendingTrainingMaskSave();
+      // The canvas may have moved on, and its pending stroke then belongs to another image
+      if (selectedNameRef.current === targetName) canvasRef.current?.cancelPendingTrainingMaskSave();
       const nextList = images.filter((i) => i.name !== targetName);
       setImages(nextList);
       if (nextList.length === 0) {

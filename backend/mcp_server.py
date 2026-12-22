@@ -979,7 +979,7 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
     @tool(destructive=True)
     def auto_caption(
         names: Annotated[list[str], Field(min_length=1, max_length=16)],
-        write_mode: Literal["replace", "append_tags", "append_line"] = "replace",
+        write_mode: Literal["replace", "append_line", "append_comma"] = "replace",
         overwrite: bool = False,
         config: CaptionConfigInput | None = None,
     ) -> dict[str, Any]:

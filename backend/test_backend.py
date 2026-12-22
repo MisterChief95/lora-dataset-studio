@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 from PIL import Image
 
 from image_ops import CropBox, ImageEditState, compute_target_dimensions
@@ -3069,3 +3070,77 @@ def test_masks_can_export_to_their_own_folder_with_matching_names(tmp_path: Path
     assert client.post("/api/images/exclude", json={"names": ["a.png"], "excluded": True}).status_code == 200
     assert client.post("/api/export-all").status_code == 200
     assert not (out / "export_masks" / "a.png").exists()
+
+
+def _fake_caption(image, cfg):
+    return {"caption": "generated", "booru": "", "natural": ""}
+
+
+def test_mcp_auto_caption_append_comma(tmp_path: Path, monkeypatch):
+    import main
+    from mcp_server import build_mcp_server
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    _caption("a.png", caption="keep")
+    server = build_mcp_server(main._InProcessStudioBackend())
+    monkeypatch.setattr(main.caption_service, "generate", _fake_caption)
+    ok, res = _mcp_call(server, "auto_caption", {"names": ["a.png"], "write_mode": "append_comma"})
+    assert ok and res["captioned_count"] == 1, res
+    assert main.session.states["a.png"].caption == "keep, generated"
+
+
+def test_caption_batch_rejects_unknown_fields(tmp_path: Path, monkeypatch):
+    import main
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED, "b.png": BLUE})
+    _caption("a.png", caption="keep")
+    monkeypatch.setattr(main.caption_service, "generate", _fake_caption)
+    res = client.post("/api/caption-batch", json={"name": ["b.png"], "overwrite": True})
+    assert res.status_code == 422
+    assert main.session.states["a.png"].caption == "keep"
+    assert main.session.states["b.png"].caption == ""
+
+
+def test_disconnected_caption_batch_can_be_undone(tmp_path: Path, monkeypatch):
+    import main
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED, "b.png": BLUE})
+    monkeypatch.setattr(main.caption_service, "generate", _fake_caption)
+    send_json = main.WebSocket.send_json
+
+    async def drop_client(self, data, *args, **kwargs):
+        if data["type"] == "progress":
+            raise WebSocketDisconnect(1001)
+        await send_json(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(main.WebSocket, "send_json", drop_client)
+    with pytest.raises(WebSocketDisconnect), client.websocket_connect("/api/ws/caption-batch") as ws:
+        ws.send_json({"overwrite": True})
+        ws.receive_json()  # start
+        ws.receive_json()
+    assert main.session.states["a.png"].caption == "generated"
+    assert client.post("/api/bulk/undo").status_code == 200
+    assert main.session.states["a.png"].caption == ""
+
+
+def test_rescan_reports_changes_since_the_last_listing(tmp_path: Path, monkeypatch):
+    src = _open_dataset(tmp_path, monkeypatch, {"a.png": RED, "b.png": BLUE})
+    _caption("a.png", caption="saved edit")
+    (src / "a.png").unlink()
+    Image.new("RGB", (200, 100), RED).save(src / "c.png")
+    assert client.get("/api/workspace").status_code == 200
+    first = client.post("/api/workspace/rescan").json()
+    assert (first["added"], first["removed"]) == (["c.png"], ["a.png"])
+    second = client.post("/api/workspace/rescan").json()
+    assert (second["added"], second["removed"]) == ([], [])
+
+
+def test_bulk_copy_crop_rejects_out_of_bounds(tmp_path: Path, monkeypatch):
+    import main
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    crop = {"x": 0.9, "y": 0, "width": 0.5, "height": 1}
+    assert client.post("/api/transforms/bulk", json={"copy_crop": crop}).status_code == 422
+    assert main.session.states["a.png"].crop is None
+    assert client.post("/api/transforms/bulk", json={"copy_crop": {**crop, "x": 0.5}}).status_code == 200
+    assert main.session.states["a.png"].crop.x == 0.5

@@ -257,6 +257,8 @@ class WorkspaceSession:
         self._states_by_output: dict[Path, dict[str, ImageEditState]] = {}
         # Counts changes made by anything but the UI, so an open page knows to reload
         self.revision = 0
+        # Image names on disk at the last open or rescan
+        self.listing: set[str] = set()
         # (project_id, label, {name: {field: (before, after)}}) of the last bulk edit
         self.undo: tuple[str | None, str, dict[str, dict[str, tuple[Any, Any]]]] | None = None
 
@@ -552,6 +554,8 @@ class BackgroundUploadRequest(BaseModel):
 
 
 class BatchCaptionRequest(CaptionConfig):
+    model_config = {"extra": "forbid"}
+
     project_id: str | None = None
     names: list[str] | None = None
     overwrite: bool = False
@@ -669,7 +673,7 @@ class BulkTransformRequest(_StrictRequest):
     auto_trim_border: bool = False
     auto_trim_tolerance: int = Field(12, ge=0, le=100)
     clear_crop: bool = False
-    copy_crop: CropBox | None = None
+    copy_crop: CropBoxInput | None = None
     apply_target_mp: bool = False
     target_mp: float | None = Field(None, gt=0.0, le=25.0)
     round_to: Literal[8, 16, 32, 64] | None = None
@@ -784,6 +788,7 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
         )
 
     orphan_count = sum(1 for k in session.states if _is_orphan(k, ws, live_keys))
+    session.listing = live_keys
 
     project_record = write_and_record_project(
         name=req.project_name or ws.name,
@@ -883,7 +888,7 @@ def rescan_workspace() -> dict[str, Any]:
     ws, out = session.require()
     # Preserve existing project name if recorded
     record = _project_record(out)
-    before = set(session.states)
+    before = session.listing
     data = open_workspace(
         OpenWorkspaceRequest(
             workspace_dir=str(ws),
@@ -891,8 +896,8 @@ def rescan_workspace() -> dict[str, Any]:
             project_name=record.name if record else None,
         )
     )
-    names = {image["name"] for image in data["images"]}
-    return {**data, "added": sorted(names - before), "removed": sorted(before - names)}
+    after = session.listing
+    return {**data, "added": sorted(after - before), "removed": sorted(before - after)}
 
 
 @app.get("/api/projects")
@@ -2373,6 +2378,10 @@ async def caption_batch_ws(websocket: WebSocket) -> None:
             )
         except Exception:
             pass
+    except BaseException:
+        # A dropped client aborts the loop; the captions already written must stay undoable
+        _remember("auto-caption", changes, project_id)
+        raise
     finally:
         listener.cancel()
         try:
@@ -2541,7 +2550,7 @@ def _transform_images(req: BulkTransformRequest, images: dict[str, Path], target
             if req.clear_crop:
                 state.crop = None
             elif req.copy_crop is not None:
-                state.crop = req.copy_crop
+                state.crop = CropBox(**req.copy_crop.model_dump())
             elif req.border_trim is not None:
                 w, h = get_image_size(path)
                 eff_w, eff_h = (h, w) if state.rotate90 in (90, 270) else (w, h)
