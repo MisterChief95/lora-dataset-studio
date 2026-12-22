@@ -181,6 +181,23 @@ def _require_local(what: str) -> None:
         raise HTTPException(status_code=403, detail=f"{what} is only available on the computer running the app.")
 
 
+def _is_remote_client(scope: Any) -> bool:
+    if not _ACCEPT_LAN:
+        return False
+    peer = (scope.get("client") or ("",))[0]
+    if not _is_local_client(peer):
+        return True
+    # Vite proxies /api over loopback with xfwd: true and appends the peer IP to X-Forwarded-For
+    forwarded = [
+        addr.strip()
+        for k, v in scope["headers"]
+        if k == b"x-forwarded-for"
+        for addr in v.decode("latin-1").split(",")
+        if addr.strip()
+    ]
+    return any(not _is_local_client(addr) for addr in forwarded)
+
+
 class _TrustedAccessMiddleware:
     """Refuse unknown Host headers, plus WebSockets and writes sent by other websites (CORS covers neither)."""
 
@@ -195,7 +212,7 @@ class _TrustedAccessMiddleware:
         writes = scope["type"] == "websocket" or scope["method"] not in ("GET", "HEAD", "OPTIONS")
         host = headers.get(b"host", "")
         # Checked by address: a LAN device can put any name in its Host header
-        remote = _ACCEPT_LAN and not _is_local_client((scope.get("client") or ("",))[0])
+        remote = _is_remote_client(scope)
         length = headers.get(b"content-length", "")
         _remote_client.set(remote)
         _from_ui.set(b"x-project-id" in headers)
@@ -883,6 +900,7 @@ def update_project_preferences(req: ProjectPreferencesRequest) -> dict[str, Any]
 
 
 @app.post("/api/workspace/rescan")
+@_locked
 def rescan_workspace() -> dict[str, Any]:
     _expected_project.set(None)  # rescanning is how a page catches up after a project switch
     ws, out = session.require()
@@ -1166,12 +1184,13 @@ def _move_to_trash(path: Path) -> None:
     send2trash(str(path))
 
 
-def _discard(path: Path) -> None:
+def _discard(path: Path) -> bool:
     """Recycle a mask or inpaint: hand-made work, and its source image may be restored too."""
     try:
         _move_to_trash(path)
+        return True
     except Exception:
-        pass  # no recycle bin (network drive): keep the file rather than lose it
+        return False  # no recycle bin (network drive): keep the file rather than lose it
 
 
 def _cleanup_image_artifacts(
@@ -1186,8 +1205,7 @@ def _cleanup_image_artifacts(
 
     out_root = out_dir.resolve()
     for cached in (resolve_inpaint_path(out_dir, state.inpainted_file), resolve_mask_path(out_dir, state.mask_file)):
-        if cached is not None:
-            _discard(cached)
+        if cached is not None and _discard(cached):
             deleted.append(cached.relative_to(out_root).as_posix())
 
     # Call after removing `state` from the manifest: files another image records are not this one's
@@ -1197,17 +1215,18 @@ def _cleanup_image_artifacts(
         for f in (other.exported_file, other.exported_mask_file)
         if f
     }
+    recorded |= {f"{os.path.splitext(f)[0]}.txt" for f in recorded}
 
     if delete_exports:
         exp_root = export_dir(out_dir).resolve()
         if state.exported_file:
             exp_path = (out_dir / state.exported_file).resolve()
             if exp_path.is_relative_to(exp_root):
-                if exp_path.is_file():
+                if exp_path.is_file() and _norm_path_key(exp_path) not in recorded:
                     exp_path.unlink()
                     deleted.append(exp_path.relative_to(out_root).as_posix())
                 sidecar = exp_path.with_suffix(".txt")
-                if sidecar.is_relative_to(exp_root) and sidecar.is_file():
+                if sidecar.is_relative_to(exp_root) and sidecar.is_file() and _norm_path_key(sidecar) not in recorded:
                     sidecar.unlink()
                     deleted.append(sidecar.relative_to(out_root).as_posix())
                 if not state.exported_mask_file:
@@ -1218,7 +1237,7 @@ def _cleanup_image_artifacts(
                         deleted.append(exp_mask.relative_to(out_root).as_posix())
         if state.exported_mask_file:
             exp_mask = (out_dir / state.exported_mask_file).resolve()
-            if is_export_file(out_dir, exp_mask) and exp_mask.is_file():
+            if is_export_file(out_dir, exp_mask) and exp_mask.is_file() and _norm_path_key(exp_mask) not in recorded:
                 exp_mask.unlink()
                 deleted.append(exp_mask.relative_to(out_root).as_posix())
 
@@ -1237,6 +1256,7 @@ def delete_image(name: str) -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"Failed to move file to Recycle Bin: {exc}") from exc
 
     state = session.states.pop(name, None)
+    session.listing.discard(name)
     deleted_artifacts = _cleanup_image_artifacts(out_dir, state, delete_exports=True)
     session.persist()
     return {
@@ -1278,8 +1298,8 @@ def prune_orphans(req: PruneOrphansRequest | None = None) -> dict[str, Any]:
                 live_inpaints.add(resolved)
         for p in list(inpaint_root.rglob("*")):
             if p.is_file() and p.suffix != ".tmp" and p.resolve() not in live_inpaints:
-                _discard(p)
-                deleted_files.append(p.resolve().relative_to(out_root).as_posix())
+                if _discard(p):
+                    deleted_files.append(p.resolve().relative_to(out_root).as_posix())
 
     mask_root = (out_dir / ".mask_cache").resolve()
     if mask_root.is_dir():
@@ -1290,8 +1310,8 @@ def prune_orphans(req: PruneOrphansRequest | None = None) -> dict[str, Any]:
                 live_masks.add(resolved)
         for p in list(mask_root.rglob("*")):
             if p.is_file() and p.suffix != ".tmp" and p.resolve() not in live_masks:
-                _discard(p)
-                deleted_files.append(p.resolve().relative_to(out_root).as_posix())
+                if _discard(p):
+                    deleted_files.append(p.resolve().relative_to(out_root).as_posix())
 
     if orphan_keys or deleted_files:
         session.persist()
@@ -1687,57 +1707,6 @@ def _excluded_exports_left(job: _ExportJob) -> int:
             for state in job.ws.states.values()
             if state.excluded and state.exported_file and (job.ws.out_dir / state.exported_file).is_file()
         )
-
-
-def _remove_stale_exported_mask(
-    source: Path,
-    out_dir: Path,
-    state: ImageEditState,
-    *,
-    rel_dir: Path,
-    override_stem: str | None,
-    mask_suffix: str,
-    keep_path: Path | None,
-    protected_image_paths: dict[str, str],
-) -> bool:
-    """Remove a previously exported mask file when a mask is deleted or its filename changes."""
-    exp_root = export_dir(out_dir).resolve()
-    keep_key = _norm_path_key(keep_path) if keep_path is not None else None
-    candidates: list[Path] = []
-    if state.exported_mask_file:
-        candidates.append((out_dir / state.exported_mask_file).resolve())
-    if keep_path is None:
-        candidates.append(
-            expected_mask_export_path(
-                source,
-                out_dir,
-                state,
-                rel_dir=rel_dir,
-                override_stem=override_stem,
-                mask_suffix=mask_suffix,
-            ).resolve()
-        )
-
-    source_rel = (rel_dir / source.name).as_posix()
-    removed_any = False
-    # state.exported_file is the picture just written; it can sit at the old mask path after a rename
-    seen: set[str] = {_norm_path_key(out_dir / state.exported_file)} if state.exported_file else set()
-    for cand in candidates:
-        key = _norm_path_key(cand)
-        if key in seen or key == keep_key:
-            continue
-        seen.add(key)
-        # Never delete a file that belongs to another active image's export
-        if protected_image_paths.get(key, source_rel) != source_rel:
-            continue
-        if cand.is_relative_to(exp_root) and cand.is_file():
-            cand.unlink()
-            removed_any = True
-
-    if keep_path is None and state.exported_mask_file is not None:
-        state.exported_mask_file = None
-        removed_any = True
-    return removed_any
 
 
 def _check_mask_collision(
@@ -2302,6 +2271,7 @@ async def caption_batch_ws(websocket: WebSocket) -> None:
     _bind_project(req.project_id)
     try:
         ws = await anyio.to_thread.run_sync(session.current)
+        req = await anyio.to_thread.run_sync(_with_project_config, req)
         targets = await anyio.to_thread.run_sync(_caption_targets, ws, req)
     except Exception as exc:
         await websocket.send_json({"type": "error", "detail": getattr(exc, "detail", None) or str(exc)})
@@ -2478,7 +2448,8 @@ def undo_bulk_edit() -> dict[str, Any]:
             continue
         for f, (before, _) in diff.items():
             setattr(state, f, copy.deepcopy(before))
-        state.exported = False
+        if set(diff) - {"caption", "excluded"}:
+            state.exported = False
         restored[name] = state.model_dump()
     session.undo = None
     session.persist()

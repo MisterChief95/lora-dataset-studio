@@ -154,7 +154,10 @@ def list_images(workspace_dir: Path, exclude_dir: Path | None = None, *, strict:
                 continue
             if entry.is_symlink() or entry.is_junction():
                 # Links must not pull files from outside the dataset into captioning and export
-                target = entry.resolve()
+                try:
+                    target = entry.resolve()
+                except (OSError, RuntimeError):
+                    continue
                 if not target.is_relative_to(ws_resolved):
                     continue
                 if entry.is_dir():
@@ -1143,7 +1146,7 @@ def load_manifest(output_dir: Path, backups: list[Path] | None = None) -> dict[s
     states: dict[str, ImageEditState] = {}
     any_damaged = False
     for key, value in raw.items():
-        if is_anchored(key):
+        if is_anchored(key) or ".." in PureWindowsPath(key).parts:
             any_damaged = True
             continue
         states[key], damaged = validate_salvaging(ImageEditState, value)

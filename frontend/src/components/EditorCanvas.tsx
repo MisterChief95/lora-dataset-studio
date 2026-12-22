@@ -223,7 +223,11 @@ export const EditorCanvas = forwardRef<EditorCanvasHandle, EditorCanvasProps>(
         if (e.code !== 'Space') return;
         const el = e.target as HTMLElement;
         // A control reached by keyboard still needs Space; one that was merely clicked does not
-        if (isTextEntry(el) || (el instanceof HTMLInputElement && el.type !== 'range' && keyboardFocus))
+        if (
+          isTextEntry(el) ||
+          ((el instanceof HTMLButtonElement || (el instanceof HTMLInputElement && el.type !== 'range')) &&
+            keyboardFocus)
+        )
           return;
         e.preventDefault();
         setSpaceHeld(true);

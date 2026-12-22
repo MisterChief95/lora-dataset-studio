@@ -3144,3 +3144,121 @@ def test_bulk_copy_crop_rejects_out_of_bounds(tmp_path: Path, monkeypatch):
     assert main.session.states["a.png"].crop is None
     assert client.post("/api/transforms/bulk", json={"copy_crop": {**crop, "x": 0.5}}).status_code == 200
     assert main.session.states["a.png"].crop.x == 0.5
+
+
+def test_vite_proxied_lan_clients_cannot_reach_host_paths(tmp_path: Path, monkeypatch):
+    import main
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    monkeypatch.setattr(main, "_ACCEPT_LAN", True)
+    proxied = TestClient(main.app, base_url="http://192.168.1.2:5173", client=("127.0.0.1", 5000))
+    mask = {"file_path": str(tmp_path / "ds" / "a.png"), "space": "source"}
+    model = {"upscale_model_path": str(tmp_path / "m.pth")}
+
+    # Vite forwards LAN requests over loopback with X-Forwarded-For; even a spoofed prefix cannot look local
+    for xff in ("192.168.1.50", "127.0.0.1, 192.168.1.50"):
+        hdr = {"X-Forwarded-For": xff}
+        assert proxied.post("/api/dialog/pick-folder", json={}, headers=hdr).status_code == 403
+        assert proxied.put("/api/mask/a.png", json=mask, headers=hdr).status_code == 403
+        assert proxied.put("/api/state/a.png", json=model, headers=hdr).status_code == 403
+        assert proxied.post("/api/workspace/rescan", headers={**hdr, "Transfer-Encoding": "chunked"}).status_code == 411
+
+    local_xff = {"X-Forwarded-For": "127.0.0.1"}
+    assert proxied.put("/api/mask/a.png", json=mask, headers=local_xff).status_code == 200
+    assert proxied.put("/api/state/a.png", json=model, headers=local_xff).status_code == 200
+
+
+def test_ws_caption_batch_uses_project_config(tmp_path: Path, monkeypatch):
+    import main
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    body = {"caption_config": {"mode": "natural", "prefix": "ohwx"}}
+    assert client.put("/api/project/preferences", json=body).status_code == 200
+    seen = []
+
+    def fake(image, cfg):
+        seen.append(cfg)
+        return {"caption": "generated", "booru": "", "natural": ""}
+
+    monkeypatch.setattr(main.caption_service, "generate", fake)
+    with client.websocket_connect("/api/ws/caption-batch") as ws:
+        ws.send_json({"use_project_config": True, "threshold": 0.5})
+        while ws.receive_json()["type"] != "done":
+            pass
+    assert len(seen) == 1 and (seen[0].mode, seen[0].prefix, seen[0].threshold) == ("natural", "ohwx", 0.5)
+
+
+def test_manifest_rejects_parent_traversal_keys_and_broken_links_are_skipped(tmp_path: Path, monkeypatch):
+    from image_ops import list_images, load_manifest
+
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / ".studio_manifest.json").write_text('{"../secret.png": {"caption": "bad"}, "a.png": {"caption": "ok"}}')
+    states = load_manifest(out)
+    assert list(states) == ["a.png"]
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    _make_image(ws / "a.png", (16, 16))
+    broken = ws / "broken_link"
+    broken.mkdir()
+    real_is_symlink = Path.is_symlink
+    real_resolve = Path.resolve
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self == broken or real_is_symlink(self))
+
+    def fail_broken(self: Path, *args, **kwargs):
+        if self == broken:
+            raise OSError("symlink loop")
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", fail_broken)
+    assert [p.name for p in list_images(ws)] == ["a.png"]
+
+
+def test_bulk_undo_preserves_exported_flag_for_exclude_and_captions(tmp_path: Path, monkeypatch):
+    import main
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    assert client.post("/api/export-all").status_code == 200
+    assert main.session.states["a.png"].exported is True
+
+    assert client.post("/api/images/exclude", json={"names": ["a.png"], "excluded": True}).status_code == 200
+    assert client.post("/api/bulk/undo").status_code == 200
+    assert main.session.states["a.png"].excluded is False
+    assert main.session.states["a.png"].exported is True
+
+    assert client.post("/api/transforms/bulk", json={"set_rotate90": 90}).status_code == 200
+    assert client.post("/api/bulk/undo").status_code == 200
+    assert main.session.states["a.png"].exported is False
+
+
+def test_cleanup_skips_files_recorded_by_another_image_and_failed_recycles(tmp_path: Path, monkeypatch):
+    import main
+
+    src = _open_dataset(tmp_path, monkeypatch, {"a.png": RED, "b.png": BLUE})
+    out = src / "output"
+    exp = out / "export"
+    exp.mkdir(parents=True, exist_ok=True)
+    shared = exp / "shared.png"
+    shared.write_bytes(b"img")
+    (exp / "shared.txt").write_text("keep")
+    inpaint = out / ".inpaint_cache" / "a.png"
+    inpaint.parent.mkdir(parents=True, exist_ok=True)
+    inpaint.write_bytes(b"inpaint")
+
+    main.session.states["a.png"].exported_file = "export/shared.png"
+    main.session.states["a.png"].inpainted_file = ".inpaint_cache/a.png"
+    main.session.states["b.png"].exported_file = "export/shared.png"
+
+    def fail_trash(path: Path) -> None:
+        if path.name == "a.png" and path.parent == src:
+            path.unlink()
+            return
+        raise OSError("no recycle bin")
+
+    monkeypatch.setattr(main, "_move_to_trash", fail_trash)
+    res = client.delete("/api/image/a.png")
+    assert res.status_code == 200
+    assert res.json()["deleted_artifacts"] == []
+    assert shared.is_file() and (exp / "shared.txt").is_file() and inpaint.is_file()
+    assert client.post("/api/workspace/rescan").json()["removed"] == []

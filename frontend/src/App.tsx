@@ -163,6 +163,7 @@ export default function App() {
   const settingsLoadedRef = useRef(false);
   const maskSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const stateSavePromiseRef = useRef<Promise<void>>(Promise.resolve());
+  const imageSaveChainsRef = useRef<Record<string, Promise<void>>>({});
   const maskSyncSeqRef = useRef(0);
 
   // Caption state
@@ -394,6 +395,7 @@ export default function App() {
     api.setProjectId(data.project_id);
     unsentRef.current = {};
     failedMasksRef.current = {};
+    imageSaveChainsRef.current = {};
     setProjectName(data.project_name);
     setWorkspaceDir(data.workspace_dir);
     setOutputDir(data.output_dir);
@@ -520,13 +522,6 @@ export default function App() {
         for (const img of data.images) next[img.name] = (prev[img.name] ?? 0) + 1;
         return next;
       });
-      if (external) {
-        setMaskCacheKeys((prev) => {
-          const next = { ...prev };
-          for (const img of data.images) next[img.name] = (next[img.name] ?? 0) + 1;
-          return next;
-        });
-      }
       setOrphanCount(data.orphan_count ?? 0);
       setImages(data.images);
       setMaskCacheKeys((prev) => {
@@ -618,16 +613,20 @@ export default function App() {
         })();
       }
 
+      const prevImageSave = imageSaveChainsRef.current[name] ?? Promise.resolve();
       const runSave = async (keepalive = false) => {
-        // Taken before any await, so later edits are sent by their own save
+        const project = projectRef.current.id;
+        // Normal saves serialize per image so rapid edits never land out of order; keepalive fires synchronously
+        if (!keepalive) {
+          if (reloadMaskAfterSave) {
+            await preFlush;
+          }
+          await prevImageSave;
+        }
         const body = unsentRef.current[name];
         delete unsentRef.current[name];
-        const project = projectRef.current.id;
-        if (reloadMaskAfterSave) {
-          await preFlush;
-        }
         try {
-          if (body) {
+          if (body && projectRef.current.id === project) {
             // A caption generated since this save was queued must not be overwritten with the old one
             if (body.caption !== undefined) {
               body.caption = imagesRef.current.find((i) => i.name === name)?.state.caption ?? body.caption;
@@ -673,6 +672,7 @@ export default function App() {
           };
         }
       });
+      imageSaveChainsRef.current[name] = schedule;
       stateSavePromiseRef.current = schedule;
       allStateSavesRef.current = Promise.all([allStateSavesRef.current, schedule]);
     },
@@ -1336,8 +1336,14 @@ export default function App() {
     }
   };
 
-  const handleBatchCaption = (overwrite: boolean, names: string[] | null = null): Promise<void> => {
-    if (images.length === 0) return Promise.resolve();
+  const handleBatchCaption = async (overwrite: boolean, names: string[] | null = null): Promise<void> => {
+    if (images.length === 0) return;
+    try {
+      await flushStateSaves();
+    } catch (err) {
+      showError(err);
+      return;
+    }
     return new Promise((resolve) => {
       setCaptioning(true);
       setErrorMsg(null);
@@ -1394,6 +1400,7 @@ export default function App() {
                     : item,
                 ),
               );
+              if (typeof msg.name === 'string') dropHistory([msg.name]);
             }
           } else if (msg.type === 'done') {
             const errCount = Array.isArray(msg.errors) ? msg.errors.length : 0;
@@ -1442,6 +1449,7 @@ export default function App() {
       await flushStateSaves();
       const res = await api.mergeTags({ [tag]: replacement }, names);
       applyCaptions(res.captions);
+      dropHistory(Object.keys(res.captions));
       setPageFilter((f) => ({ ...f, tag: replacement || null }));
       showStatus(
         replacement
@@ -1541,6 +1549,7 @@ export default function App() {
             : item,
         ),
       );
+      dropHistory(Object.keys(res.captions));
       showStatus(`Updated captions in ${res.updated_count} images`);
       await refreshHealth();
     } catch (err) {
@@ -1563,6 +1572,7 @@ export default function App() {
             : item,
         ),
       );
+      dropHistory(Object.keys(res.captions));
       showStatus(`Bulk tag edit updated ${res.updated_count} image(s)`);
       await refreshHealth();
     } catch (err) {
@@ -1708,6 +1718,7 @@ export default function App() {
         pending.resolve();
       }
       delete unsentRef.current[targetName];
+      delete imageSaveChainsRef.current[targetName];
       maskOpSeqRef.current[targetName] = (maskOpSeqRef.current[targetName] ?? 0) + 1;
       delete failedMasksRef.current[targetName];
       // The canvas may have moved on, and its pending stroke then belongs to another image
