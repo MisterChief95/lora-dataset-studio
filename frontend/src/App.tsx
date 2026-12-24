@@ -1319,6 +1319,7 @@ export default function App() {
     setCaptioning(true);
     showStatus(`Loading model & captioning ${selectedImage.name}...`);
     try {
+      await awaitPendingMaskSaves();
       await flushStateSaves();
       const res = await api.caption(selectedImage.name, captionCfg);
       setImages((list) =>
@@ -1340,6 +1341,7 @@ export default function App() {
   const handleBatchCaption = async (overwrite: boolean, names: string[] | null = null): Promise<void> => {
     if (images.length === 0) return;
     try {
+      await awaitPendingMaskSaves();
       await flushStateSaves();
     } catch (err) {
       showError(err);
