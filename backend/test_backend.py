@@ -3308,3 +3308,48 @@ def test_captioner_does_not_see_masked_out_areas(tmp_path: Path, monkeypatch):
     response = client.post("/api/caption/a.png", json={})
     assert response.status_code == 400 and "excludes the whole image" in response.json()["detail"]
     assert len(seen) == calls
+
+
+def test_trigger_word_folders_group_and_move_exports(tmp_path: Path, monkeypatch):
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+    ws = tmp_path / "ws"
+    (ws / "sub").mkdir(parents=True)
+    out = tmp_path / "out"
+    captions = {"a.png": "Ohwx_Man, outdoors", "sub/b.png": "a photo of sks dog, grass", "sub/c.png": "sksx, sks-style"}
+    for name, caption in captions.items():
+        Image.new("RGB", (64, 64), "red").save(ws / name)
+        (ws / name).with_suffix(".txt").write_text(caption, encoding="utf-8")
+
+    client = TestClient(app, base_url="http://127.0.0.1:8000")
+    assert client.post("/api/workspace/open", json={"workspace_dir": str(ws), "output_dir": str(out)}).status_code == 200
+    prefs = client.put("/api/project/preferences", json={"export_trigger_folders": "ohwx man, sks"})
+    assert prefs.json()["export_trigger_folders"] == "ohwx man, sks"
+
+    res = client.post("/api/export-all").json()
+    assert res["errors"] == []
+    assert res["unmatched_trigger"] == 1
+    exp = out / "export"
+    assert (exp / "ohwx man" / "a.png").is_file()
+    assert (exp / "ohwx man" / "a.txt").is_file()
+    assert (exp / "sks" / "b.png").is_file()
+    assert (exp / "sub" / "c.png").is_file()
+
+    # A new trigger word moves nothing on a tags-only export, and moves everything on a full one
+    client.put("/api/state/a.png", json={"caption": "sks, indoors"})
+    client.post("/api/export-all", json={"mode": "tags"})
+    assert (exp / "ohwx man" / "a.txt").read_text(encoding="utf-8") == "sks, indoors"
+    assert not (exp / "sks" / "a.txt").exists()
+    assert client.post("/api/export/a.png").status_code == 200
+    assert (exp / "sks" / "a.png").is_file()
+    assert (exp / "sks" / "a.txt").is_file()
+    assert not (exp / "ohwx man" / "a.png").exists()
+    assert not (exp / "ohwx man" / "a.txt").exists()
+
+    # An empty setting turns the folders off again
+    client.put("/api/project/preferences", json={"export_trigger_folders": ""})
+    client.post("/api/export-all")
+    assert (exp / "a.png").is_file()
+    assert (exp / "sub" / "b.png").is_file()
+    assert not (exp / "sks" / "a.png").exists()

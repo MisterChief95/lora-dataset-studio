@@ -145,6 +145,7 @@ export interface WorkspaceInfo {
   export_mask_suffix?: string;
   export_mask_folder?: boolean;
   export_format?: 'png' | 'jpg' | 'webp';
+  export_trigger_folders?: string;
   images: WorkspaceImage[];
 }
 
