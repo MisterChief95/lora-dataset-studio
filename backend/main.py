@@ -29,6 +29,7 @@ from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnec
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
+from PIL import Image as PILImage
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from starlette.routing import Route
 
@@ -53,6 +54,7 @@ from image_ops import (
     export_image,
     format_auto_export_stem,
     get_image_size,
+    hide_masked_regions,
     inset_crop_box,
     is_actually_exported,
     is_anchored,
@@ -2176,6 +2178,22 @@ def delete_training_mask(name: str) -> dict[str, Any]:
 
 
 # --- Phase 3: Auto-Captioning & Batch Caption Utilities ---
+def _hide_from_captioner(
+    img: PILImage.Image, out_dir: Path, state: ImageEditState, cfg: CaptionConfig
+) -> PILImage.Image:
+    mask_path = resolve_mask_path(out_dir, state.mask_file)
+    if cfg.mask_fill == "off" or mask_path is None:
+        return img
+    with PILImage.open(mask_path) as raw_m:
+        mask = raw_m.convert("L")
+    if cfg.use_edited:
+        # Unfeathered, so the softened edge does not let hidden pixels back in
+        mask = apply_mask_edits(mask, state, target_size=img.size, apply_feather=False)
+    if not mask.getbbox():
+        raise HTTPException(status_code=400, detail="The training mask excludes the whole image; nothing to caption")
+    return hide_masked_regions(img, mask, cfg.mask_fill)
+
+
 def _caption_image(
     ws: OpenedWorkspace,
     path: Path,
@@ -2190,6 +2208,7 @@ def _caption_image(
     img = load_oriented_image(resolve_inpaint_path(ws.out_dir, state.inpainted_file) or path)
     if cfg.use_edited:
         img = apply_edits(img, state, allow_ai_upscale=False, output_dir=ws.out_dir)
+    img = _hide_from_captioner(img, ws.out_dir, state, cfg)
 
     result = caption_service.generate(img, cfg)
     if load_settings().auto_filter_banned:

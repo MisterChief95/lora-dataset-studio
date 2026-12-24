@@ -74,6 +74,7 @@ const DEFAULT_CAPTION_CFG: CaptionRequest = {
   prefix: '',
   suffix: '',
   use_edited: true,
+  mask_fill: 'gray',
   write_mode: 'replace',
 };
 
