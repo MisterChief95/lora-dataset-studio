@@ -10,6 +10,7 @@ from PIL import Image
 from pydantic import BaseModel, Field
 
 from gpu import model_lock
+from image_ops import MaskFill
 
 CaptionMode = Literal["booru", "natural", "combined"]
 CaptionWriteMode = Literal["replace", "append_line", "append_comma"]
@@ -68,6 +69,7 @@ class CaptionConfig(BaseModel):
     prefix: str = ""
     suffix: str = ""
     use_edited: bool = True
+    mask_fill: MaskFill = "gray"  # what the models see where the training mask excludes; "off" shows everything
     write_mode: CaptionWriteMode = "replace"
 
 

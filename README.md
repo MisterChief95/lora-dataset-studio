@@ -31,6 +31,7 @@ Paint masks directly on the canvas (brush, eraser, adjustable size) to remove wa
 
 ### Auto-Captioning & Bulk Tag Management
 - **Uses Edited Images:** Captions are generated from the inpainted, rotated, and cropped image (toggleable).
+- **Mask-Aware:** Areas the training mask excludes are hidden from the captioner (gray by default; black, white, heavy blur or off), so it does not tag what you will not train on. Weights of 25% and up stay visible.
 - **Booru Tagging Models:**
   - **PixAI Tagger v1.0** (`pixai-labs/pixai-tagger-v1.0`, default) & **PixAI v0.9** (`pixai-labs/pixai-tagger-v0.9`)
   - **WD14 v3 ONNX family:** `wd-eva02-large-tagger-v3`, `wd-vit-large-tagger-v3`, `wd-swinv2-tagger-v3`, `wd-convnext-tagger-v3`

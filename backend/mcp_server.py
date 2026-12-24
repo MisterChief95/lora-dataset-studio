@@ -92,6 +92,7 @@ class CaptionConfigInput(TypedDict, total=False):
     prefix: str
     suffix: str
     use_edited: bool
+    mask_fill: Literal["gray", "black", "white", "blur", "off"]
 
 
 class StudioBackend(Protocol):

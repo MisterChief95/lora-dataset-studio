@@ -3262,3 +3262,49 @@ def test_cleanup_skips_files_recorded_by_another_image_and_failed_recycles(tmp_p
     assert res.json()["deleted_artifacts"] == []
     assert shared.is_file() and (exp / "shared.txt").is_file() and inpaint.is_file()
     assert client.post("/api/workspace/rescan").json()["removed"] == []
+
+
+def test_captioner_does_not_see_masked_out_areas(tmp_path: Path, monkeypatch):
+    import main
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    Image.new("RGB", (64, 64), (200, 0, 0)).save(workspace / "a.png")
+
+    seen: list[Image.Image] = []
+
+    def fake(img, cfg):
+        seen.append(img.convert("RGB"))
+        return {"caption": "tag", "booru": "tag", "natural": ""}
+
+    monkeypatch.setattr(main.caption_service, "generate", fake)
+    client = TestClient(app, base_url=BASE_URL)
+    assert client.post("/api/workspace/open", json={"workspace_dir": str(workspace)}).status_code == 200
+    # Exclude the left half, then crop to the middle so the mask has to follow the crop
+    mask = Image.new("L", (64, 64), 255)
+    mask.paste(0, (0, 0, 32, 64))
+    buf = io.BytesIO()
+    mask.save(buf, format="PNG")
+    encoded = base64.b64encode(buf.getvalue()).decode()
+    assert client.put("/api/mask/a.png", json={"mask_png_base64": encoded}).status_code == 200
+    crop = {"x": 0.25, "y": 0.0, "width": 0.5, "height": 1.0}
+    assert client.put("/api/state/a.png", json={"crop": crop, "target_mp": None}).status_code == 200
+
+    assert client.post("/api/caption/a.png", json={}).status_code == 200
+    assert seen[-1].size == (32, 64)
+    assert seen[-1].getpixel((2, 30)) == (127, 127, 127) and seen[-1].getpixel((29, 30)) == (200, 0, 0)
+
+    assert client.post("/api/caption/a.png", json={"mask_fill": "off"}).status_code == 200
+    assert seen[-1].getpixel((2, 30)) == (200, 0, 0)
+
+    # Without edits the model sees the whole source, so the mask stays uncropped
+    assert client.post("/api/caption/a.png", json={"use_edited": False, "mask_fill": "black"}).status_code == 200
+    assert seen[-1].size == (64, 64)
+    assert seen[-1].getpixel((2, 30)) == (0, 0, 0) and seen[-1].getpixel((60, 30)) == (200, 0, 0)
+
+    # A mask that leaves nothing is reported instead of captioning a blank picture
+    assert client.put("/api/state/a.png", json={"crop": {**crop, "x": 0.0}}).status_code == 200
+    calls = len(seen)
+    response = client.post("/api/caption/a.png", json={})
+    assert response.status_code == 400 and "excludes the whole image" in response.json()["detail"]
+    assert len(seen) == calls

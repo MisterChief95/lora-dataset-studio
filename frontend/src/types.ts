@@ -230,6 +230,8 @@ export type BooruModel =
 export type NaturalModel = 'florence2_large' | 'florence2_base' | 'joycaption' | 'blip2';
 export type FlorenceTask = '<CAPTION>' | '<DETAILED_CAPTION>' | '<MORE_DETAILED_CAPTION>';
 
+export type MaskFill = 'gray' | 'black' | 'white' | 'blur' | 'off';
+
 export interface CaptionRequest {
   mode: CaptionMode;
   booru_model: BooruModel;
@@ -240,6 +242,7 @@ export interface CaptionRequest {
   prefix: string;
   suffix: string;
   use_edited: boolean;
+  mask_fill: MaskFill;
   write_mode: CaptionWriteMode;
 }
 

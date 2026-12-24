@@ -653,6 +653,29 @@ def composite_mask_overlay(
     return Image.fromarray(np.round(np.clip(comp, 0.0, 255.0)).astype(np.uint8), mode="RGB")
 
 
+MaskFill = Literal["gray", "black", "white", "blur", "off"]
+# Weights from here up still train enough to be worth describing, so they stay fully visible
+_MASK_VISIBLE_WEIGHT = 0.25
+
+
+def hide_masked_regions(img: Image.Image, mask: Image.Image, fill: MaskFill = "gray") -> Image.Image:
+    """Paint over what `mask` excludes from training, so a captioner cannot describe it.
+
+    `mask` must already be aligned with `img`. Weight 0 is fully replaced, fading to untouched at 25%.
+    """
+    rgb = img.convert("RGB")
+    if fill == "off":
+        return rgb
+    keep = mask.convert("L").point(lambda v: min(255, round(v / _MASK_VISIBLE_WEIGHT)))
+    if keep.size != rgb.size:
+        keep = keep.resize(rgb.size, Image.Resampling.BILINEAR)
+    if fill == "blur":
+        backdrop = rgb.filter(ImageFilter.GaussianBlur(radius=max(rgb.size) / 20))
+    else:
+        backdrop = Image.new("RGB", rgb.size, {"gray": (127, 127, 127), "black": (0, 0, 0), "white": (255, 255, 255)}[fill])
+    return Image.composite(rgb, backdrop, keep)
+
+
 MaskSpace = Literal["source", "post_orientation", "post_crop"]
 
 

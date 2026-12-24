@@ -6,6 +6,7 @@ import type {
   CaptionRequest,
   CaptionWriteMode,
   FlorenceTask,
+  MaskFill,
   NaturalModel,
 } from '../types';
 
@@ -153,6 +154,27 @@ export function CaptionPanel({
           )}
         </section>
       )}
+
+      {/* Training mask handling */}
+      <section className="space-y-1 pt-2 border-t border-zinc-800">
+        <label className="block space-y-1">
+          <span className="text-zinc-400">Masked-Out Areas</span>
+          <select
+            value={config.mask_fill}
+            onChange={(e) => onConfigChange({ mask_fill: e.target.value as MaskFill })}
+            className="w-full bg-zinc-950 border border-zinc-800 rounded-md px-2 py-1.5 text-zinc-200 focus:outline-none focus:border-indigo-500"
+          >
+            <option value="gray">Hide with gray</option>
+            <option value="black">Hide with black</option>
+            <option value="white">Hide with white</option>
+            <option value="blur">Hide with heavy blur</option>
+            <option value="off">Show to the tagger</option>
+          </select>
+        </label>
+        <p className="text-[10px] text-zinc-500">
+          Applies to images with a training mask. Areas painted at 25% or more stay visible.
+        </p>
+      </section>
 
       {/* Trigger word prefix / suffix */}
       <section className="space-y-2 pt-2 border-t border-zinc-800">
