@@ -2269,6 +2269,7 @@ def apply_edit_candidate(candidate_id: str, req: ApplyEditRequest) -> dict[str, 
         save_image(result, out_file, format="PNG")
         with ws.edit(found.name) as live:
             live.inpainted_file = out_file.relative_to(ws.out_dir).as_posix()
+            live.matte_file = None
             live.exported = False
             response = {"name": found.name, "state": live.model_dump()}
     else:

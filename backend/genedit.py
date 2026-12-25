@@ -266,11 +266,13 @@ def _free_comfy_memory() -> None:
 def _unload_local_models() -> None:
     from captioner import caption_service
     from inpaint import inpaint_service  # imports this module
+    from matting import matting_service
     from upscaler import upscale_service
 
     inpaint_service.unload()  # includes genedit_service
     caption_service.unload()
     upscale_service.unload()
+    matting_service.unload()
 
 
 # --- Tasks ---
@@ -298,7 +300,10 @@ class GenEditService:
     def _load(self, model_id: str, factory: Callable[[str], Any]) -> Any:
         """The cached pipeline for `model_id`, replacing whatever else was loaded. Call under model_lock."""
         if self._pipe is None or self._model_id != model_id:
+            from matting import matting_service
+
             self.unload()
+            matting_service.unload()
             _free_comfy_memory()
             try:
                 self._pipe, self._model_id = factory(model_id), model_id

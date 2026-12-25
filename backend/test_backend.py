@@ -3470,6 +3470,7 @@ def _png_bytes(size: tuple[int, int], color) -> bytes:
 
 def test_qwen_edit_stages_then_replaces_or_saves_new(tmp_path: Path, monkeypatch):
     import genedit
+    import main
 
     _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
     source = tmp_path / "ds" / "a.png"
@@ -3501,8 +3502,10 @@ def test_qwen_edit_stages_then_replaces_or_saves_new(tmp_path: Path, monkeypatch
     assert client.post("/api/edit/a.png", data={"prompt": "x"}, files=too_many).status_code == 400
     assert client.get("/api/edit-candidate/..%2F..%2Fa").status_code == 404
 
+    main.session.states["a.png"].matte_file = ".matte_cache/a.png.u2net.old.png"  # a matte of the old base
     res = client.post(f"/api/edit-candidate/{second}/apply", json={"mode": "replace"})
     assert res.status_code == 200, res.text
+    assert res.json()["state"]["matte_file"] is None
     with Image.open(tmp_path / "ds" / "output" / res.json()["state"]["inpainted_file"]) as out:
         assert out.size == (320, 160)  # back in the base image's orientation and size
     assert source.read_bytes() == original
@@ -3719,3 +3722,18 @@ def test_caption_use_edited_computes_the_matte(tmp_path: Path, monkeypatch):
     res = client.post("/api/caption/a.png", json={"use_edited": True})
     assert res.status_code == 200, res.text
     assert runs == ["birefnet-general"] and seen == [(24, 24, 27)]  # background hidden
+
+
+def test_generative_models_unload_background_removal(monkeypatch):
+    import genedit
+    from matting import matting_service
+
+    monkeypatch.setattr(genedit, "_comfy_used", False)
+    matting_service._session = ("u2net", object())
+    genedit._unload_local_models()  # before a ComfyUI job
+    assert matting_service.loaded_models == []
+
+    matting_service._session = ("u2net", object())
+    service = genedit.GenEditService()
+    service._load("some/model", lambda _: object())  # before a local pipeline
+    assert matting_service.loaded_models == []
