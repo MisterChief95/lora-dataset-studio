@@ -36,7 +36,8 @@ Local-first, **non-destructive** image pre-processing, relighting/chroma-keying,
 | `main.py` | FastAPI app, `WorkspaceSession`, REST & WebSocket endpoints, MCP Streamable HTTP mount (`/mcp`), native `tkinter` folder/file dialogs, thumbnail caching (`.thumb_cache/`), background upload/serve/delete (`.bg_cache/`). |
 | `image_ops.py` | `CropBox`, `ChromaKeySettings`, `ColorAdjustments`, `ImageEditState`, `apply_visual_effects`, `apply_chroma_key`, `apply_color_adjustments`, `apply_orientation`, `apply_edits`, `render_thumbnail_bytes`, `export_image`, manifest load/save, solid-border detection. |
 | `settings_store.py` | Global `~/.lora-dataset-studio-settings.json` (`AppSettings`), `ProjectRecord`, `recent_projects`, banned tag filtering/normalization, `write_and_record_project`, `remove_recent_project(..., delete_files=False)`. |
-| `inpaint.py` | Mask decoding (post-orientation natural resolution), OpenCV Telea/NS, LaMa ONNX, SDXL inpainting. |
+| `inpaint.py` | Mask decoding (post-orientation natural resolution), OpenCV Telea/NS, LaMa ONNX; SDXL requests go to `genedit.py`. |
+| `genedit.py` | Generative models (SDXL inpainting) through diffusers or ComfyUI (`gen_backend`). ComfyUI workflows are API-format JSON in `backend/workflows/` whose nodes are found by `_meta.title` (`LDS_*`); inputs go to ComfyUI's `temp` folder and results come from `PreviewImage`. |
 | `captioner.py` | Booru taggers (PixAI v1.0/v0.9, WD14 v3 ONNX, JoyTag) and VLMs (Florence-2, JoyCaption Alpha 2, BLIP-2), caption merging. |
 | `upscaler.py` | Spandrel tiled GPU upscaler (`4x-UltraSharp`, `4x-NMKD-Siax`, `RealESRGAN x4plus`, custom `.pth`/`.safetensors`). |
 | `mcp_server.py` | MCP server for dataset inspection, captioning, transforms, masks, export and undo (in-process at `/mcp` and as a stdio bridge). Register tools with `tool(...)` so errors reach the client and unknown arguments are rejected. |
@@ -106,6 +107,7 @@ run.bat
 ```
 
 ### Gotchas for Future Agents
+- **Generative settings are global and local-only:** `LOCAL_ONLY_SETTINGS` (ComfyUI URL, model names, workflow path) can only be changed by a client on this computer and are never read from a project file. ComfyUI URLs must be loopback or private addresses; UNC paths are refused.
 - **Local access only:** Requests must use a `127.0.0.1`/`localhost` Host, and WebSockets and writes must come from the app's own origin (same as the Host header, or `_ALLOWED_ORIGINS`), so the Vite proxy keeps `changeOrigin: false`. Non-loopback clients cannot use dialogs, `/mcp`, mask `file_path` or set `upscale_model_path`. The launchers' `--accept-lan` flag (env `LORA_STUDIO_ACCEPT_LAN`) also admits private IPs and this machine's name (`_is_trusted_host` in `main.py`), never other domains. Tests need `TestClient(app, base_url="http://127.0.0.1:8000")`.
 - **Export format & cleanup:** The format is a project preference (`export_format`), stamped onto state copies at export; `ImageEditState.output_format` is not user-set. A full Export All (`names=None`, mode `all` or `images`) deletes the app's earlier exports of excluded images.
 - **Trigger folders:** The project's `export_trigger_folders` (comma-separated) puts a picture with a matching caption in `export/<word>/`, replacing its source subfolder; this applies to every export. Tags-only and masks-only exports stay beside an already exported picture.

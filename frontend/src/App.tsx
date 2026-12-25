@@ -88,6 +88,11 @@ const DEFAULT_SETTINGS: AppSettings = {
   default_mask_suffix: '_mask',
   ui_font_scale: 100,
   thumbnail_fit: 'cover',
+  gen_backend: 'diffusers',
+  comfyui_url: 'http://127.0.0.1:8188',
+  sdxl_model: 'diffusers/stable-diffusion-xl-1.0-inpainting-0.1',
+  comfyui_sdxl_checkpoint: '',
+  comfyui_inpaint_workflow: '',
 };
 
 function captionSyncNote(count?: number) {

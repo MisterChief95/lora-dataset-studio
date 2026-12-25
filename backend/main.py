@@ -27,13 +27,14 @@ from urllib.parse import urlsplit
 import anyio
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image as PILImage
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from starlette.routing import Route
 
 from captioner import CaptionConfig, caption_service, merge_caption
+from genedit import GenEditError, genedit_service
 from image_ops import (
     ChromaKeySettings,
     ColorAdjustments,
@@ -77,6 +78,7 @@ from image_ops import (
 from inpaint import InpaintMethod, inpaint_service
 from mcp_server import build_mcp_server
 from settings_store import (
+    LOCAL_ONLY_SETTINGS,
     AppSettings,
     ProjectRecord,
     add_tags_to_caption,
@@ -240,6 +242,11 @@ class _TrustedAccessMiddleware:
 
 
 app.add_middleware(_TrustedAccessMiddleware)
+
+
+@app.exception_handler(GenEditError)
+def _genedit_failed(_request: Any, exc: GenEditError) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=502)
 
 
 @dataclass(frozen=True)
@@ -733,6 +740,7 @@ def health() -> dict[str, Any]:
         "vram_allocated_mb": vram_mb,
         "loaded_models": [
             *inpaint_service.loaded_models,
+            *genedit_service.loaded_models,
             *caption_service.loaded_models,
             *upscale_service.loaded_models,
         ],
@@ -2636,7 +2644,11 @@ def get_settings() -> dict[str, Any]:
 def update_settings(settings: AppSettings) -> dict[str, Any]:
     """Update the fields present in the body. The recent-projects list is only changed by opening and removing."""
     changes = {f: getattr(settings, f) for f in settings.model_fields_set - {"recent_projects"}}
-    saved = save_settings(load_settings().model_copy(update=changes))
+    current = load_settings()
+    # Compared by value: the UI sends every field, and LAN clients may still save the others
+    if any(f in changes and changes[f] != getattr(current, f) for f in LOCAL_ONLY_SETTINGS):
+        _require_local("Changing the ComfyUI address or model paths")
+    saved = save_settings(current.model_copy(update=changes))
     return saved.model_dump()
 
 

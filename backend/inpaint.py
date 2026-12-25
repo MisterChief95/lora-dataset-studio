@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import gc
 import io
 from typing import Literal
 
@@ -9,43 +8,32 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from gpu import model_lock
+from genedit import genedit_service
+from gpu import free_vram, model_lock
 from image_ops import ImageEditState
 
 InpaintMethod = Literal["opencv_telea", "opencv_ns", "lama", "sdxl"]
 
 LAMA_ONNX_REPO = "Carve/LaMa-ONNX"
 LAMA_ONNX_FILE = "lama_fp32.onnx"
-SDXL_INPAINT_ID = "diffusers/stable-diffusion-xl-1.0-inpainting-0.1"
 
 
 class InpaintService:
     def __init__(self) -> None:
         self._lama: object | None = None
-        self._sdxl: object | None = None
 
     @property
     def loaded_models(self) -> list[str]:
         names: list[str] = []
         if self._lama is not None:
             names.append("big-lama")
-        if self._sdxl is not None:
-            names.append(SDXL_INPAINT_ID)
         return names
 
     def unload(self) -> list[str]:
         with model_lock:
-            unloaded = self.loaded_models
+            unloaded = [*self.loaded_models, *genedit_service.unload()]
             self._lama = None
-            self._sdxl = None
-        gc.collect()
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
+        free_vram()
         return unloaded
 
     def decode_mask(
@@ -98,8 +86,7 @@ class InpaintService:
             with model_lock:
                 result = self._run_lama(rgb, mask)
         elif method == "sdxl":
-            with model_lock:
-                result = self._run_sdxl(rgb, mask, prompt)
+            result = genedit_service.inpaint(rgb, mask, prompt)
         else:
             raise ValueError(f"Unsupported inpaint method: {method}")
         if image.mode == "RGBA":
@@ -175,48 +162,6 @@ class InpaintService:
         result = rgb.copy()
         result.paste(patch, (cx0, cy0), mask=crop_mask)
         return result
-
-    def _get_sdxl(self):
-        import torch
-        from diffusers import AutoPipelineForInpainting
-
-        if self._sdxl is None:
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-            dtype = torch.bfloat16 if device == "cuda" else torch.float32
-            pipe = AutoPipelineForInpainting.from_pretrained(
-                SDXL_INPAINT_ID,
-                torch_dtype=dtype,
-                variant="fp16" if device == "cuda" else None,
-            )
-            pipe = pipe.to(device)
-            self._sdxl = pipe
-        return self._sdxl
-
-    def _run_sdxl(self, rgb: Image.Image, mask: Image.Image, prompt: str) -> Image.Image:
-        pipe = self._get_sdxl()
-        orig_w, orig_h = rgb.size
-
-        # Scale working resolution near 1024px (multiple of 8) for SDXL stability
-        scale = min(1.0, 1024.0 / max(orig_w, orig_h))
-        work_w = max(64, int(round((orig_w * scale) / 8)) * 8)
-        work_h = max(64, int(round((orig_h * scale) / 8)) * 8)
-
-        img_in = rgb.resize((work_w, work_h), Image.Resampling.LANCZOS)
-        mask_in = mask.resize((work_w, work_h), Image.Resampling.NEAREST)
-
-        result = pipe(
-            prompt=prompt.strip() or "seamless natural background, high quality, detailed",
-            image=img_in,
-            mask_image=mask_in,
-            width=work_w,
-            height=work_h,
-            num_inference_steps=25,
-            strength=0.95,
-        ).images[0]
-
-        result = result.resize((orig_w, orig_h), Image.Resampling.LANCZOS)
-        # Composite strictly inside the mask so unmasked regions remain untouched
-        return Image.composite(result, rgb, mask)
 
 
 inpaint_service = InpaintService()

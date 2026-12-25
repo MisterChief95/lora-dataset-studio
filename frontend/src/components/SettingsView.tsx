@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Download, Save, ShieldBan, Trash2, Type, Upload } from 'lucide-react';
-import type { AppSettings, UpscalerMode } from '../types';
+import type { AppSettings, GenBackend, UpscalerMode } from '../types';
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -409,6 +409,48 @@ export function SettingsView({
               />
             </label>
           </div>
+        </section>
+
+        {/* Generative backend */}
+        <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-4 space-y-3">
+          <div>
+            <h2 className="text-sm font-semibold text-zinc-200">Generative Backend</h2>
+            <p className="text-[11px] text-zinc-400 mt-0.5">
+              Runs SDXL inpainting. Can only be changed on the computer running the app, except for the backend choice.
+            </p>
+          </div>
+
+          <label className="block space-y-1">
+            <span className="text-zinc-400">Backend</span>
+            <select
+              value={draft.gen_backend}
+              onChange={(e) => setDraft({ ...draft, gen_backend: e.target.value as GenBackend })}
+              className="w-full bg-zinc-950 border border-zinc-800 rounded-md px-2 py-1.5 text-zinc-200 focus:outline-none focus:border-indigo-500"
+            >
+              <option value="diffusers">Built-in (diffusers)</option>
+              <option value="comfyui">ComfyUI</option>
+            </select>
+          </label>
+
+          {(draft.gen_backend === 'comfyui'
+            ? ([
+                ['comfyui_url', 'ComfyUI URL (localhost or private IP)', 'http://127.0.0.1:8188'],
+                ['comfyui_sdxl_checkpoint', 'SDXL inpaint checkpoint (name as ComfyUI lists it)', 'sdxl_inpaint.safetensors'],
+                ['comfyui_inpaint_workflow', 'Custom inpaint workflow, API format (optional)', 'Bundled workflow'],
+              ] as const)
+            : ([['sdxl_model', 'SDXL inpaint model (Hugging Face id or diffusers folder)', '']] as const)
+          ).map(([key, label, placeholder]) => (
+            <label key={key} className="block space-y-1">
+              <span className="text-zinc-400">{label}</span>
+              <input
+                type="text"
+                value={draft[key]}
+                placeholder={placeholder}
+                onChange={(e) => setDraft({ ...draft, [key]: e.target.value })}
+                className="w-full bg-zinc-950 border border-zinc-800 rounded-md px-2 py-1.5 font-mono text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-indigo-500"
+              />
+            </label>
+          ))}
         </section>
       </div>
     </div>

@@ -28,7 +28,7 @@ A local-first, **non-destructive** image pre-processing, inpainting, upscaling, 
 Paint masks directly on the canvas (brush, eraser, adjustable size) to remove watermarks, UI overlays, or unwanted objects:
 - **OpenCV Telea / Navier-Stokes:** Instant CPU content-aware fill.
 - **LaMa ONNX (`Carve/LaMa-ONNX`):** Fast GPU structural inpainting via `onnxruntime-gpu` with mask-bounding-box context cropping.
-- **SDXL Inpainting (`diffusers/stable-diffusion-xl-1.0-inpainting-0.1`):** Prompt-guided generative inpainting.
+- **SDXL Inpainting:** Prompt-guided generative inpainting, with built-in `diffusers` (default model `diffusers/stable-diffusion-xl-1.0-inpainting-0.1`) or through your own [ComfyUI](https://github.com/comfyanonymous/ComfyUI) (Settings, Generative Backend). ComfyUI needs an SDXL checkpoint; a custom API-format workflow can replace the bundled one if it titles its nodes `LDS_IMAGE_1`, `LDS_MASK`, `LDS_PROMPT` and `LDS_OUTPUT` (a `PreviewImage`).
 
 ### Auto-Captioning & Bulk Tag Management
 - **Uses Edited Images:** Captions are generated from the inpainted, rotated, and cropped image (toggleable).
