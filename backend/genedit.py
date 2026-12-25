@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import json
 import math
+import os
 import random
 import time
 import urllib.error
@@ -156,8 +157,9 @@ def _rewritten_prompt(answer: str) -> str:
 def _pe_system_prompt(model_id: str) -> str:
     """The system prompt the enhancer was trained with, which ships beside its weights (only this file is fetched)."""
     try:
-        if Path(model_id).is_dir():
-            path = Path(model_id) / "system_prompt.txt"
+        folder = Path(model_id).expanduser()
+        if folder.is_dir():
+            path = folder / "system_prompt.txt"
         else:
             from huggingface_hub import hf_hub_download
 
@@ -372,6 +374,7 @@ class GenEditService:
             answer = self._enhance_comfy(settings, images, prompt, system)
         else:
             with model_lock:
+                _unload_local_models()  # 9B: leftovers would push it onto the CPU
                 try:
                     answer = _run_pe(self._load(settings.qwen_pe_model, _load_pe), images, prompt, system)
                 finally:
@@ -490,9 +493,9 @@ def _load_pe(model_id: str) -> Any:
 
     cuda = torch.cuda.is_available()
     model = AutoModelForImageTextToText.from_pretrained(
-        model_id, dtype=torch.bfloat16 if cuda else torch.float32, device_map="auto" if cuda else None
+        os.path.expanduser(model_id), dtype=torch.bfloat16 if cuda else torch.float32, device_map="auto" if cuda else None
     )
-    return AutoProcessor.from_pretrained(model_id), model.eval()
+    return AutoProcessor.from_pretrained(os.path.expanduser(model_id)), model.eval()
 
 
 def _run_pe(loaded: Any, images: list[Image.Image], prompt: str, system: str) -> str:
