@@ -46,6 +46,7 @@ from image_ops import (
     MaskSpace,
     apply_edits,
     apply_mask_edits,
+    apply_matte,
     apply_orientation,
     apply_visual_effects,
     compute_chroma_key_mask,
@@ -55,6 +56,7 @@ from image_ops import (
     expected_mask_export_path,
     export_dir,
     export_image,
+    flatten_alpha,
     format_auto_export_stem,
     get_image_size,
     hide_masked_regions,
@@ -64,14 +66,18 @@ from image_ops import (
     is_export_file,
     list_images,
     load_manifest,
+    load_matte,
     load_oriented_image,
     mask_path_for,
     output_size,
     map_mask_to_source_space,
+    needs_matte,
     render_mask_shapes,
     render_thumbnail_bytes,
+    require_matte,
     resolve_inpaint_path,
     resolve_mask_path,
+    resolve_matte_path,
     sanitize_export_stem,
     sanitize_mask_suffix,
     save_image,
@@ -79,6 +85,7 @@ from image_ops import (
     unorient_image,
 )
 from inpaint import InpaintMethod, inpaint_service
+from matting import matte_rel, matting_service
 from mcp_server import build_mcp_server
 from settings_store import (
     LOCAL_ONLY_SETTINGS,
@@ -746,6 +753,7 @@ def health() -> dict[str, Any]:
             *genedit_service.loaded_models,
             *caption_service.loaded_models,
             *upscale_service.loaded_models,
+            *matting_service.loaded_models,
         ],
     }
 
@@ -1059,6 +1067,53 @@ def get_image(
     return Response(content=buf.getvalue(), media_type=media, headers={"Cache-Control": "no-store"})
 
 
+def _ensure_matte(ws: OpenedWorkspace, rel: str, source: Path) -> None:
+    """Compute and record `rel`'s matte unless it is current. Never call while holding session.lock."""
+    state = ws.snapshot(rel)
+    model = state.chroma_key.model
+
+    def base_of(current: ImageEditState) -> Path:
+        return resolve_inpaint_path(ws.out_dir, current.inpainted_file) or source
+
+    try:
+        base = base_of(state)
+        matte_file = matte_rel(ws.out_dir, rel, model, base)
+        out_file = (ws.out_dir / matte_file).resolve()
+        if not out_file.is_relative_to((ws.out_dir / ".matte_cache").resolve()):
+            raise ValueError("matte path leaves .matte_cache")
+        if not out_file.is_file():
+            matte = matting_service.run(load_oriented_image(base), model)
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            save_image(matte, out_file, format="PNG")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Background removal failed: {exc}") from exc
+    if state.matte_file == matte_file:
+        return
+    with ws.edit(rel) as live:
+        if not out_file.is_file():  # pruned before it was recorded
+            raise HTTPException(status_code=409, detail="The matte was removed during background removal; try again.")
+        if live.chroma_key.model != model or matte_rel(ws.out_dir, rel, model, base_of(live)) != matte_file:
+            raise HTTPException(status_code=409, detail="The image changed during background removal; try again.")
+        live.matte_file = matte_file
+
+
+def _preview_matte(name: str, apply_effects: bool) -> None:
+    ws = session.current()
+    if apply_effects and needs_matte(ws.snapshot(name).chroma_key):
+        _ensure_matte(ws, name, session.resolve_source(name))
+
+
+@app.post("/api/matte/{name:path}")
+@_canonical_name
+def compute_matte(name: str) -> dict[str, Any]:
+    source = session.resolve_source(name)
+    ws = session.current()
+    if not needs_matte(ws.snapshot(name).chroma_key):
+        raise HTTPException(status_code=400, detail="Model background removal is not selected for this image.")
+    _ensure_matte(ws, name, source)
+    return {"name": name, "state": ws.snapshot(name).model_dump()}
+
+
 def _thumb_cache_key(rel: str, target: Path, state: ImageEditState | None) -> str:
     mtime = target.stat().st_mtime_ns
     if state is None:
@@ -1071,6 +1126,8 @@ def _thumb_cache_key(rel: str, target: Path, state: ImageEditState | None) -> st
             else ""
         )
         ca_s = "" if state.color_adjust.is_identity() else state.color_adjust.model_dump_json()
+        if needs_matte(state.chroma_key):
+            ck_s += f"|{state.matte_file or ''}"
         sig = (
             f"{rel}|{mtime}|{state.rotate90}|{state.straighten:.3f}|"
             f"{int(state.flip_h)}|{int(state.flip_v)}|{crop_s}|{state.inpainted_file or ''}|{ck_s}|{ca_s}"
@@ -1228,6 +1285,11 @@ def _cleanup_image_artifacts(
         if cached is not None and _discard(cached):
             deleted.append(cached.relative_to(out_root).as_posix())
 
+    matte = resolve_matte_path(out_dir, state.matte_file)
+    if matte is not None:
+        matte.unlink(missing_ok=True)  # derived, so no need to recycle it
+        deleted.append(matte.relative_to(out_root).as_posix())
+
     # Call after removing `state` from the manifest: files another image records are not this one's
     recorded = {
         _norm_path_key(out_dir / f)
@@ -1334,6 +1396,14 @@ def prune_orphans(req: PruneOrphansRequest | None = None) -> dict[str, Any]:
                 if _discard(p):
                     deleted_files.append(p.resolve().relative_to(out_root).as_posix())
 
+    matte_root = (out_dir / ".matte_cache").resolve()
+    if matte_root.is_dir():
+        live_mattes = {resolve_matte_path(out_dir, state.matte_file) for state in session.states.values()}
+        for p in list(matte_root.rglob("*.png")):
+            if p.is_file() and p.resolve() not in live_mattes:
+                p.unlink(missing_ok=True)
+                deleted_files.append(p.resolve().relative_to(out_root).as_posix())
+
     if orphan_keys or deleted_files:
         session.persist()
 
@@ -1365,7 +1435,7 @@ def update_state(name: str, state: ImageEditState) -> dict[str, Any]:
     changes = {field: getattr(state, field) for field in state.model_fields_set}
     if existing is not None:
         # Server-managed inpaint, mask & export pointers: stale or undo saves never change them
-        for field in ("inpainted_file", "mask_file", "exported_mask_file", "exported_file"):
+        for field in ("inpainted_file", "mask_file", "matte_file", "exported_mask_file", "exported_file"):
             changes.pop(field, None)
         state = existing.model_copy(update=changes)
     if existing is None or state.upscale_model_path != existing.upscale_model_path:
@@ -1563,6 +1633,8 @@ def _plan_export(
 def _export_one(job: _ExportJob, path: Path, rel: str) -> tuple[Path | None, Path | None, Path | None, Any]:
     """Export one image, then settle what it replaced and record the result."""
     ws, out_dir = job.ws, job.ws.out_dir
+    if job.mode in ("all", "images") and needs_matte(ws.snapshot(rel).chroma_key):
+        _ensure_matte(ws, rel, path)
     state = ws.snapshot(rel)
     before = state.model_copy(deep=True)
     state.output_format = job.export_format
@@ -1995,6 +2067,7 @@ def run_inpaint(name: str, req: InpaintRequest) -> dict[str, Any]:
     save_image(result, out_file, format="PNG")
     with ws.edit(name) as live:
         live.inpainted_file = out_file.relative_to(ws.out_dir).as_posix()
+        live.matte_file = None
         live.exported = False
         return {"name": name, "state": live.model_dump()}
 
@@ -2011,6 +2084,7 @@ def clear_inpaint(name: str) -> dict[str, Any]:
         if cached is not None:
             cached.unlink()
         state.inpainted_file = None
+        state.matte_file = None
         state.exported = False
         session.states[name] = state
         session.persist()
@@ -2195,6 +2269,7 @@ def apply_edit_candidate(candidate_id: str, req: ApplyEditRequest) -> dict[str, 
         save_image(result, out_file, format="PNG")
         with ws.edit(found.name) as live:
             live.inpainted_file = out_file.relative_to(ws.out_dir).as_posix()
+            live.matte_file = None
             live.exported = False
             response = {"name": found.name, "state": live.model_dump()}
     else:
@@ -2411,18 +2486,32 @@ def create_training_mask_shapes(name: str, req: MaskShapesRequest) -> dict[str, 
 
 
 @app.post("/api/mask/{name:path}/from-chroma-key")
-@_locked
 @_canonical_name
 def create_training_mask_from_chroma_key(name: str) -> dict[str, Any]:
+    """Training mask from background removal, whether chroma key or model matte."""
     source = session.resolve_source(name)
-    ws, out_dir = session.require()
-    state = session.states.get(name, ImageEditState())
-    base_path = session.active_image_path(name, use_inpaint=True)
-    if not state.chroma_key.enabled:
-        raise HTTPException(status_code=400, detail="Chroma key is not enabled for this image.")
-    img = load_oriented_image(base_path)
-    source_mask = compute_chroma_key_mask(img, state.chroma_key)
-    saved_state, stats = _save_training_mask(name, source, ws, out_dir, source_mask)
+    opened = session.current()
+    ck = opened.snapshot(name).chroma_key
+    if not ck.enabled:
+        raise HTTPException(status_code=400, detail="Background removal is not enabled for this image.")
+    if needs_matte(ck):
+        _ensure_matte(opened, name, source)  # before taking the lock: this runs the model
+    with session.lock:
+        ws, out_dir = session.require()
+        if out_dir != opened.out_dir:
+            raise HTTPException(status_code=409, detail="Another project was opened. Reload before making changes.")
+        state = session.states.get(name, ImageEditState())
+        if not state.chroma_key.enabled:
+            raise HTTPException(status_code=409, detail="Background removal was turned off; try again.")
+        img = load_oriented_image(session.active_image_path(name, use_inpaint=True))
+        if needs_matte(state.chroma_key):
+            matte = load_matte(out_dir, state, img.size)
+            if matte is None:
+                raise HTTPException(status_code=409, detail="The image changed during background removal; try again.")
+            source_mask = apply_matte(img, matte)
+        else:
+            source_mask = compute_chroma_key_mask(img, state.chroma_key)
+        saved_state, stats = _save_training_mask(name, source, ws, out_dir, source_mask)
     return {"name": name, "state": saved_state.model_dump(), "stats": stats}
 
 
@@ -2475,7 +2564,14 @@ def _caption_image(
     state = ws.snapshot(rel)
     img = load_oriented_image(resolve_inpaint_path(ws.out_dir, state.inpainted_file) or path)
     if cfg.use_edited:
+        if needs_matte(state.chroma_key):
+            _ensure_matte(ws, rel, path)
+            state = ws.snapshot(rel)
+            img = load_oriented_image(resolve_inpaint_path(ws.out_dir, state.inpainted_file) or path)
+            require_matte(ws.out_dir, state, img.size)
         img = apply_edits(img, state, allow_ai_upscale=False, output_dir=ws.out_dir)
+        if state.chroma_key.enabled:
+            img = flatten_alpha(img)  # a transparent background must not reappear to the captioner
     img = _hide_from_captioner(img, ws.out_dir, state, cfg)
 
     result = caption_service.generate(img, cfg)
@@ -2864,7 +2960,12 @@ def update_settings(settings: AppSettings) -> dict[str, Any]:
 
 @app.post("/api/models/unload")
 def unload_models() -> dict[str, Any]:
-    unloaded = [*inpaint_service.unload(), *caption_service.unload(), *upscale_service.unload()]
+    unloaded = [
+        *inpaint_service.unload(),
+        *caption_service.unload(),
+        *upscale_service.unload(),
+        *matting_service.unload(),
+    ]
     _, _, vram_mb = _gpu_status()
     return {"unloaded": unloaded, "vram_allocated_mb": vram_mb}
 
@@ -3099,6 +3200,7 @@ def get_preview(
     show_mask: bool = Query(False),
     mask_opacity: float = Query(0.55, ge=0.0, le=1.0),
 ) -> Response:
+    _preview_matte(name, apply_effects)
     target = session.active_image_path(name, use_inpaint=True)
     _, out_dir = session.require()
     state = session.states.get(name)
@@ -3410,6 +3512,7 @@ class _InProcessStudioBackend:
     ) -> tuple[dict[str, Any], bytes]:
         meta = get_image_info(name)
         name = meta["name"]
+        _preview_matte(name, apply_effects)
         target = session.active_image_path(name, use_inpaint=True)
         _, out_dir = session.require()
         state = session.states.get(name)

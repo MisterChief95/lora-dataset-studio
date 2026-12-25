@@ -15,6 +15,7 @@ import {
   DEFAULT_COLOR_ADJUST,
   type BackgroundItem,
   type ChromaKeySettings,
+  type MatteModel,
   type ColorAdjustments,
   type ImageEditState,
 } from '../types';
@@ -22,6 +23,7 @@ import {
 interface ColorPanelProps {
   state: ImageEditState;
   backgrounds: BackgroundItem[];
+  matting: boolean;
   eyedropperActive: boolean;
   onToggleEyedropper: () => void;
   bgAdjustActive: boolean;
@@ -40,6 +42,14 @@ const KEY_COLOR_PRESETS = [
   { label: 'Grey', color: '#808080' },
   { label: 'White', color: '#ffffff' },
   { label: 'Black', color: '#000000' },
+];
+
+const MATTE_MODELS: { id: MatteModel; label: string }[] = [
+  { id: 'birefnet-general', label: 'BiRefNet (general)' },
+  { id: 'birefnet-portrait', label: 'BiRefNet (portrait)' },
+  { id: 'isnet-general-use', label: 'rembg: ISNet (general)' },
+  { id: 'isnet-anime', label: 'rembg: ISNet (anime)' },
+  { id: 'u2net', label: 'rembg: U2Net' },
 ];
 
 const BG_COLOR_PRESETS = [
@@ -109,6 +119,7 @@ function SliderRow({
 export function ColorPanel({
   state,
   backgrounds,
+  matting,
   eyedropperActive,
   onToggleEyedropper,
   bgAdjustActive,
@@ -127,6 +138,7 @@ export function ColorPanel({
   const ca: ColorAdjustments = { ...DEFAULT_COLOR_ADJUST, ...(state.color_adjust ?? {}) };
   const bgCa: ColorAdjustments = { ...DEFAULT_COLOR_ADJUST, ...(ck.bg_color_adjust ?? {}) };
   const bgEnabled = ck.bg_enabled ?? false;
+  const removal = !ck.enabled ? 'none' : (ck.source ?? 'chroma');
   const relightScopeActive = ck.enabled || bgEnabled;
   const bgImageActive = bgEnabled && ck.bg_mode === 'image';
   useEffect(() => {
@@ -403,25 +415,51 @@ export function ColorPanel({
         />
       </section>
 
-      {/* Chroma Key */}
+      {/* Background Removal */}
       <section className="space-y-3 pt-3 border-t border-zinc-800">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <h3 className="font-semibold text-zinc-300 uppercase tracking-wider text-[11px] flex items-center gap-1.5">
             <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
-            Chroma Key
+            Background Removal
           </h3>
-          <label className="flex items-center gap-1.5 cursor-pointer text-[11px] text-zinc-300">
-            <input
-              type="checkbox"
-              checked={ck.enabled}
-              onChange={(e) => patchChroma({ enabled: e.target.checked })}
-              className="accent-emerald-500"
-            />
-            Enable
-          </label>
+          <select
+            value={removal}
+            onChange={(e) => {
+              const next = e.target.value;
+              patchChroma(
+                next === 'none' ? { enabled: false } : { enabled: true, source: next as 'chroma' | 'model' },
+              );
+            }}
+            aria-label="Background removal method"
+            className="bg-zinc-950 border border-zinc-800 rounded-md px-2 py-1 text-[11px] text-zinc-200"
+          >
+            <option value="none">None</option>
+            <option value="chroma">Chroma Key</option>
+            <option value="model">Model</option>
+          </select>
         </div>
 
-        {ck.enabled && (
+        {removal === 'model' && (
+          <div className="space-y-1.5">
+            <select
+              value={ck.model}
+              onChange={(e) => patchChroma({ model: e.target.value as MatteModel })}
+              aria-label="Background removal model"
+              className="w-full bg-zinc-950 border border-zinc-800 rounded-md px-2 py-1.5 text-zinc-200"
+            >
+              {MATTE_MODELS.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.label}
+                </option>
+              ))}
+            </select>
+            <p className="text-zinc-500" role="status">
+              {matting ? 'Removing background...' : 'The first use of a model downloads its weights.'}
+            </p>
+          </div>
+        )}
+
+        {removal === 'chroma' && (
           <div className="space-y-3">
             {/* Key Color */}
             <div className="space-y-1.5">

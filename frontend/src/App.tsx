@@ -170,6 +170,7 @@ export default function App() {
   const [trainMaskCanRedo, setTrainMaskCanRedo] = useState(false);
   const [savingMask, setSavingMask] = useState(false);
   const [maskBusy, setMaskBusy] = useState(false);
+  const [mattingName, setMattingName] = useState<string | null>(null);
   const [maskLoading, setMaskLoading] = useState(false);
   const [maskSyncingImage, setMaskSyncingImage] = useState<string | null>(null);
   const maskOpSeqRef = useRef<Record<string, number>>({}); // per image
@@ -799,6 +800,47 @@ export default function App() {
     [selectedImage, persistStateDebounced],
   );
 
+  // Model background removal: compute the matte the preview needs once the choice has been saved
+  const matteModel = selectedImage?.state.chroma_key?.model ?? DEFAULT_CHROMA_KEY.model;
+  const matteWanted = Boolean(
+    selectedImage?.state.chroma_key?.enabled && selectedImage.state.chroma_key.source === 'model',
+  );
+  // <name>.<model>.<base signature>.png, as the server reads it
+  const matteCurrent = selectedImage?.state.matte_file?.split('.').at(-3) === matteModel;
+  useEffect(() => {
+    if (!selectedName || !matteWanted || matteCurrent) return;
+    const name = selectedName;
+    const project = projectRef.current.id;
+    // A later choice, image or project makes this request's answer (or error) irrelevant
+    let cancelled = false;
+    const stale = () => cancelled || projectRef.current.id !== project;
+    void (async () => {
+      setMattingName(name);
+      try {
+        await flushStateSaves();
+        if (stale()) return;
+        const res = await api.computeMatte(name);
+        if (stale()) return;
+        setImages((list) =>
+          list.map((item) =>
+            item.name === name
+              ? { ...item, state: { ...item.state, matte_file: res.state.matte_file } }
+              : item,
+          ),
+        );
+        setCacheKeys((k) => ({ ...k, [name]: (k[name] ?? 0) + 1 }));
+      } catch (err) {
+        if (!stale()) showError(err);
+      } finally {
+        if (!cancelled) setMattingName(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      setMattingName(null);
+    };
+  }, [selectedName, matteWanted, matteModel, matteCurrent]);
+
   // Apply the newest patch of one history and push what it replaced onto the other
   const stepHistory = (
     from: Record<string, Partial<ImageEditState>[]>,
@@ -841,6 +883,7 @@ export default function App() {
       excluded,
       inpainted_file,
       mask_file,
+      matte_file,
       mask_feather,
       exported,
       exported_file,
@@ -915,6 +958,7 @@ export default function App() {
       chroma_key: {
         ...prevCk,
         enabled: true,
+        source: 'chroma',
         key_color: hex,
       },
     });
@@ -1211,6 +1255,7 @@ export default function App() {
                 state: {
                   ...item.state,
                   inpainted_file: res.state.inpainted_file,
+                  matte_file: res.state.matte_file,
                   exported: false,
                 },
               }
@@ -1335,6 +1380,7 @@ export default function App() {
                 state: {
                   ...item.state,
                   inpainted_file: res.state.inpainted_file,
+                  matte_file: res.state.matte_file,
                   exported: false,
                 },
               }
@@ -1414,7 +1460,7 @@ export default function App() {
         list.map((item) => (item.name === targetName ? { ...item, state: res.state } : item)),
       );
       setMaskCacheKeys((k) => ({ ...k, [targetName]: (k[targetName] ?? 0) + 1 }));
-      showStatus(`Generated training mask from chroma key for ${targetName}`);
+      showStatus(`Generated training mask from background removal for ${targetName}`);
     } catch (err) {
       showError(err);
     } finally {
@@ -1634,7 +1680,7 @@ export default function App() {
         return next;
       });
       dropHistory(res.updated_images);
-      showStatus(`Copied color & chroma key from ${sourceName} to ${res.updated_count} image(s)`);
+      showStatus(`Copied color & background removal from ${sourceName} to ${res.updated_count} image(s)`);
       await refreshHealth();
     } catch (err) {
       showError(err);
@@ -2382,6 +2428,7 @@ export default function App() {
               <ColorPanel
                 state={selectedImage.state}
                 backgrounds={backgrounds}
+                matting={mattingName === selectedImage.name}
                 eyedropperActive={tool === 'eyedropper'}
                 onToggleEyedropper={() => setTool(tool === 'eyedropper' ? 'pan' : 'eyedropper')}
                 bgAdjustActive={tool === 'bg-adjust'}

@@ -2964,7 +2964,7 @@ def test_mcp_errors_are_visible_and_typos_cannot_widen_a_bulk_edit(tmp_path: Pat
     ok, err = _mcp_call(server, "update_visual_effects", {"name": "a.png", "color_adjust": {"brightness": 0.5}})
     assert not ok and "brightness" in err
     ok, err = _mcp_call(server, "update_training_mask", {"name": "a.png", "from_chroma_key": True})
-    assert not ok and "Chroma key is not enabled" in err
+    assert not ok and "Background removal is not enabled" in err
     ok, err = _mcp_call(server, "update_training_mask", {"name": "a.png", "clear": True, "from_chroma_key": True})
     assert not ok and "only one of" in err
     assert client.post("/api/captions/bulk-edit", json={"action": "add_suffix", "name": ["a.png"]}).status_code == 422
@@ -3470,6 +3470,7 @@ def _png_bytes(size: tuple[int, int], color) -> bytes:
 
 def test_qwen_edit_stages_then_replaces_or_saves_new(tmp_path: Path, monkeypatch):
     import genedit
+    import main
 
     _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
     source = tmp_path / "ds" / "a.png"
@@ -3501,8 +3502,10 @@ def test_qwen_edit_stages_then_replaces_or_saves_new(tmp_path: Path, monkeypatch
     assert client.post("/api/edit/a.png", data={"prompt": "x"}, files=too_many).status_code == 400
     assert client.get("/api/edit-candidate/..%2F..%2Fa").status_code == 404
 
+    main.session.states["a.png"].matte_file = ".matte_cache/a.png.u2net.old.png"  # a matte of the old base
     res = client.post(f"/api/edit-candidate/{second}/apply", json={"mode": "replace"})
     assert res.status_code == 200, res.text
+    assert res.json()["state"]["matte_file"] is None
     with Image.open(tmp_path / "ds" / "output" / res.json()["state"]["inpainted_file"]) as out:
         assert out.size == (320, 160)  # back in the base image's orientation and size
     assert source.read_bytes() == original
@@ -3618,3 +3621,119 @@ def test_diffusers_enhance_unloads_the_model(tmp_path: Path, monkeypatch):
     assert client.post("/api/enhance/a.png", data={"prompt": "boom"}).status_code == 502
     assert seen == [["Qwen/Qwen-Image-2.1-PE-I2I"]] * 2
     assert genedit.genedit_service.loaded_models == []
+
+
+def _fake_rembg(monkeypatch) -> list[str]:
+    """Stand in for rembg: the left half of every image is foreground. Returns the models run."""
+    import rembg
+    from matting import matting_service
+
+    runs: list[str] = []
+
+    def remove(img, session, only_mask):
+        runs.append(session)
+        matte = Image.new("L", img.size, 0)
+        matte.paste(255, (0, 0, img.width // 2, img.height))
+        return matte
+
+    monkeypatch.setattr(rembg, "new_session", lambda model, providers: model)
+    monkeypatch.setattr(rembg, "remove", remove)
+    matting_service.unload()
+    return runs
+
+
+def test_model_background_removal(tmp_path: Path, monkeypatch):
+    import main
+    from matting import matting_service
+
+    src_dir = _open_dataset(tmp_path, monkeypatch, {"a.png": (40, 120, 200)})
+    out = src_dir / "output"
+    runs = _fake_rembg(monkeypatch)
+    ck = {"enabled": True, "source": "model", "model": "u2net", "bg_enabled": False}
+
+    # Saving the choice stays fast: no inference, and the client cannot set the pointer
+    res = client.put("/api/state/a.png", json={"chroma_key": ck, "matte_file": "x.png", "target_mp": None})
+    assert res.status_code == 200
+    assert res.json()["state"]["matte_file"] is None and runs == []
+    assert client.put("/api/state/a.png", json={"chroma_key": {**ck, "model": "bria-rmbg"}}).status_code == 422
+
+    # Export computes the missing matte
+    res = client.post("/api/export/a.png")
+    assert res.status_code == 200, res.text
+    with Image.open(res.json()["output_image"]) as img:
+        assert img.getpixel((0, 0))[3] == 255 and img.getpixel((img.width - 1, 0))[3] == 0
+    assert runs == ["u2net"]
+    assert matting_service.loaded_models == ["u2net"]
+
+    # Cached per model: switching away and back does not run a model again
+    client.put("/api/state/a.png", json={"chroma_key": {**ck, "model": "isnet-anime"}})
+    assert client.post("/api/matte/a.png").status_code == 200
+    client.put("/api/state/a.png", json={"chroma_key": ck})
+    assert ".u2net." in client.post("/api/matte/a.png").json()["state"]["matte_file"]
+    assert runs == ["u2net", "isnet-anime"]
+
+    # An agent's preview computes the matte too
+    client.put("/api/state/a.png", json={"chroma_key": {**ck, "model": "birefnet-portrait"}})
+    assert client.get("/api/preview/a.png").status_code == 200
+    assert runs[-1] == "birefnet-portrait"
+    client.put("/api/state/a.png", json={"chroma_key": ck})
+
+    res = client.post("/api/mask/a.png/from-chroma-key")
+    assert res.status_code == 200, res.text
+    assert res.json()["stats"]["zero_weight_fraction"] == pytest.approx(0.5, abs=0.01)
+
+    # A new base image invalidates the matte
+    with Image.open(src_dir / "a.png") as source:
+        mask_b64 = _make_mask_b64(source.size)
+    res = client.post("/api/inpaint/a.png", json={"mask_png_base64": mask_b64, "method": "opencv_telea"})
+    assert res.json()["state"]["matte_file"] is None
+
+    # A failing model fails the export instead of writing an unmatted image
+    def boom(*args, **kwargs):
+        raise RuntimeError("no weights")
+
+    monkeypatch.setattr(main.matting_service, "run", boom)
+    res = client.post("/api/export/a.png")
+    assert res.status_code == 500 and "no weights" in res.json()["detail"]
+    errors = client.post("/api/export-all").json()["errors"]
+    assert errors and "no weights" in errors[0]
+
+    assert "birefnet-portrait" in client.post("/api/models/unload").json()["unloaded"]
+
+    # Prune drops unreferenced mattes
+    assert list((out / ".matte_cache").iterdir())
+    client.post("/api/project/prune-orphans")
+    assert not list((out / ".matte_cache").iterdir())
+
+
+def test_caption_use_edited_computes_the_matte(tmp_path: Path, monkeypatch):
+    from captioner import caption_service
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": (40, 120, 200)})
+    runs = _fake_rembg(monkeypatch)
+    seen: list[tuple] = []
+
+    def generate(img, cfg):
+        seen.append(img.getpixel((img.width - 1, 0)))
+        return {"caption": "x"}
+
+    monkeypatch.setattr(caption_service, "generate", generate)
+    client.put("/api/state/a.png", json={"chroma_key": {"enabled": True, "source": "model", "bg_enabled": False}})
+    res = client.post("/api/caption/a.png", json={"use_edited": True})
+    assert res.status_code == 200, res.text
+    assert runs == ["birefnet-general"] and seen == [(24, 24, 27)]  # background hidden
+
+
+def test_generative_models_unload_background_removal(monkeypatch):
+    import genedit
+    from matting import matting_service
+
+    monkeypatch.setattr(genedit, "_comfy_used", False)
+    matting_service._session = ("u2net", object())
+    genedit._unload_local_models()  # before a ComfyUI job
+    assert matting_service.loaded_models == []
+
+    matting_service._session = ("u2net", object())
+    service = genedit.GenEditService()
+    service._load("some/model", lambda _: object())  # before a local pipeline
+    assert matting_service.loaded_models == []
