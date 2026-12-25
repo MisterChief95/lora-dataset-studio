@@ -69,6 +69,7 @@ from image_ops import (
     render_thumbnail_bytes,
     resolve_inpaint_path,
     resolve_mask_path,
+    sanitize_export_stem,
     sanitize_mask_suffix,
     save_image,
     save_manifest,
@@ -517,6 +518,7 @@ class ProjectPreferencesRequest(BaseModel):
     export_mask_suffix: str | None = None
     export_mask_folder: bool | None = None
     export_format: Literal["png", "jpg", "webp"] | None = None
+    export_trigger_folders: str | None = None
 
 
 class _StrictRequest(BaseModel):
@@ -533,6 +535,7 @@ class BatchExportRequest(_StrictRequest):
     mode: ExportMode = "all"
     mask_suffix: str | None = None
     mask_folder: bool | None = None  # None: the project's setting
+    trigger_folders: str | None = None  # comma-separated trigger words; None: the project's setting, "": off
 
 
 class PutMaskRequest(BaseModel):
@@ -841,6 +844,7 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
         "export_mask_suffix": project_record.export_mask_suffix,
         "export_mask_folder": project_record.export_mask_folder,
         "export_format": project_record.export_format,
+        "export_trigger_folders": project_record.export_trigger_folders,
         "images": images,
     }
 
@@ -889,6 +893,7 @@ def update_project_preferences(req: ProjectPreferencesRequest) -> dict[str, Any]
         export_mask_suffix=clean_mask_suffix,
         export_mask_folder=req.export_mask_folder,
         export_format=req.export_format,
+        export_trigger_folders=req.export_trigger_folders,
     )
     return {
         "caption_config": record.caption_config,
@@ -898,6 +903,7 @@ def update_project_preferences(req: ProjectPreferencesRequest) -> dict[str, Any]
         "export_mask_suffix": record.export_mask_suffix,
         "export_mask_folder": record.export_mask_folder,
         "export_format": record.export_format,
+        "export_trigger_folders": record.export_trigger_folders,
     }
 
 
@@ -1374,6 +1380,8 @@ class _ExportJob:
     planned_images: dict[str, str]  # normalized output path -> source key
     claims: dict[str, str]  # normalized output path without extension -> source key
     export_format: str  # project-wide; stamped onto each state copy before rendering
+    rel_dirs: dict[str, Path]  # folder under export/ per source key
+    unmatched_trigger: int = 0  # targets left in place because no trigger word is in their caption
     planned_masks: dict[str, str] = field(default_factory=dict)
     written: set[str] = field(default_factory=set)  # normalized paths written by this job
     skipped_excluded: int = 0
@@ -1397,6 +1405,21 @@ def _exporting() -> Iterator[None]:
         _export_lock.release()
 
 
+def _trigger_folders(words: str) -> list[tuple[str, re.Pattern[str]]]:
+    """(folder name, caption matcher) per trigger word, in the user's order of priority."""
+    folders = []
+    for word in words.split(","):
+        key, folder = normalize_tag_key(word), sanitize_export_stem(word)
+        if key and folder:
+            folders.append((folder, re.compile(rf"(?<![\w-]){re.escape(key)}(?![\w-])")))
+    return folders
+
+
+def _trigger_folder(caption: str, folders: list[tuple[str, re.Pattern[str]]]) -> Path | None:
+    text = normalize_tag_key(caption)
+    return next((Path(folder) for folder, pattern in folders if pattern.search(text)), None)
+
+
 def _plan_export(
     ws: OpenedWorkspace,
     *,
@@ -1406,6 +1429,7 @@ def _plan_export(
     auto_rename: bool | None = None,
     rename_prefix: str | None = None,
     mask_folder: bool | None = None,
+    trigger_folders: str | None = None,
 ) -> _ExportJob:
     images = _workspace_images()
     paths = [(p, rel) for rel, p in images.items()]
@@ -1417,9 +1441,14 @@ def _plan_export(
     if rename_prefix is None:
         rename_prefix = (record and record.export_prefix) or ""
     export_format = _project_export_format(ws.out_dir)
+    # Where files go is a project setting, so it applies to single and partial exports too
+    if trigger_folders is None:
+        project = _project_record(ws.out_dir)
+        trigger_folders = project.export_trigger_folders if project else ""
+    folders = _trigger_folders(trigger_folders)
     # "Export All" leaves only what it exports, so excluded images don't linger in the training folder
     if names is None and mode in ("all", "images"):
-        _remove_excluded_exports(ws)
+        _remove_excluded_exports(ws, folders)
     with session.lock:
         states = {
             rel: ws.states.get(rel, ImageEditState()).model_copy(update={"output_format": export_format})
@@ -1438,9 +1467,23 @@ def _plan_export(
     planned: dict[str, str] = {}
     claims: dict[str, str] = {}
 
+    exp_root = export_dir(ws.out_dir).resolve()
+
+    def target_dir(path: Path, rel: str) -> Path:
+        # Tags and masks belong beside the picture already exported; only re-exporting a picture moves it
+        if mode in ("tags", "masks") and (exported := states[rel].exported_file):
+            picture = (out_root / exported).resolve()
+            if picture.is_file() and picture.is_relative_to(exp_root):
+                return picture.parent.relative_to(exp_root)
+        return _trigger_folder(states[rel].caption, folders) or path.relative_to(ws.root).parent
+
+    rel_dirs = {rel: target_dir(path, rel) for path, rel in paths}
+    unmatched = sum(1 for _p, rel in targets if folders and not _trigger_folder(states[rel].caption, folders))
+
     def out_path(path: Path, rel: str, stem: str | None) -> str:
-        rel_dir = path.relative_to(ws.root).parent
-        return _norm_path_key(expected_export_path(path, ws.out_dir, states[rel], rel_dir=rel_dir, override_stem=stem))
+        return _norm_path_key(
+            expected_export_path(path, ws.out_dir, states[rel], rel_dir=rel_dirs[rel], override_stem=stem)
+        )
 
     def exported_stem(rel: str) -> str | None:
         """Extension-less path of the export this image already has on disk."""
@@ -1499,6 +1542,8 @@ def _plan_export(
         claims=claims,
         export_format=export_format,
         skipped_excluded=skipped,
+        rel_dirs=rel_dirs,
+        unmatched_trigger=unmatched,
     )
 
 
@@ -1508,7 +1553,7 @@ def _export_one(job: _ExportJob, path: Path, rel: str) -> tuple[Path | None, Pat
     state = ws.snapshot(rel)
     before = state.model_copy(deep=True)
     state.output_format = job.export_format
-    rel_dir = path.relative_to(ws.root).parent
+    rel_dir = job.rel_dirs[rel]
     stem = job.stems.get(rel)
 
     if job.mode != "tags" and resolve_mask_path(out_dir, state.mask_file) is not None:
@@ -1636,7 +1681,7 @@ def _settle_export(
             path.unlink(missing_ok=True)
 
 
-def _remove_excluded_exports(ws: OpenedWorkspace) -> None:
+def _remove_excluded_exports(ws: OpenedWorkspace, folders: list[tuple[str, re.Pattern[str]]]) -> None:
     """Delete what the app exported for excluded images: the picture, its caption and its mask."""
     with session.lock:
         out_root = ws.out_dir.resolve()
@@ -1657,14 +1702,17 @@ def _remove_excluded_exports(ws: OpenedWorkspace) -> None:
                 continue
             own = state.caption.strip()
             if state.exported_file:
-                sidecar = f"{os.path.splitext(state.exported_file)[0]}.txt"
+                sidecars = [f"{os.path.splitext(state.exported_file)[0]}.txt"]
             else:
                 # Tags-only exports leave no record, so the caption is only ours if its text matches
-                guess = expected_export_path(Path(rel), ws.out_dir, state, rel_dir=Path(rel).parent)
-                sidecar = str(guess.with_suffix(".txt"))
+                rel_dirs = {Path(rel).parent, _trigger_folder(own, folders) or Path(rel).parent}
+                sidecars = [
+                    str(expected_export_path(Path(rel), ws.out_dir, state, rel_dir=d).with_suffix(".txt"))
+                    for d in rel_dirs
+                ]
             try:
                 # The picture goes last: if anything is locked it stays, and gets reported as left over
-                for file in filter(None, (sidecar, state.exported_mask_file, state.exported_file)):
+                for file in filter(None, (*sidecars, state.exported_mask_file, state.exported_file)):
                     path = Path(key(file))
                     if not is_export_file(ws.out_dir, path.resolve()) or key(file) in kept:
                         continue
@@ -1786,6 +1834,7 @@ def _export_batch(req: BatchExportRequest) -> dict[str, Any]:
         "masks_exported": masks_exported,
         "mask_suffix": job.mask_suffix,
         "skipped_excluded": job.skipped_excluded,
+        "unmatched_trigger": job.unmatched_trigger,
         "excluded_exports_left": _excluded_exports_left(job),
         "captions_out_of_sync": _captions_out_of_sync(job),
         "errors": errors,
@@ -1888,6 +1937,7 @@ async def _run_export_ws(websocket: WebSocket, req: BatchExportRequest, cancel_e
                     "exported_count": exported,
                     "masks_exported": masks_exported,
                     "skipped_excluded": job.skipped_excluded,
+                    "unmatched_trigger": job.unmatched_trigger,
                     "excluded_exports_left": await anyio.to_thread.run_sync(_excluded_exports_left, job),
                     "captions_out_of_sync": await anyio.to_thread.run_sync(_captions_out_of_sync, job),
                     "cancelled": cancel_event.is_set(),

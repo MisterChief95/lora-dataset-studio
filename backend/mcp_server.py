@@ -940,7 +940,7 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
         """Export images, sidecar .txt captions and/or training masks into output/export/.
 
         A full export (names omitted, mode 'all' or 'images') also DELETES earlier exports of excluded images, and
-        uses the project's auto-rename settings unless you pass them. auto_rename numbers by position, so with a
+        uses the project's auto-rename settings unless you pass them. The project's trigger-word folders always apply. auto_rename numbers by position, so with a
         subset of names it can overwrite other images' exports.
         """
         return backend.export_images(

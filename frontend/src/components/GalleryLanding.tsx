@@ -45,6 +45,8 @@ interface GalleryLandingProps {
   onExportMaskFolderChange: (maskFolder: boolean) => void;
   exportFormat: 'png' | 'jpg' | 'webp';
   onExportFormatChange: (format: 'png' | 'jpg' | 'webp') => void;
+  exportTriggerFolders: string;
+  onExportTriggerFoldersChange: (words: string) => void;
   onExportRenameChange: (autoRename: boolean, prefix: string) => void;
   onExportMaskSuffixChange: (suffix: string) => void;
   onCreateOrOpenProject: (workspaceDir: string, outputDir?: string, projectName?: string) => void;
@@ -90,6 +92,8 @@ export function GalleryLanding({
   onExportMaskFolderChange,
   exportFormat,
   onExportFormatChange,
+  exportTriggerFolders,
+  onExportTriggerFoldersChange,
   onExportRenameChange,
   onExportMaskSuffixChange,
   onCreateOrOpenProject,
@@ -482,6 +486,25 @@ export function GalleryLanding({
               <option value="jpg">JPG</option>
               <option value="webp">WEBP</option>
             </select>
+          </label>
+          <label
+            className="flex items-center gap-1.5 bg-zinc-900 border border-zinc-800 rounded-md px-2 py-1 text-[11px] text-zinc-400"
+            title="Comma-separated trigger words. Each exported image goes to export/<word>/ for the first word in this list found in its caption; others stay where they are. Leave empty to turn off."
+          >
+            <span className="shrink-0">Trigger folders</span>
+            {/* Saved on leaving the field, so half-typed words never name a folder */}
+            <input
+              key={exportTriggerFolders}
+              type="text"
+              defaultValue={exportTriggerFolders}
+              onBlur={(e) => {
+                if (e.target.value !== exportTriggerFolders) onExportTriggerFoldersChange(e.target.value);
+              }}
+              onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+              placeholder="word, word"
+              aria-label="Trigger words for export folders"
+              className="w-36 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5 text-[11px] text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-emerald-500"
+            />
           </label>
           <label
             className="flex items-center gap-1.5 bg-zinc-900 border border-zinc-800 rounded-md px-2 py-1 text-[11px] text-zinc-400"

@@ -180,6 +180,7 @@ export default function App() {
   const activeWsRef = useRef<WebSocket | null>(null);
 
   // Misc UI state
+  const [exportTriggerFolders, setExportTriggerFolders] = useState('');
   const [exporting, setExporting] = useState(false);
   const [opening, setOpening] = useState(false);
   const [health, setHealth] = useState<HealthInfo | null>(null);
@@ -263,6 +264,15 @@ export default function App() {
     try {
       await api.saveProjectPreferences({ export_mask_folder: maskFolder });
       setExportMaskFolder(maskFolder);
+    } catch (err) {
+      showError(err);
+    }
+  }, []);
+
+  const updateExportTriggerFolders = useCallback(async (words: string) => {
+    setExportTriggerFolders(words);
+    try {
+      await api.saveProjectPreferences({ export_trigger_folders: words });
     } catch (err) {
       showError(err);
     }
@@ -415,6 +425,7 @@ export default function App() {
     setExportMaskSuffix(data.export_mask_suffix ?? '_mask');
     setExportFormat(data.export_format ?? 'png');
     setExportMaskFolder(data.export_mask_folder ?? false);
+    setExportTriggerFolders(data.export_trigger_folders ?? '');
     setMaskCacheKeys({});
     setView('gallery');
     setUndoStack({});
@@ -1067,6 +1078,7 @@ export default function App() {
             rename_prefix: exportPrefix,
             mode,
             mask_suffix: exportMaskSuffix || '_mask',
+            trigger_folders: exportTriggerFolders,
             project_id: projectRef.current.id,
           }),
         );
@@ -1125,9 +1137,11 @@ export default function App() {
               msg.excluded_exports_left > 0
                 ? `. Note: ${msg.excluded_exports_left} excluded image(s) still have earlier files in the export folder`
                 : '';
+            const unmatchedNote =
+              msg.unmatched_trigger > 0 ? `. ${msg.unmatched_trigger} image(s) matched no trigger word` : '';
             const prefix = msg.cancelled ? 'Cancelled — exported' : 'Batch exported';
             showStatus(
-              `${prefix} ${msg.exported_count} ${unitLabel}${maskNote}${skipNote} → ${msg.output_dir}${errNote}${leftNote}${captionSyncNote(msg.captions_out_of_sync)}`,
+              `${prefix} ${msg.exported_count} ${unitLabel}${maskNote}${skipNote} → ${msg.output_dir}${errNote}${unmatchedNote}${leftNote}${captionSyncNote(msg.captions_out_of_sync)}`,
             );
             finish();
           } else if (msg.type === 'error') {
@@ -1926,6 +1940,8 @@ export default function App() {
           onExportRenameChange={updateExportRename}
           exportFormat={exportFormat}
           onExportFormatChange={updateExportFormat}
+          exportTriggerFolders={exportTriggerFolders}
+          onExportTriggerFoldersChange={updateExportTriggerFolders}
           onExportMaskSuffixChange={updateExportMaskSuffix}
           onCreateOrOpenProject={openProjectFolder}
           onOpenRecentProject={(p) => openProjectFolder(p.workspace_dir, p.output_dir, p.name)}

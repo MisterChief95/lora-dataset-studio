@@ -94,6 +94,7 @@ class ProjectRecord(BaseModel):
     export_mask_suffix: str = "_mask"
     export_mask_folder: bool = False  # masks in output/export_masks/ under the image's name
     export_format: Literal["png", "jpg", "webp"] | None = None  # None: app default
+    export_trigger_folders: str = ""  # comma-separated trigger words; each gets a folder under export/
 
 
 class AppSettings(BaseModel):
@@ -274,6 +275,7 @@ def write_and_record_project(
     export_mask_suffix: str | None = None,
     export_mask_folder: bool | None = None,
     export_format: Literal["png", "jpg", "webp"] | None = None,
+    export_trigger_folders: str | None = None,
 ) -> ProjectRecord:
     output_dir.mkdir(parents=True, exist_ok=True)
     proj_path = (project_file or (output_dir / "project.loraproj.json")).resolve()
@@ -288,6 +290,7 @@ def write_and_record_project(
     existing_mask_suffix = settings.default_mask_suffix or "_mask"
     existing_format = settings.default_output_format
     existing_mask_folder = False
+    existing_trigger_folders = ""
     if proj_path.is_file():
         try:
             prev = ProjectRecord.model_validate(json.loads(proj_path.read_text(encoding="utf-8")))
@@ -297,6 +300,7 @@ def write_and_record_project(
             existing_prefix = prev.export_prefix
             existing_mask_suffix = prev.export_mask_suffix
             existing_mask_folder = prev.export_mask_folder
+            existing_trigger_folders = prev.export_trigger_folders
             existing_format = prev.export_format or existing_format
         except Exception:
             pass
@@ -315,6 +319,7 @@ def write_and_record_project(
         export_mask_suffix=existing_mask_suffix if export_mask_suffix is None else export_mask_suffix,
         export_format=export_format or existing_format,
         export_mask_folder=existing_mask_folder if export_mask_folder is None else export_mask_folder,
+        export_trigger_folders=existing_trigger_folders if export_trigger_folders is None else export_trigger_folders,
     )
     atomic_write_text(proj_path, json.dumps(record.model_dump(), indent=2))
 

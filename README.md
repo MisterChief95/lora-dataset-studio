@@ -15,6 +15,7 @@ A local-first, **non-destructive** image pre-processing, inpainting, upscaling, 
 - **Keyboard Review:** In the editor, `←`/`→` move, `X` excludes, `Del` moves to the Recycle Bin, `Ctrl+Z`/`Ctrl+Y` undo and redo, and `1`–`5` switch tabs.
 - **Bulk Undo:** The last bulk edit (tags, captions, transforms, effects, exclusion), from the UI or an agent, can be reverted from the status bar.
 - **Masked-Training Export:** Masks go beside each image with a suffix (set it to `-masklabel` for Fizgig or OneTrainer), or into `output/export_masks/` under the image's own name (kohya `conditioning_data_dir`).
+- **Trigger-Word Folders:** Enter comma-separated trigger words in **Trigger folders** and each exported image (with its caption and mask) goes to `output/export/<word>/`, using the first word in your list found in its caption. Images matching none stay where they would otherwise go.
 - **JSON-Level Renaming & Auto-Numbering:** Set a custom `Export Name` per image (click-to-rename inline in the Gallery, Editor header, or Inspector) or enable **Auto-number** on batch export for zero-padded sequential filenames with an optional prefix (e.g. `test_001.png` + `test_001.txt`).
 
 ### Single-Image & Bulk Transforms

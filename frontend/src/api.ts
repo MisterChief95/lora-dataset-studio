@@ -135,6 +135,7 @@ export const api = {
     export_mask_suffix?: string;
     export_mask_folder?: boolean;
     export_format?: 'png' | 'jpg' | 'webp';
+    export_trigger_folders?: string;
   }) =>
     request<{
       caption_config: Partial<CaptionRequest>;
@@ -143,6 +144,7 @@ export const api = {
       export_prefix: string;
       export_mask_suffix: string;
       export_mask_folder: boolean;
+      export_trigger_folders: string;
     }>(
       '/api/project/preferences',
       {
