@@ -28,6 +28,7 @@ WORKFLOW_DIR = Path(__file__).parent / "workflows"
 COMFY_JOB_TIMEOUT = 600.0
 _MAX_RESPONSE_BYTES = 100 * 1024 * 1024
 _MAX_WORKFLOW_BYTES = 2 * 1024 * 1024
+_PE_MAX_NEW_TOKENS = 16384  # reasoning plus answer
 DEFAULT_INPAINT_PROMPT = "seamless natural background, high quality, detailed"
 MAX_REFERENCES = 9  # plus the image being edited: the 10 the Qwen encoder is used with
 
@@ -83,7 +84,8 @@ def _upload_temp(url: str, image: Image.Image, filename: str) -> str:
 def load_workflow(path: Path, required: dict[str, tuple[str, ...]]) -> dict[str, Any]:
     """Read an API-format workflow and check it has each LDS_* title once, with one of the listed inputs.
 
-    An empty tuple marks an output node, which must be a PreviewImage so nothing piles up in ComfyUI/output.
+    An empty tuple marks an output node, which must be a PreviewImage so nothing piles up in ComfyUI/output,
+    or for LDS_TEXT a PreviewAny ("Preview as Text").
     """
     try:
         if path.stat().st_size > _MAX_WORKFLOW_BYTES:
@@ -102,8 +104,9 @@ def load_workflow(path: Path, required: dict[str, tuple[str, ...]]) -> dict[str,
             raise GenEditError(f"{path.name} needs exactly one node titled {title}, found {len(nodes)}.")
         if inputs and not any(i in nodes[0]["inputs"] for i in inputs):
             raise GenEditError(f"{path.name}: node {title} has no '{inputs[0]}' input.")
-        if not inputs and nodes[0]["class_type"] != "PreviewImage":
-            raise GenEditError(f"{path.name}: node {title} must be a PreviewImage node.")
+        output_class = "PreviewAny" if title == "LDS_TEXT" else "PreviewImage"
+        if not inputs and nodes[0]["class_type"] != output_class:
+            raise GenEditError(f"{path.name}: node {title} must be a {output_class} node.")
     return workflow
 
 
@@ -114,6 +117,54 @@ def _title(node: dict[str, Any]) -> str | None:
 
 def _titled(workflow: dict[str, Any], title: str) -> list[dict[str, Any]]:
     return [n for n in workflow.values() if _title(n) == title]
+
+
+def _drop_nodes(workflow: dict[str, Any], dropped: set[str], bypass: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Remove nodes; links to them are rewired through `bypass`, or else removed."""
+    bypass = bypass or {}
+    workflow = {k: n for k, n in workflow.items() if k not in dropped}
+    for node in workflow.values():
+        for key, value in list(node["inputs"].items()):
+            if isinstance(value, list) and value and value[0] in dropped:
+                if value[0] in bypass:
+                    node["inputs"][key] = bypass[value[0]]
+                else:
+                    del node["inputs"][key]
+    return workflow
+
+
+def _rewritten_prompt(answer: str) -> str:
+    """The prompt enhancer's answer: any reasoning removed, then the last JSON object's `rewritten_prompt`."""
+    answer = answer.rpartition("</think>")[2].strip()
+    if answer.startswith("<think>"):
+        answer = ""  # cut off while still reasoning
+    decoder = json.JSONDecoder()
+    for start in reversed([i for i, ch in enumerate(answer) if ch == "{"]):
+        try:
+            obj = decoder.raw_decode(answer, start)[0]
+        except ValueError:
+            continue
+        # `rewrited_prompt`: a typo the official parser also accepts
+        text = obj.get("rewritten_prompt") or obj.get("rewrited_prompt")
+        if isinstance(text, str) and text.strip():
+            return text.strip()
+    if not answer:
+        raise GenEditError("The prompt enhancer gave no answer. Try again.")
+    return answer  # not the expected JSON: show it, the user reviews the text anyway
+
+
+def _pe_system_prompt(model_id: str) -> str:
+    """The system prompt the enhancer was trained with, which ships beside its weights (only this file is fetched)."""
+    try:
+        if Path(model_id).is_dir():
+            path = Path(model_id) / "system_prompt.txt"
+        else:
+            from huggingface_hub import hf_hub_download
+
+            path = Path(hf_hub_download(model_id, "system_prompt.txt"))
+        return path.read_text(encoding="utf-8").strip()
+    except Exception as exc:  # hub errors have many types
+        raise GenEditError(f"Cannot get system_prompt.txt for {model_id}: {exc}") from exc
 
 
 def _comfy_error(raw: bytes) -> str:
@@ -313,6 +364,43 @@ class GenEditService:
                 strength=0.95,
             ).images[0]
 
+    def enhance(self, images: list[Image.Image], prompt: str) -> str:
+        """Rewrite an edit instruction with Qwen's prompt enhancer. `images` as for `edit`, at most 1 MP each."""
+        settings = load_settings()
+        system = _pe_system_prompt(settings.qwen_pe_model)
+        if settings.gen_backend == "comfyui":
+            answer = self._enhance_comfy(settings, images, prompt, system)
+        else:
+            with model_lock:
+                try:
+                    answer = _run_pe(self._load(settings.qwen_pe_model, _load_pe), images, prompt, system)
+                finally:
+                    self.unload()  # the editor needs the VRAM next
+        return _rewritten_prompt(answer)
+
+    def _enhance_comfy(self, settings: AppSettings, images: list[Image.Image], prompt: str, system: str) -> str:
+        custom = settings.comfyui_pe_workflow
+        required = {f"LDS_IMAGE_{i}": ("image",) for i in range(1, len(images) + 1)}
+        required |= {"LDS_PROMPT": ("prompt",), "LDS_TEXT": ()}
+        path = Path(custom).expanduser() if custom else WORKFLOW_DIR / "qwen_enhance_api.json"
+        workflow = load_workflow(path, required)
+        unused = {f"LDS_IMAGE_{i}" for i in range(len(images) + 1, MAX_REFERENCES + 2)}
+        workflow = _drop_nodes(workflow, {k for k, n in workflow.items() if _title(n) in unused})
+
+        values: dict[str, dict[str, Any]] = {f"LDS_IMAGE_{i}": {"image": img} for i, img in enumerate(images, 1)}
+        values["LDS_PROMPT"] = {
+            "prompt": prompt,
+            "system_prompt": system,
+            "sampling_mode.seed": random.randrange(2**53),
+        }
+        if settings.comfyui_pe_clip:
+            values["LDS_CLIP"] = {"clip_name": settings.comfyui_pe_clip}
+        outputs = run_comfy(settings.comfyui_url, workflow, values)
+        try:
+            return str(outputs["LDS_TEXT"]["text"][0])
+        except (KeyError, IndexError, TypeError) as exc:
+            raise GenEditError("ComfyUI returned no text for LDS_TEXT.") from exc
+
     def edit(self, images: list[Image.Image], prompt: str, lora_strength: float = 1.0) -> Image.Image:
         """Qwen-Image-2.1 edit of `images[0]`, with `images[1:]` as references. All RGB, already sized.
 
@@ -347,14 +435,7 @@ class GenEditService:
             and (not custom or not lora_strength or not n["inputs"].get("lora_name"))
         }
         dropped = {k for k, n in workflow.items() if _title(n) in unused} | bypass.keys()
-        workflow = {k: n for k, n in workflow.items() if k not in dropped}
-        for node in workflow.values():
-            for key, value in list(node["inputs"].items()):
-                if isinstance(value, list) and value and value[0] in dropped:
-                    if value[0] in bypass:
-                        node["inputs"][key] = bypass[value[0]]
-                    else:
-                        del node["inputs"][key]
+        workflow = _drop_nodes(workflow, dropped, bypass)
 
         seed = random.randrange(2**53)
         values: dict[str, dict[str, Any]] = {f"LDS_IMAGE_{i}": {"image": img} for i, img in enumerate(images, 1)}
@@ -401,6 +482,46 @@ class GenEditService:
                 num_inference_steps=25,
                 true_cfg_scale=1.0,
             ).images[0].convert("RGB")
+
+
+def _load_pe(model_id: str) -> Any:
+    import torch
+    from transformers import AutoModelForImageTextToText, AutoProcessor
+
+    cuda = torch.cuda.is_available()
+    model = AutoModelForImageTextToText.from_pretrained(
+        model_id, dtype=torch.bfloat16 if cuda else torch.float32, device_map="auto" if cuda else None
+    )
+    return AutoProcessor.from_pretrained(model_id), model.eval()
+
+
+def _run_pe(loaded: Any, images: list[Image.Image], prompt: str, system: str) -> str:
+    """One generation with the settings of the official prompt_rewrite/run_transformers.py."""
+    import torch
+
+    processor, model = loaded
+    messages = [
+        {"role": "system", "content": [{"type": "text", "text": system}]},
+        # Images first and in order: the system prompt calls them <image1>, <image2>, ...
+        {"role": "user", "content": [*({"type": "image", "image": i} for i in images), {"type": "text", "text": prompt}]},
+    ]
+    inputs = processor.apply_chat_template(
+        messages,
+        add_generation_prompt=True,
+        tokenize=True,
+        return_dict=True,
+        return_tensors="pt",
+        enable_thinking=True,
+    ).to(model.device)
+    if "mm_token_type_ids" not in inputs and hasattr(processor, "create_mm_token_type_ids"):
+        inputs["mm_token_type_ids"] = processor.create_mm_token_type_ids(inputs["input_ids"])
+    with torch.inference_mode():
+        out = model.generate(
+            **inputs, max_new_tokens=_PE_MAX_NEW_TOKENS, do_sample=True, temperature=1.0, top_p=0.95, top_k=20
+        )
+    text = processor.tokenizer.decode(out[0, inputs["input_ids"].shape[1] :], skip_special_tokens=True)
+    # The template opens the reasoning block; without its end the answer never started
+    return text if "</think>" in text else ""
 
 
 def _load_qwen(model_id: str) -> Any:

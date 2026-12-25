@@ -221,6 +221,9 @@ export interface AppSettings {
   comfyui_qwen_vae: string;
   comfyui_qwen_lora: string;
   comfyui_edit_workflow: string;
+  qwen_pe_model: string;
+  comfyui_pe_clip: string;
+  comfyui_pe_workflow: string;
   recent_projects?: ProjectRecord[];
 }
 

@@ -101,6 +101,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   comfyui_qwen_vae: '',
   comfyui_qwen_lora: '',
   comfyui_edit_workflow: '',
+  qwen_pe_model: 'Qwen/Qwen-Image-2.1-PE-I2I',
+  comfyui_pe_clip: '',
+  comfyui_pe_workflow: '',
 };
 
 function captionSyncNote(count?: number) {
@@ -150,6 +153,8 @@ export default function App() {
   const [inpaintPrompt, setInpaintPrompt] = useState('');
   const [inpainting, setInpainting] = useState(false);
   const [editPrompt, setEditPrompt] = useState('');
+  const [enhancing, setEnhancing] = useState(false);
+  const [promptBeforeEnhance, setPromptBeforeEnhance] = useState<string | null>(null);
   const [editReferences, setEditReferences] = useState<EditReference[]>([]); // memory only
   const [loraStrength, setLoraStrength] = useState(1);
   const [editCandidate, setEditCandidate] = useState<{ candidate_id: string; name: string } | null>(null);
@@ -1252,6 +1257,31 @@ export default function App() {
       showError(err);
     } finally {
       setInpainting(false);
+    }
+  };
+
+  const handleEnhancePrompt = async () => {
+    if (!selectedImage) return;
+    const { name } = selectedImage;
+    const original = editPrompt;
+    setInpainting(true);
+    setEnhancing(true);
+    showStatus(`Enhancing the prompt for ${name}...`);
+    try {
+      await flushStateSaves();
+      const form = new FormData();
+      form.append('prompt', original);
+      editReferences.forEach((ref, i) => form.append('references', ref.blob, `image${i + 2}.png`));
+      const { prompt } = await api.enhancePrompt(name, form);
+      setEditPrompt(prompt);
+      setPromptBeforeEnhance(original);
+      showStatus('Prompt enhanced: check it before generating');
+      refreshHealth();
+    } catch (err) {
+      showError(err);
+    } finally {
+      setInpainting(false);
+      setEnhancing(false);
     }
   };
 
@@ -2384,6 +2414,15 @@ export default function App() {
                 qwen={{
                   prompt: editPrompt,
                   onPromptChange: setEditPrompt,
+                  onEnhance: handleEnhancePrompt,
+                  enhancing,
+                  onUndoEnhance:
+                    promptBeforeEnhance === null
+                      ? undefined
+                      : () => {
+                          setEditPrompt(promptBeforeEnhance);
+                          setPromptBeforeEnhance(null);
+                        },
                   references: editReferences,
                   onAddReferences: handleAddReferences,
                   onRemoveReference: (index) => {

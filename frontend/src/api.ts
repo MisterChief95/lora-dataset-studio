@@ -306,6 +306,9 @@ export const api = {
       body: form,
     }),
 
+  enhancePrompt: (name: string, form: FormData) =>
+    request<{ prompt: string }>(`/api/enhance/${encodeRelPath(name)}`, { method: 'POST', body: form }),
+
   discardEdit: (id: string) => request(`/api/edit-candidate/${id}`, { method: 'DELETE' }),
 
   applyEdit: (id: string, mode: 'replace' | 'new') =>

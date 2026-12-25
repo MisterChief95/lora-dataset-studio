@@ -25,6 +25,9 @@ export async function toReference(file: File): Promise<EditReference> {
 interface QwenEditProps {
   prompt: string;
   onPromptChange: (p: string) => void;
+  onEnhance: () => void;
+  enhancing: boolean;
+  onUndoEnhance?: () => void;
   references: EditReference[];
   onAddReferences: (files: File[]) => void;
   onRemoveReference: (index: number) => void;
@@ -38,6 +41,9 @@ interface QwenEditProps {
 export function QwenEdit({
   prompt,
   onPromptChange,
+  onEnhance,
+  enhancing,
+  onUndoEnhance,
   references,
   onAddReferences,
   onRemoveReference,
@@ -59,6 +65,7 @@ export function QwenEdit({
           className="m-auto max-w-sm rounded-lg border border-zinc-700 bg-zinc-900 p-4 text-xs text-zinc-300 space-y-2 leading-relaxed"
         >
           <h4 className="font-semibold text-zinc-100">Qwen Research License Agreement</h4>
+          <p>Covers Qwen-Image-2.1 and its prompt enhancer (the Enhance button).</p>
           <p>Research or evaluation use only. Commercial use needs a separate license from Qwen.</p>
           <p>
             If you distribute a model created, trained or improved with its outputs, show “Built with Qwen” or
@@ -81,11 +88,29 @@ export function QwenEdit({
           rows={4}
           maxLength={8000}
           value={prompt}
+          readOnly={enhancing} // the result replaces the box
           onChange={(e) => onPromptChange(e.target.value)}
           placeholder="e.g. Dress the person in image 1 in the jacket shown in image 2"
           className="w-full bg-zinc-950 border border-zinc-800 rounded-md px-2.5 py-1.5 text-zinc-200 placeholder:text-zinc-500 focus:outline-none focus:border-indigo-500"
         />
       </label>
+      <div className="flex justify-end gap-3">
+        {onUndoEnhance && (
+          <button type="button" onClick={onUndoEnhance} disabled={running} className="text-zinc-400 underline hover:text-zinc-200 disabled:opacity-40">
+            Undo enhance
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={onEnhance}
+          disabled={!prompt.trim() || running}
+          title="Rewrite the prompt with Qwen's enhancer, using the image and references"
+          className="flex items-center gap-1 px-2 py-1 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-200 disabled:opacity-40"
+        >
+          <Sparkles className="w-3 h-3" />
+          {enhancing ? 'Enhancing...' : 'Enhance'}
+        </button>
+      </div>
 
       <div className="space-y-1">
         <span className="text-zinc-400">

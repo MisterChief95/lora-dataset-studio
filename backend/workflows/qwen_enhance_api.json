@@ -1,0 +1,15 @@
+{
+  "1": {"class_type": "CLIPLoader", "_meta": {"title": "LDS_CLIP"}, "inputs": {"clip_name": "qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors", "type": "qwen_image"}},
+  "2": {"class_type": "TextGenerateV2", "_meta": {"title": "LDS_PROMPT"}, "inputs": {"clip": ["1", 0], "prompt": "", "system_prompt": "", "max_length": 16384, "sampling_mode": "on", "sampling_mode.temperature": 1.0, "sampling_mode.top_k": 20, "sampling_mode.top_p": 0.95, "sampling_mode.min_p": 0.0, "sampling_mode.repetition_penalty": 1.0, "sampling_mode.presence_penalty": 0.0, "sampling_mode.seed": 0, "thinking": true, "use_default_template": true, "images.image1": ["11", 0], "images.image2": ["12", 0], "images.image3": ["13", 0], "images.image4": ["14", 0], "images.image5": ["15", 0], "images.image6": ["16", 0], "images.image7": ["17", 0], "images.image8": ["18", 0], "images.image9": ["19", 0], "images.image10": ["20", 0]}},
+  "3": {"class_type": "PreviewAny", "_meta": {"title": "LDS_TEXT"}, "inputs": {"source": ["2", 0]}},
+  "11": {"class_type": "LoadImage", "_meta": {"title": "LDS_IMAGE_1"}, "inputs": {"image": ""}},
+  "12": {"class_type": "LoadImage", "_meta": {"title": "LDS_IMAGE_2"}, "inputs": {"image": ""}},
+  "13": {"class_type": "LoadImage", "_meta": {"title": "LDS_IMAGE_3"}, "inputs": {"image": ""}},
+  "14": {"class_type": "LoadImage", "_meta": {"title": "LDS_IMAGE_4"}, "inputs": {"image": ""}},
+  "15": {"class_type": "LoadImage", "_meta": {"title": "LDS_IMAGE_5"}, "inputs": {"image": ""}},
+  "16": {"class_type": "LoadImage", "_meta": {"title": "LDS_IMAGE_6"}, "inputs": {"image": ""}},
+  "17": {"class_type": "LoadImage", "_meta": {"title": "LDS_IMAGE_7"}, "inputs": {"image": ""}},
+  "18": {"class_type": "LoadImage", "_meta": {"title": "LDS_IMAGE_8"}, "inputs": {"image": ""}},
+  "19": {"class_type": "LoadImage", "_meta": {"title": "LDS_IMAGE_9"}, "inputs": {"image": ""}},
+  "20": {"class_type": "LoadImage", "_meta": {"title": "LDS_IMAGE_10"}, "inputs": {"image": ""}}
+}

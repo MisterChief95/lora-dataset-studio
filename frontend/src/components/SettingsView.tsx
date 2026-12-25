@@ -416,7 +416,7 @@ export function SettingsView({
           <div>
             <h2 className="text-sm font-semibold text-zinc-200">Generative Backend</h2>
             <p className="text-[11px] text-zinc-400 mt-0.5">
-              Runs SDXL inpainting and Qwen image editing. Can only be changed on the computer running the app, except for the backend choice.
+              Runs SDXL inpainting, Qwen image editing and prompt enhancement. Can only be changed on the computer running the app, except for the backend choice.
             </p>
           </div>
 
@@ -442,11 +442,15 @@ export function SettingsView({
                 ['comfyui_qwen_vae', 'Qwen VAE (vae)', 'qwen_image_2.1_vae_bf16.safetensors'],
                 ['comfyui_qwen_lora', 'Qwen edit LoRA (loras, optional)', 'No LoRA'],
                 ['comfyui_edit_workflow', 'Custom edit workflow, API format (optional)', 'Bundled workflow'],
+                ['comfyui_pe_clip', 'Prompt enhancer text encoder (text_encoders)', 'qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors'],
+                ['comfyui_pe_workflow', 'Custom enhance workflow, API format (optional)', 'Bundled workflow'],
+                ['qwen_pe_model', 'Prompt enhancer repo or folder (only system_prompt.txt is read)', 'Qwen/Qwen-Image-2.1-PE-I2I'],
               ] as const)
             : ([
                 ['sdxl_model', 'SDXL inpaint model (Hugging Face id or diffusers folder)', ''],
                 ['qwen_model', 'Qwen edit model (Hugging Face id or diffusers folder)', 'Qwen/Qwen-Image-2.1'],
                 ['qwen_lora', 'Qwen edit LoRA file (optional)', 'No LoRA'],
+                ['qwen_pe_model', 'Prompt enhancer model (Hugging Face id or folder)', 'Qwen/Qwen-Image-2.1-PE-I2I'],
               ] as const)
           ).map(([key, label, placeholder]) => (
             <label key={key} className="block space-y-1">
