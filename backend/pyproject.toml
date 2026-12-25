@@ -22,6 +22,7 @@ dependencies = [
     "spandrel>=0.4.1",
     "mcp>=2.0.0",
     "send2trash>=2.2.0",
+    "rembg[gpu]>=2.0.98",
 ]
 
 [dependency-groups]

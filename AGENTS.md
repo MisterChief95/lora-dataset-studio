@@ -15,7 +15,7 @@ Local-first, **non-destructive** image pre-processing, relighting/chroma-keying,
 2. **Edit state lives in JSON (`output_dir/.studio_manifest.json`).** Pydantic model `ImageEditState` in `backend/image_ops.py` is the single source of truth; TypeScript mirror is `ImageEditState` in `frontend/src/types.ts`. Keep both in sync whenever adding/changing fields.
 3. **Deterministic image processing order:**
    1. Load oriented base image (source or `output_dir/<inpainted_file>`).
-   2. `apply_visual_effects()` — chroma-key & despill; if `color_adjust.apply_to == "foreground"`, relight the keyed subject *before* compositing onto the replacement background; if `"all"`, apply color adjustments *after* compositing.
+   2. `apply_visual_effects()` — background removal (chroma-key & despill, or the cached model matte; `chroma_key.source`); if `color_adjust.apply_to == "foreground"`, relight the keyed subject *before* compositing onto the replacement background; if `"all"`, apply color adjustments *after* compositing.
    3. `apply_orientation()` — `rotate90` (0/90/180/270) → `flip_h` / `flip_v` → `straighten` (`-45°` to `+45°`).
    4. `crop` — normalized `[0..1]` `CropBox` in post-orientation space.
    5. `target_mp` + `round_to` resize (optional Spandrel AI upscale *only* when target dimensions exceed cropped dimensions, then Lanczos).
@@ -36,6 +36,7 @@ Local-first, **non-destructive** image pre-processing, relighting/chroma-keying,
 | `main.py` | FastAPI app, `WorkspaceSession`, REST & WebSocket endpoints, MCP Streamable HTTP mount (`/mcp`), native `tkinter` folder/file dialogs, thumbnail caching (`.thumb_cache/`), background upload/serve/delete (`.bg_cache/`). |
 | `image_ops.py` | `CropBox`, `ChromaKeySettings`, `ColorAdjustments`, `ImageEditState`, `apply_visual_effects`, `apply_chroma_key`, `apply_color_adjustments`, `apply_orientation`, `apply_edits`, `render_thumbnail_bytes`, `export_image`, manifest load/save, solid-border detection. |
 | `settings_store.py` | Global `~/.lora-dataset-studio-settings.json` (`AppSettings`), `ProjectRecord`, `recent_projects`, banned tag filtering/normalization, `write_and_record_project`, `remove_recent_project(..., delete_files=False)`. |
+| `matting.py` | rembg sessions for model background removal (BiRefNet, ISNet, U2Net; never `bria-rmbg`, non-commercial) and matte cache naming. Always pass an explicit session to rembg: its default model is `bria-rmbg`. Mattes are computed on the base image, outside `session.lock`, by `_ensure_matte` in `main.py`; export and `use_edited` captioning compute a missing one or fail. |
 | `inpaint.py` | Mask decoding (post-orientation natural resolution), OpenCV Telea/NS, LaMa ONNX, SDXL inpainting. |
 | `captioner.py` | Booru taggers (PixAI v1.0/v0.9, WD14 v3 ONNX, JoyTag) and VLMs (Florence-2, JoyCaption Alpha 2, BLIP-2), caption merging. |
 | `upscaler.py` | Spandrel tiled GPU upscaler (`4x-UltraSharp`, `4x-NMKD-Siax`, `RealESRGAN x4plus`, custom `.pth`/`.safetensors`). |
@@ -67,11 +68,12 @@ Created inside `output_dir` (never in the source directory root):
 - `.studio_manifest.json` — Map of `<rel_path> -> ImageEditState`
 - `.thumb_cache/` — Content-hashed JPEG thumbnails
 - `.inpaint_cache/` — Non-destructive inpainted PNGs
-- `.bg_cache/` — Uploaded reusable chroma-key replacement backgrounds
+- `.bg_cache/` — Uploaded reusable replacement backgrounds
+- `.matte_cache/` — Model background-removal mattes, per image, model and base image (`matte_file` in the manifest is server-managed)
 - Exported images (`.png` / `.jpg` / `.webp`) + sidecar `.txt` captions mirroring source subfolders, under `export/`
 - `export_masks/` — Masks under the image's name, when the project's `export_mask_folder` is on. Clean-up code must accept both folders (`is_export_file`)
 
-When removing a project with `delete_files=True`, only the app-specific entries above plus `.mask_cache/` and damaged-manifest backups (`.studio_manifest.json.*.bak`) are deleted. Source images and exported images/captions are never deleted.
+When removing a project with `delete_files=True`, only the app-specific entries above plus `.mask_cache/`, `.matte_cache/` and damaged-manifest backups (`.studio_manifest.json.*.bak`) are deleted. Source images and exported images/captions are never deleted.
 
 ---
 
@@ -81,7 +83,7 @@ When removing a project with `delete_files=True`, only the app-specific entries 
 - **Native Dialogs:** `POST /api/dialog/pick-folder`, `POST /api/dialog/pick-file` (`tkinter.filedialog` via worker thread; required because browser pickers cannot expose absolute OS paths)
 - **Images & Backgrounds:** `GET /api/image/{name}?use_inpaint=true&apply_effects=true`, `GET /api/thumbnail/{name}`, `GET /api/backgrounds`, `POST /api/backgrounds/upload`, `GET /api/backgrounds/file/{rel}`, `DELETE /api/backgrounds/file/{rel}`
 - **Bulk & dataset:** `POST /api/captions/set`, `POST /api/images/exclude`, `GET /api/dataset/overview`, `POST /api/bulk/undo` (one level, `session.undo`; wrap new bulk writes in `_undoable`). Bulk endpoints resolve names with `_targets` (unknown names 404) and forbid unknown fields.
-- **State, Export & Inpaint:** `PUT /api/state/{name}`, `POST /api/export/{name}`, `POST /api/export-all`, `WS /api/ws/export-all`, `POST /api/inpaint/{name}`, `DELETE /api/inpaint/{name}`, `POST /api/transforms/bulk`
+- **State, Export & Inpaint:** `PUT /api/state/{name}`, `POST /api/export/{name}`, `POST /api/export-all`, `WS /api/ws/export-all`, `POST /api/matte/{name}`, `POST /api/inpaint/{name}`, `DELETE /api/inpaint/{name}`, `POST /api/transforms/bulk`
 - **Captioning & Tags:** `POST /api/caption/{name}`, `POST /api/caption-batch`, `WS /api/ws/caption-batch`, `PATCH /api/caption/{name}`, `POST /api/captions/find-replace`, `POST /api/captions/bulk-edit`, `POST /api/captions/merge-tags`, `GET /api/tags/summary`
 - **System / AI:** `GET /api/health`, `GET /api/settings`, `PUT /api/settings`, `POST /api/models/unload`, `/mcp` (Streamable HTTP MCP server)
 

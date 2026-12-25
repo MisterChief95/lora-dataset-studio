@@ -269,6 +269,11 @@ export const api = {
       },
     ),
 
+  computeMatte: (name: string) =>
+    request<{ name: string; state: ImageEditState }>(`/api/matte/${encodeRelPath(name)}`, {
+      method: 'POST',
+    }),
+
   createMaskFromChromaKey: (name: string) =>
     request<{ name: string; state: ImageEditState; stats: MaskStats }>(
       `/api/mask/${encodeRelPath(name)}/from-chroma-key`,

@@ -23,6 +23,10 @@ A local-first, **non-destructive** image pre-processing, inpainting, upscaling, 
 - **AI Upscaling (Spandrel):** Automatic warning when target dimensions exceed the cropped source size, with tiled GPU upscaling via `spandrel` (`4x-UltraSharp`, `4x_NMKD-Siax_200k`, `RealESRGAN_x4plus`, or any local `.pth`/`.safetensors` model).
 - **Bulk Transform Tab:** Select multiple images (or all active) to batch-rotate, flip, straighten, inset-crop borders (`px` or `%`), auto-detect & trim solid borders, apply megapixel/upscaler settings, or copy one image's color and chroma-key settings.
 
+### Background Removal
+- **Chroma key** for solid backdrops, or a **model** (BiRefNet by default; ISNet and U2Net via [rembg](https://github.com/danielgatis/rembg)) for any background. Model weights download to `~/.u2net` on first use.
+- Either one works with background replacement and can generate training masks.
+
 ### Tiered Inpainting
 Paint masks directly on the canvas (brush, eraser, adjustable size) to remove watermarks, UI overlays, or unwanted objects:
 - **OpenCV Telea / Navier-Stokes:** Instant CPU content-aware fill.
@@ -181,9 +185,9 @@ Keep `run.bat` (or `start.bat`) running, then configure:
 | `merge_tags` / `bulk_edit_tags` | Tag-aware rename/merge/remove, prefix, suffix, strip banned (with `dry_run`) |
 | `set_excluded` | Exclude images from the dataset, or restore them |
 | `update_image_transform` / `bulk_update_transform` | Crop, rotate, flip, straighten, trim borders, set export megapixels |
-| `update_visual_effects` / `bulk_update_visual_effects` | Color grading, chroma key, background replacement |
+| `update_visual_effects` / `bulk_update_visual_effects` | Color grading, background removal (chroma key or model), background replacement |
 | `list_backgrounds` / `add_background_from_file` | Reusable replacement backgrounds |
-| `update_training_mask` | Masked-training loss masks from shapes, files or the chroma key |
+| `update_training_mask` | Masked-training loss masks from shapes, files or background removal |
 | `export_images` | Export images, captions and masks |
 | `undo_last_bulk_edit` | Revert the last bulk edit |
 

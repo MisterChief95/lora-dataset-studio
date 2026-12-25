@@ -368,7 +368,7 @@ def remove_recent_project(
                 if target.is_file():
                     target.unlink()
                     deleted_files.append(str(target))
-            for dname in (".thumb_cache", ".inpaint_cache", ".bg_cache", ".mask_cache"):
+            for dname in (".thumb_cache", ".inpaint_cache", ".bg_cache", ".mask_cache", ".matte_cache"):
                 target = out_dir / dname
                 if target.is_dir():
                     shutil.rmtree(target, ignore_errors=True)

@@ -8,7 +8,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Literal
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from settings_store import atomic_path, atomic_write_text, backup_damaged_file, validate_salvaging
@@ -64,8 +64,16 @@ class ColorAdjustments(BaseModel):
         )
 
 
+# No bria-rmbg: its license is non-commercial
+MatteModel = Literal["birefnet-general", "birefnet-portrait", "isnet-general-use", "isnet-anime", "u2net"]
+
+
 class ChromaKeySettings(BaseModel):
+    """Background removal (chroma key or model matte) and replacement. Named for manifest compatibility."""
+
     enabled: bool = False
+    source: Literal["chroma", "model"] = "chroma"
+    model: MatteModel = "birefnet-general"
     key_color: str = "#00ff00"
     similarity: float = Field(0.28, ge=0.0, le=1.0)
     smoothness: float = Field(0.10, ge=0.0, le=1.0)
@@ -111,6 +119,7 @@ class ImageEditState(BaseModel):
     caption: str = ""
     inpainted_file: str | None = None
     mask_file: str | None = None
+    matte_file: str | None = None
     mask_feather: float = Field(0.0, ge=0.0, le=100.0)
     chroma_key: ChromaKeySettings = Field(default_factory=ChromaKeySettings)
     color_adjust: ColorAdjustments = Field(default_factory=ColorAdjustments)
@@ -119,9 +128,9 @@ class ImageEditState(BaseModel):
     exported_mask_file: str | None = None
     excluded: bool = False
 
-    _check_cache_paths = field_validator("inpainted_file", "mask_file", "exported_file", "exported_mask_file")(
-        _require_relative
-    )
+    _check_cache_paths = field_validator(
+        "inpainted_file", "mask_file", "matte_file", "exported_file", "exported_mask_file"
+    )(_require_relative)
 
     @field_validator("upscale_model_path")
     @classmethod
@@ -435,6 +444,33 @@ def _compute_chroma_key_alpha(
     return src_a * key_alpha, kr, kg, kb, key_sat
 
 
+def needs_matte(ck: ChromaKeySettings) -> bool:
+    return ck.enabled and ck.source == "model"
+
+
+def load_matte(output_dir: Path | None, state: ImageEditState, size: tuple[int, int]) -> Image.Image | None:
+    """The cached matte, or None if it is missing or was made by another model or for another size."""
+    if output_dir is None:
+        return None
+    path = resolve_matte_path(output_dir, state.matte_file, state.chroma_key.model)
+    if path is None:
+        return None
+    with Image.open(path) as raw:
+        matte = raw.convert("L")
+    return matte if matte.size == size else None
+
+
+def require_matte(output_dir: Path, state: ImageEditState, size: tuple[int, int]) -> None:
+    """For output that must not silently keep the background."""
+    if needs_matte(state.chroma_key) and load_matte(output_dir, state, size) is None:
+        raise ValueError("The background removal matte is missing or out of date; try again")
+
+
+def apply_matte(img: Image.Image, matte: Image.Image) -> Image.Image:
+    """Grayscale training mask: the model's matte, limited by the image's own transparency."""
+    return ImageChops.multiply(matte, img.convert("RGBA").getchannel("A"))
+
+
 def compute_chroma_key_mask(img: Image.Image, ck: ChromaKeySettings) -> Image.Image:
     """Compute a grayscale 0..255 foreground training mask from the image's chroma-key alpha matte."""
     rgba = np.asarray(img.convert("RGBA"), dtype=np.float32) / 255.0
@@ -449,6 +485,7 @@ def apply_chroma_key(
     ck: ChromaKeySettings,
     output_dir: Path | None = None,
     fg_color_adj: ColorAdjustments | None = None,
+    matte: Image.Image | None = None,
 ) -> Image.Image:
     if not ck.enabled and not ck.bg_enabled:
         return img
@@ -458,7 +495,11 @@ def apply_chroma_key(
     fg_rgb = rgba[..., :3].copy()
     alpha = src_a
 
-    if ck.enabled:
+    if needs_matte(ck):
+        # No matte yet (previews only; export and captioning check first): leave the background
+        if matte is not None:
+            alpha = src_a * (np.asarray(matte, dtype=np.float32) / 255.0)
+    elif ck.enabled:
         alpha, kr, kg, kb, key_sat = _compute_chroma_key_alpha(r, g, b, src_a, ck)
 
         # Despill edges/foreground against key color cast
@@ -541,7 +582,8 @@ def apply_visual_effects(
     out = img
     if state.chroma_key.enabled or state.chroma_key.bg_enabled:
         fg_adj = state.color_adjust if state.color_adjust.apply_to == "foreground" else None
-        out = apply_chroma_key(out, state.chroma_key, output_dir=output_dir, fg_color_adj=fg_adj)
+        matte = load_matte(output_dir, state, out.size) if needs_matte(state.chroma_key) else None
+        out = apply_chroma_key(out, state.chroma_key, output_dir=output_dir, fg_color_adj=fg_adj, matte=matte)
         if state.color_adjust.apply_to == "all" and not state.color_adjust.is_identity():
             out = apply_color_adjustments(out, state.color_adjust)
     elif not state.color_adjust.is_identity():
@@ -996,6 +1038,19 @@ def resolve_mask_path(output_dir: Path, mask_file: str | None) -> Path | None:
     return None
 
 
+def resolve_matte_path(output_dir: Path, matte_file: str | None, model: str | None = None) -> Path | None:
+    if not matte_file:
+        return None
+    matte_root = (output_dir / ".matte_cache").resolve()
+    candidate = (output_dir / matte_file).resolve()
+    # <name>.<model>.<base signature>.png
+    if model is not None and candidate.name.split(".")[-3:-2] != [model]:
+        return None
+    if candidate.is_relative_to(matte_root) and candidate.is_file():
+        return candidate
+    return None
+
+
 def sanitize_mask_suffix(suffix: str | None) -> str:
     if not suffix:
         return "_mask"
@@ -1111,6 +1166,7 @@ def export_image(
     base_path = resolve_inpaint_path(output_dir, state.inpainted_file) or source_path
 
     img = load_oriented_image(base_path)
+    require_matte(output_dir, state, img.size)
     processed = apply_edits(img, state, output_dir=output_dir)
 
     ext = state.output_format

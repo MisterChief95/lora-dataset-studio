@@ -263,15 +263,15 @@ export function BulkTransformView({
 
       {/* Right: Bulk Transform Controls */}
       <aside className="w-96 shrink-0 bg-zinc-900/60 flex flex-col h-full overflow-y-auto p-4 space-y-5 text-xs">
-        {/* Copy color & chroma key */}
+        {/* Copy color & background removal */}
         <section className="space-y-2">
           <h3 className="font-semibold text-zinc-300 uppercase tracking-wider text-[11px]">
-            Copy Color &amp; Chroma Key
+            Copy Color &amp; Background
           </h3>
           <select
             value={source}
             onChange={(e) => setEffectsSource(e.target.value)}
-            aria-label="Image to copy color and chroma key settings from"
+            aria-label="Image to copy color and background removal settings from"
             className="w-full bg-zinc-950 border border-zinc-800 rounded-md px-2 py-1.5 text-zinc-200"
           >
             <option value="">Copy settings from...</option>
