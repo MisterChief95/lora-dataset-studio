@@ -3353,3 +3353,105 @@ def test_trigger_word_folders_group_and_move_exports(tmp_path: Path, monkeypatch
     assert (exp / "a.png").is_file()
     assert (exp / "sub" / "b.png").is_file()
     assert not (exp / "sks" / "a.png").exists()
+
+
+def test_generative_settings_are_validated_and_local_only(tmp_path: Path, monkeypatch):
+    import main
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    for bad in (
+        {"comfyui_url": "http://8.8.8.8:8188"},
+        {"comfyui_url": "http://example.com"},
+        {"comfyui_url": "http://169.254.169.254"},
+        {"comfyui_url": "file:///etc/passwd"},
+        {"comfyui_url": "http://127.0.0.1@8.8.8.8"},
+        {"sdxl_model": "\\\\host\\share"},
+        {"comfyui_inpaint_workflow": "//host/share/w.json"},
+    ):
+        assert client.put("/api/settings", json=bad).status_code == 422, bad
+
+    monkeypatch.setattr(main, "_ACCEPT_LAN", True)
+    lan = TestClient(main.app, base_url="http://192.168.1.2:8000", client=("192.168.1.50", 5000))
+    for change in ({"comfyui_url": "http://192.168.1.9:8188"}, {"sdxl_model": "other/model"}):
+        assert lan.put("/api/settings", json=change).status_code == 403
+    # The settings page sends every field, so unchanged ones must not block a LAN client
+    current = lan.get("/api/settings").json()
+    assert lan.put("/api/settings", json=current | {"ui_font_scale": 110}).status_code == 200
+    local = TestClient(main.app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 5000))
+    assert local.put("/api/settings", json={"comfyui_url": "http://192.168.1.9:8188/"}).json()[
+        "comfyui_url"
+    ] == "http://192.168.1.9:8188"
+
+
+class _FakeComfy:
+    """Stands in for genedit._http."""
+
+    def __init__(self, error: str | None = None):
+        self.error = error
+        self.uploads: list[bytes] = []
+        self.workflow: dict = {}
+        self.calls: list[str] = []
+
+    def __call__(self, url, data=None, content_type="application/json", timeout=30):
+        import json
+
+        path = url.split("8188/", 1)[1]
+        self.calls.append(path.split("?")[0])
+        if path == "upload/image":
+            self.uploads.append(data)
+            return json.dumps({"name": f"up{len(self.uploads)}.png", "subfolder": "", "type": "temp"}).encode()
+        if path == "prompt":
+            self.workflow = json.loads(data)["prompt"]
+            return b'{"prompt_id": "p1"}'
+        if path == "history/p1":
+            if self.error:
+                info = {"node_type": "KSampler", "exception_message": self.error}
+                status = {"status_str": "error", "messages": [["execution_error", info]]}
+                return json.dumps({"p1": {"status": status, "outputs": {}}}).encode()
+            image = {"filename": "o.png", "subfolder": "", "type": "temp"}
+            return json.dumps({"p1": {"outputs": {"10": {"images": [image]}}}}).encode()
+        if path.startswith("view?"):
+            buf = io.BytesIO()
+            Image.new("RGB", (64, 64), (0, 255, 0)).save(buf, format="PNG")
+            return buf.getvalue()
+        return b"{}"
+
+
+def test_comfyui_inpaint(tmp_path: Path, monkeypatch):
+    import genedit
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    fake = _FakeComfy()
+    monkeypatch.setattr(genedit, "_http", fake)
+    mask = _make_mask_b64((64, 64))
+    body = {"mask_png_base64": mask, "method": "sdxl", "prompt": "a tree"}
+    client.put("/api/settings", json={"gen_backend": "comfyui"})
+
+    res = client.post("/api/inpaint/a.png", json=body)
+    assert res.status_code == 502 and "checkpoint" in res.json()["detail"]
+    client.put("/api/settings", json={"comfyui_sdxl_checkpoint": "xl.safetensors"})
+    res = client.post("/api/inpaint/a.png", json=body)
+    assert res.status_code == 200, res.text
+
+    wf = fake.workflow
+    assert wf["1"]["inputs"]["ckpt_name"] == "xl.safetensors"
+    assert wf["2"]["inputs"]["image"] == "up1.png [temp]" and wf["3"]["inputs"]["image"] == "up2.png [temp]"
+    assert wf["5"]["inputs"]["text"] == "a tree" and wf["8"]["inputs"]["seed"] != 0
+    assert all(b'name="type"\r\n\r\ntemp' in u for u in fake.uploads)
+    with Image.open(tmp_path / "ds" / "output" / res.json()["state"]["inpainted_file"]) as out:
+        assert out.getpixel((out.width * 3 // 8, out.height * 3 // 8)) == (0, 255, 0)  # inside the mask
+        assert out.getpixel((0, 0)) == Image.open(tmp_path / "ds" / "a.png").convert("RGB").getpixel((0, 0))
+
+    monkeypatch.setattr(genedit, "_http", _FakeComfy(error="out of memory"))
+    res = client.post("/api/inpaint/a.png", json=body)
+    assert res.status_code == 502 and "KSampler failed: out of memory" in res.json()["detail"]
+
+    # A custom workflow is checked before anything is sent
+    bad = tmp_path / "wf.json"
+    bad.write_text('{"1": {"class_type": "LoadImage", "inputs": {"image": ""}}}')
+    client.put("/api/settings", json={"comfyui_inpaint_workflow": str(bad)})
+    fake = _FakeComfy()
+    monkeypatch.setattr(genedit, "_http", fake)
+    res = client.post("/api/inpaint/a.png", json=body)
+    assert res.status_code == 502 and "LDS_IMAGE_1" in res.json()["detail"]
+    assert not fake.calls

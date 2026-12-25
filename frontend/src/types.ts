@@ -197,6 +197,8 @@ export interface BulkTransformRequest {
 
 export type ThumbnailFit = 'cover' | 'contain';
 
+export type GenBackend = 'diffusers' | 'comfyui';
+
 export interface AppSettings {
   banned_tags: string[];
   auto_filter_banned: boolean;
@@ -207,6 +209,11 @@ export interface AppSettings {
   default_mask_suffix?: string;
   ui_font_scale: number;
   thumbnail_fit: ThumbnailFit;
+  gen_backend: GenBackend;
+  comfyui_url: string;
+  sdxl_model: string;
+  comfyui_sdxl_checkpoint: string;
+  comfyui_inpaint_workflow: string;
   recent_projects?: ProjectRecord[];
 }
 

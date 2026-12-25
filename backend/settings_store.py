@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import os
 import shutil
@@ -11,10 +12,15 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 SETTINGS_PATH = Path.home() / ".lora-dataset-studio-settings.json"
+DEFAULT_SDXL_INPAINT_ID = "diffusers/stable-diffusion-xl-1.0-inpainting-0.1"
+DEFAULT_COMFYUI_URL = "http://127.0.0.1:8188"
+# Where models run and what gets loaded: only this computer may change these (PUT /api/settings)
+LOCAL_ONLY_SETTINGS = ("comfyui_url", "sdxl_model", "comfyui_sdxl_checkpoint", "comfyui_inpaint_workflow")
 
 # In-memory cache keyed by (resolved_path, mtime_ns) so large banned lists aren't re-parsed per image
 _CACHE_KEY: tuple[Path, int] | None = None
@@ -108,6 +114,43 @@ class AppSettings(BaseModel):
     ui_font_scale: int = Field(100, ge=80, le=150)
     thumbnail_fit: Literal["cover", "contain"] = "cover"
     recent_projects: list[ProjectRecord] = Field(default_factory=list)
+    # Generative backend. Global only: never read any of this from a project file.
+    gen_backend: Literal["diffusers", "comfyui"] = "diffusers"
+    comfyui_url: str = DEFAULT_COMFYUI_URL
+    sdxl_model: str = DEFAULT_SDXL_INPAINT_ID  # HF id or local diffusers folder
+    comfyui_sdxl_checkpoint: str = ""  # filename as ComfyUI lists it
+    comfyui_inpaint_workflow: str = ""  # custom API-format JSON; empty: the bundled one
+
+    @field_validator("sdxl_model", "comfyui_sdxl_checkpoint", "comfyui_inpaint_workflow")
+    @classmethod
+    def _no_network_paths(cls, value: str) -> str:
+        value = value.strip().strip('"')  # Windows "Copy as path" adds quotes
+        # Checked as text: merely touching \\host\share makes Windows contact that host
+        if value.replace("/", "\\").startswith(("\\\\", "\\??")):
+            raise ValueError("network (UNC) paths are not allowed")
+        return value
+
+    @field_validator("sdxl_model")
+    @classmethod
+    def _default_sdxl_model(cls, value: str) -> str:
+        return value or DEFAULT_SDXL_INPAINT_ID
+
+    @field_validator("comfyui_url")
+    @classmethod
+    def _local_comfyui_url(cls, value: str) -> str:
+        """http(s) to this machine or a private address. Names other than localhost could resolve anywhere."""
+        url = value.strip().rstrip("/") or DEFAULT_COMFYUI_URL
+        parts = urlsplit(url)
+        _ = parts.port  # raises ValueError when out of range
+        host = parts.hostname or ""
+        if parts.scheme not in ("http", "https") or "@" in parts.netloc or parts.query or parts.fragment:
+            raise ValueError("must be a plain http(s) URL")
+        if host != "localhost":
+            ip = ipaddress.ip_address(host)
+            ip = getattr(ip, "ipv4_mapped", None) or ip
+            if not (ip.is_loopback or (ip.is_private and not ip.is_link_local and not ip.is_unspecified)):
+                raise ValueError("must point to localhost or a private IP address")
+        return url
 
 
 def normalize_tag_key(tag: str) -> str:
