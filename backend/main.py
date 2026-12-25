@@ -2084,6 +2084,38 @@ def _read_reference(upload: UploadFile) -> PILImage.Image:
         raise HTTPException(status_code=400, detail=f"Cannot read reference {upload.filename}: {exc}") from exc
 
 
+def _read_references(uploads: list[UploadFile] | None) -> list[PILImage.Image]:
+    if len(uploads or []) > MAX_REFERENCES:
+        raise HTTPException(status_code=400, detail=f"At most {MAX_REFERENCES} reference images.")
+    return [_read_reference(u) for u in uploads or []]
+
+
+def _edit_base(
+    ws: OpenedWorkspace, source: Path, state: ImageEditState
+) -> tuple[tuple[Path, int], PILImage.Image, ImageEditState, PILImage.Image]:
+    """What the model is shown: the base image, rotated and flipped but not straightened."""
+    base = _base_of(ws.out_dir, source, state.inpainted_file)
+    base_img = load_oriented_image(base[0])
+    orientation = state.model_copy(update={"straighten": 0.0})
+    return base, base_img, orientation, apply_orientation(base_img, orientation)
+
+
+@app.post("/api/enhance/{name:path}")
+@_canonical_name
+def enhance_edit_prompt(
+    name: str,
+    prompt: Annotated[str, Form(min_length=1, max_length=8000)],
+    references: Annotated[list[UploadFile] | None, File()] = None,
+) -> dict[str, str]:
+    """Suggest a more precise edit prompt. Changes nothing."""
+    source = session.resolve_source(name)
+    ws = session.current()
+    refs = _read_references(references)
+    oriented = _edit_base(ws, source, ws.snapshot(name))[3]
+    text = genedit_service.enhance([_fit_area(_flatten(oriented), _REFERENCE_MAX_AREA), *refs], prompt)
+    return {"prompt": text[:8000]}  # the most /api/edit takes
+
+
 @app.post("/api/edit/{name:path}")
 @_canonical_name
 def run_edit(
@@ -2096,14 +2128,9 @@ def run_edit(
     source = session.resolve_source(name)
     ws = session.current()
     state = ws.snapshot(name)
-    if len(references or []) > MAX_REFERENCES:
-        raise HTTPException(status_code=400, detail=f"At most {MAX_REFERENCES} reference images.")
-    refs = [_read_reference(r) for r in references or []]
+    refs = _read_references(references)
 
-    base = _base_of(ws.out_dir, source, state.inpainted_file)
-    base_img = load_oriented_image(base[0])
-    orientation = state.model_copy(update={"straighten": 0.0})
-    oriented = apply_orientation(base_img, orientation)
+    base, base_img, orientation, oriented = _edit_base(ws, source, state)
     mask_img = None
     if mask is not None:
         try:

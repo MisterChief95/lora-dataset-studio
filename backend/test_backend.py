@@ -3388,8 +3388,9 @@ def test_generative_settings_are_validated_and_local_only(tmp_path: Path, monkey
 class _FakeComfy:
     """Stands in for genedit._http."""
 
-    def __init__(self, error: str | None = None):
+    def __init__(self, error: str | None = None, text: str | None = None):
         self.error = error
+        self.text = text
         self.uploads: list[bytes] = []
         self.workflow: dict = {}
         self.calls: list[str] = []
@@ -3410,6 +3411,8 @@ class _FakeComfy:
                 info = {"node_type": "KSampler", "exception_message": self.error}
                 status = {"status_str": "error", "messages": [["execution_error", info]]}
                 return json.dumps({"p1": {"status": status, "outputs": {}}}).encode()
+            if self.text is not None:
+                return json.dumps({"p1": {"outputs": {"3": {"text": [self.text]}}}}).encode()
             image = {"filename": "o.png", "subfolder": "", "type": "temp"}
             return json.dumps({"p1": {"outputs": {"10": {"images": [image]}}}}).encode()
         if path.startswith("view?"):
@@ -3558,3 +3561,60 @@ def test_comfyui_edit_prunes_unused_nodes(tmp_path: Path, monkeypatch):
     assert client.post("/api/edit/a.png", data={"prompt": "x", "lora_strength": "0.8"}).status_code == 200
     assert fake.workflow["4"]["inputs"] == {"model": ["1", 0], "lora_name": "swap.safetensors", "strength_model": 0.8}
     assert fake.workflow["5"]["inputs"]["model"] == ["4", 0]
+
+
+def test_enhanced_prompt_drops_reasoning():
+    import genedit
+
+    answer = '{"rewritten_prompt": "Add a {red} hat", "wh_ratio": "", "ratio_follow": "<image1>"}'
+    for raw in (answer, f"<think>{{'rewritten_prompt'}} hmm</think>\n```json\n{answer}\n```"):
+        assert genedit._rewritten_prompt(raw) == "Add a {red} hat"
+    assert genedit._rewritten_prompt("<think>x</think>just text") == "just text"
+    for empty in ("", "<think>never finished"):
+        with pytest.raises(genedit.GenEditError):
+            genedit._rewritten_prompt(empty)
+
+
+def test_comfyui_enhance(tmp_path: Path, monkeypatch):
+    import genedit
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    _make_image(tmp_path / "ds" / "a.png", (2000, 1000), color=RED)
+    monkeypatch.setattr(genedit, "_pe_system_prompt", lambda model: f"system of {model}")
+    fake = _FakeComfy(text='{"rewritten_prompt": "Put a blue hat on the person", "ratio_follow": "<image1>"}')
+    monkeypatch.setattr(genedit, "_http", fake)
+    client.put("/api/settings", json={"gen_backend": "comfyui", "comfyui_pe_clip": "pe.safetensors"})
+    ref = [("references", ("r.png", _png_bytes((64, 64), RED), "image/png"))]
+
+    res = client.post("/api/enhance/a.png", data={"prompt": "hat"}, files=ref)
+    assert res.status_code == 200, res.text
+    assert res.json() == {"prompt": "Put a blue hat on the person"}
+    wf = fake.workflow
+    assert wf["1"]["inputs"]["clip_name"] == "pe.safetensors"
+    node = wf["2"]["inputs"]
+    assert node["prompt"] == "hat" and node["system_prompt"] == "system of Qwen/Qwen-Image-2.1-PE-I2I"
+    assert [k for k in node if k.startswith("images.")] == ["images.image1", "images.image2"]
+    assert "13" not in wf and wf["12"]["inputs"]["image"] == "up2.png [temp]"
+
+    assert client.put("/api/settings", json={"qwen_pe_model": "\\\\host\\share"}).status_code == 422
+
+
+def test_diffusers_enhance_unloads_the_model(tmp_path: Path, monkeypatch):
+    import genedit
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    monkeypatch.setattr(genedit, "_pe_system_prompt", lambda model: "system")
+    monkeypatch.setattr(genedit, "_load_pe", lambda model: object())
+    seen: list = []
+
+    def fake_run(loaded, images, prompt, system):
+        seen.append(genedit.genedit_service.loaded_models)
+        if prompt == "boom":
+            raise genedit.GenEditError("out of memory")
+        return '<think></think>{"rewritten_prompt": "better"}'
+
+    monkeypatch.setattr(genedit, "_run_pe", fake_run)
+    assert client.post("/api/enhance/a.png", data={"prompt": "x"}).json() == {"prompt": "better"}
+    assert client.post("/api/enhance/a.png", data={"prompt": "boom"}).status_code == 502
+    assert seen == [["Qwen/Qwen-Image-2.1-PE-I2I"]] * 2
+    assert genedit.genedit_service.loaded_models == []

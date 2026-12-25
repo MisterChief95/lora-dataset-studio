@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 SETTINGS_PATH = Path.home() / ".lora-dataset-studio-settings.json"
 DEFAULT_SDXL_INPAINT_ID = "diffusers/stable-diffusion-xl-1.0-inpainting-0.1"
 DEFAULT_QWEN_EDIT_ID = "Qwen/Qwen-Image-2.1"
+DEFAULT_QWEN_PE_ID = "Qwen/Qwen-Image-2.1-PE-I2I"
 DEFAULT_COMFYUI_URL = "http://127.0.0.1:8188"
 # Where models run and what gets loaded: only this computer may change these (PUT /api/settings)
 _MODEL_SETTINGS = (  # model names and paths: never UNC
@@ -32,6 +33,9 @@ _MODEL_SETTINGS = (  # model names and paths: never UNC
     "comfyui_qwen_vae",
     "comfyui_qwen_lora",
     "comfyui_edit_workflow",
+    "qwen_pe_model",
+    "comfyui_pe_clip",
+    "comfyui_pe_workflow",
 )
 LOCAL_ONLY_SETTINGS = ("comfyui_url", *_MODEL_SETTINGS)
 
@@ -141,6 +145,10 @@ class AppSettings(BaseModel):
     comfyui_qwen_vae: str = ""
     comfyui_qwen_lora: str = ""  # empty: no LoRA
     comfyui_edit_workflow: str = ""
+    # Prompt enhancement for Qwen edits
+    qwen_pe_model: str = DEFAULT_QWEN_PE_ID  # HF id or local folder; its system_prompt.txt is used by both backends
+    comfyui_pe_clip: str = ""  # empty: the file name in the workflow
+    comfyui_pe_workflow: str = ""
 
     @field_validator(*_MODEL_SETTINGS)
     @classmethod
@@ -160,6 +168,11 @@ class AppSettings(BaseModel):
     @classmethod
     def _default_qwen_model(cls, value: str) -> str:
         return value or DEFAULT_QWEN_EDIT_ID
+
+    @field_validator("qwen_pe_model")
+    @classmethod
+    def _default_qwen_pe_model(cls, value: str) -> str:
+        return value or DEFAULT_QWEN_PE_ID
 
     @field_validator("comfyui_url")
     @classmethod
