@@ -124,7 +124,7 @@ class AppSettings(BaseModel):
     @field_validator("sdxl_model", "comfyui_sdxl_checkpoint", "comfyui_inpaint_workflow")
     @classmethod
     def _no_network_paths(cls, value: str) -> str:
-        value = value.strip().strip('"')  # Windows "Copy as path" adds quotes
+        value = value.strip().strip('"').strip()  # Windows "Copy as path" adds quotes
         # Checked as text: merely touching \\host\share makes Windows contact that host
         if value.replace("/", "\\").startswith(("\\\\", "\\??")):
             raise ValueError("network (UNC) paths are not allowed")
@@ -148,7 +148,9 @@ class AppSettings(BaseModel):
         if host != "localhost":
             ip = ipaddress.ip_address(host)
             ip = getattr(ip, "ipv4_mapped", None) or ip
-            if not (ip.is_loopback or (ip.is_private and not ip.is_link_local and not ip.is_unspecified)):
+            # 6to4 and Teredo count as private but route to public IPv4 addresses
+            tunnelled = getattr(ip, "sixtofour", None) or getattr(ip, "teredo", None)
+            if tunnelled or not (ip.is_loopback or (ip.is_private and not ip.is_link_local and not ip.is_unspecified)):
                 raise ValueError("must point to localhost or a private IP address")
         return url
 

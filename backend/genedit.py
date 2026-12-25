@@ -105,8 +105,13 @@ def load_workflow(path: Path, required: dict[str, tuple[str, ...]]) -> dict[str,
     return workflow
 
 
+def _title(node: dict[str, Any]) -> str | None:
+    meta = node.get("_meta")
+    return meta.get("title") if isinstance(meta, dict) else None
+
+
 def _titled(workflow: dict[str, Any], title: str) -> list[dict[str, Any]]:
-    return [n for n in workflow.values() if (n.get("_meta") or {}).get("title") == title]
+    return [n for n in workflow.values() if _title(n) == title]
 
 
 def _comfy_error(raw: bytes) -> str:
@@ -140,7 +145,7 @@ def _wait_for(url: str, prompt_id: str) -> dict[str, Any]:
     for endpoint, payload in (("queue", {"delete": [prompt_id]}), ("interrupt", {"prompt_id": prompt_id})):
         try:
             _post_json(f"{url}/{endpoint}", payload, timeout=5)
-        except OSError:
+        except (OSError, GenEditError):
             pass
     raise GenEditError(f"ComfyUI job did not finish within {COMFY_JOB_TIMEOUT:.0f} seconds.")
 
@@ -177,7 +182,7 @@ def run_comfy(url: str, workflow: dict[str, Any], values: dict[str, dict[str, An
     return {
         title: out
         for node_id, out in outputs.items()
-        if (title := (workflow.get(node_id, {}).get("_meta") or {}).get("title"))
+        if (title := _title(workflow.get(node_id, {})))
     }
 
 
@@ -186,7 +191,7 @@ def comfy_image(url: str, outputs: dict[str, dict[str, Any]], title: str = "LDS_
         ref = outputs[title]["images"][0]
         query = urlencode({k: ref.get(k, "") for k in ("filename", "subfolder", "type")})
         return Image.open(io.BytesIO(_http(f"{url}/view?{query}"))).convert("RGB")
-    except (KeyError, IndexError) as exc:
+    except (KeyError, IndexError, TypeError, AttributeError) as exc:
         raise GenEditError(f"ComfyUI returned no image for {title}.") from exc
     except OSError as exc:
         raise GenEditError(f"Could not fetch the result from ComfyUI: {exc}") from exc
@@ -194,7 +199,9 @@ def comfy_image(url: str, outputs: dict[str, dict[str, Any]], title: str = "LDS_
 
 def _free_comfy_memory() -> None:
     """Ask ComfyUI to drop its models before we load one; best effort."""
+    global _comfy_used
     if _comfy_used:
+        _comfy_used = False  # once per ComfyUI job, so a stopped server doesn't stall later loads
         try:
             _post_json(f"{load_settings().comfyui_url}/free", {"unload_models": True, "free_memory": True}, timeout=2)
         except (OSError, GenEditError):
@@ -236,7 +243,10 @@ class GenEditService:
         if self._pipe is None or self._model_id != model_id:
             self.unload()
             _free_comfy_memory()
-            self._pipe, self._model_id = factory(model_id), model_id
+            try:
+                self._pipe, self._model_id = factory(model_id), model_id
+            except (OSError, ValueError) as exc:
+                raise GenEditError(f"Cannot load model {model_id}: {exc}") from exc
         return self._pipe
 
     def inpaint(self, rgb: Image.Image, mask: Image.Image, prompt: str) -> Image.Image:

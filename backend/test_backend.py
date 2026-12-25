@@ -3363,6 +3363,8 @@ def test_generative_settings_are_validated_and_local_only(tmp_path: Path, monkey
         {"comfyui_url": "http://8.8.8.8:8188"},
         {"comfyui_url": "http://example.com"},
         {"comfyui_url": "http://169.254.169.254"},
+        {"comfyui_url": "http://[2002:808:808::1]:8188"},
+        {"sdxl_model": '" \\\\host\\share"'},
         {"comfyui_url": "file:///etc/passwd"},
         {"comfyui_url": "http://127.0.0.1@8.8.8.8"},
         {"sdxl_model": "\\\\host\\share"},
