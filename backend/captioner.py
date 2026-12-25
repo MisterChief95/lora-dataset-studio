@@ -167,10 +167,12 @@ class CaptionService:
             if not needed <= set(self.loaded_models):
                 self._drop_except(needed)
                 from inpaint import inpaint_service
+                from matting import matting_service
                 from upscaler import upscale_service
 
                 inpaint_service.unload()
                 upscale_service.unload()
+                matting_service.unload()
             return self._generate(image, cfg)
 
     def _generate(self, image: Image.Image, cfg: CaptionConfig) -> dict[str, str]:

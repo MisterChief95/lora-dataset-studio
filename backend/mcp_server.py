@@ -47,6 +47,8 @@ class ColorAdjustInput(TypedDict, total=False):
 class ChromaKeyInput(TypedDict, total=False):
     __pydantic_config__ = _FORBID  # type: ignore[misc]
     enabled: bool
+    source: Literal["chroma", "model"]
+    model: Literal["birefnet-general", "birefnet-portrait", "isnet-general-use", "isnet-anime", "u2net"]
     key_color: str
     similarity: Unit
     smoothness: Unit
@@ -753,7 +755,9 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
         Preserves caption, crop, orientation, and inpaint edits. Pass partial dicts for fields to change:
         - color_adjust: exposure (-2..2), contrast/saturation/temperature/tint/highlights/midtones/shadows (-1..1),
           gamma (0.2..3.0), apply_to ('all' | 'foreground').
-        - chroma_key: enabled (bool), key_color ('#rrggbb'), similarity/smoothness/despill (0..1),
+        - chroma_key (background removal): enabled (bool), source ('chroma'|'model'),
+          model (for source 'model': birefnet-general, birefnet-portrait, isnet-general-use, isnet-anime, u2net),
+          key_color ('#rrggbb'), similarity/smoothness/despill (0..1),
           bg_enabled (bool), bg_mode ('color' | 'image' | 'transparent'), bg_color ('#rrggbb'),
           bg_image ('.bg_cache/...' from list_backgrounds/add_background_from_file, or null),
           bg_blur (0..50), bg_fit ('cover' | 'contain' | 'stretch'), bg_scale (0.1..5.0),
@@ -904,7 +908,7 @@ def build_mcp_server(backend: StudioBackend) -> MCPServer:
         - file_path / mask_png_base64: import an existing grayscale mask PNG from disk or base64.
         - space: 'post_crop' (default for shapes — matches inspect_image), 'post_orientation', or 'source' (default for file_path).
         - mask_feather: non-destructive Gaussian blur radius in px (0..100), applied on preview and export.
-        - from_chroma_key: generate the training mask from the image's current chroma-key alpha matte.
+        - from_chroma_key: generate the training mask from the image's background removal (chroma key or model matte).
         - clear: delete the training mask for this image.
         """
         sources = {

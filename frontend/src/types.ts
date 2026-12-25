@@ -17,8 +17,18 @@ export interface MaskStats {
   zero_weight_fraction: number;
 }
 
+export type MatteModel =
+  | 'birefnet-general'
+  | 'birefnet-portrait'
+  | 'isnet-general-use'
+  | 'isnet-anime'
+  | 'u2net';
+
+/** Background removal (chroma key or model matte) and replacement. */
 export interface ChromaKeySettings {
   enabled: boolean;
+  source?: 'chroma' | 'model';
+  model?: MatteModel;
   key_color: string;
   similarity: number;
   smoothness: number;
@@ -69,6 +79,8 @@ export const DEFAULT_COLOR_ADJUST: ColorAdjustments = {
 
 export const DEFAULT_CHROMA_KEY: ChromaKeySettings = {
   enabled: false,
+  source: 'chroma',
+  model: 'birefnet-general',
   key_color: '#00ff00',
   similarity: 0.28,
   smoothness: 0.1,
@@ -102,6 +114,7 @@ export interface ImageEditState {
   caption: string;
   inpainted_file: string | null;
   mask_file?: string | null;
+  matte_file?: string | null;
   mask_feather?: number;
   chroma_key?: ChromaKeySettings;
   color_adjust?: ColorAdjustments;
@@ -282,6 +295,7 @@ export const DEFAULT_EDIT_STATE: ImageEditState = {
   caption: '',
   inpainted_file: null,
   mask_file: null,
+  matte_file: null,
   mask_feather: 0,
   chroma_key: { ...DEFAULT_CHROMA_KEY },
   color_adjust: { ...DEFAULT_COLOR_ADJUST },

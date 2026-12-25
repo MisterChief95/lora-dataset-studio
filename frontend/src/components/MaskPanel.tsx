@@ -261,13 +261,13 @@ export function MaskPanel({
           disabled={busy || !chromaEnabled}
           title={
             chromaEnabled
-              ? 'Generate training mask from current chroma-key foreground matte'
-              : 'Enable Chroma Key in the Color tab first'
+              ? 'Generate training mask from the background removal foreground matte'
+              : 'Enable Background Removal in the Color tab first'
           }
           className="w-full flex items-center justify-center gap-1.5 py-2 rounded-md bg-emerald-700/80 hover:bg-emerald-600 disabled:opacity-40 text-white font-medium transition-colors"
         >
           <Sparkles className="w-3.5 h-3.5" />
-          Generate from Chroma Key
+          Generate from Background Removal
         </button>
       </section>
 
