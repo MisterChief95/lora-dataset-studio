@@ -1,5 +1,7 @@
 import { Eraser, Paintbrush, RotateCcw, Sparkles, Trash2, Undo2 } from 'lucide-react';
-import type { ImageEditState, InpaintMethod } from '../types';
+import type { ComponentProps } from 'react';
+import type { ImageEditState, PanelMethod } from '../types';
+import { QwenEdit } from './QwenEdit';
 
 interface InpaintPanelProps {
   state: ImageEditState;
@@ -10,8 +12,9 @@ interface InpaintPanelProps {
   hasStrokes: boolean;
   onUndoStroke: () => void;
   onClearMask: () => void;
-  method: InpaintMethod;
-  onMethodChange: (method: InpaintMethod) => void;
+  method: PanelMethod;
+  onMethodChange: (method: PanelMethod) => void;
+  qwen: ComponentProps<typeof QwenEdit>;
   radius: number;
   onRadiusChange: (r: number) => void;
   prompt: string;
@@ -39,6 +42,7 @@ export function InpaintPanel({
   onRunInpaint,
   onRevertInpaint,
   running,
+  qwen,
 }: InpaintPanelProps) {
   return (
     <div className="space-y-5 text-xs">
@@ -104,7 +108,7 @@ export function InpaintPanel({
       {/* Pipeline */}
       <section className="space-y-2.5 pt-3 border-t border-zinc-800">
         <h3 className="font-semibold text-zinc-300 uppercase tracking-wider text-[11px]">
-          Removal Pipeline
+          Pipeline
         </h3>
 
         <div className="space-y-1.5">
@@ -129,6 +133,11 @@ export function InpaintPanel({
                 id: 'sdxl',
                 label: 'Generative Inpaint (SDXL GPU)',
                 desc: 'Diffusion inpainting for complex elements',
+              },
+              {
+                id: 'qwen',
+                label: 'Image Edit (Qwen)',
+                desc: 'Instruction edits with reference images',
               },
             ] as const
           ).map((opt) => (
@@ -177,18 +186,22 @@ export function InpaintPanel({
             />
           </label>
         )}
+
+        {method === 'qwen' && <QwenEdit {...qwen} />}
       </section>
 
       {/* Run / Revert */}
       <section className="space-y-2 pt-3 border-t border-zinc-800">
-        <button
-          onClick={onRunInpaint}
-          disabled={!hasStrokes || running}
-          className="w-full flex items-center justify-center gap-2 py-2 rounded-md bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white font-semibold transition-colors"
-        >
-          <Sparkles className="w-4 h-4" />
-          {running ? 'Inpainting...' : 'Apply Inpaint (Non-Destructive)'}
-        </button>
+        {method !== 'qwen' && (
+          <button
+            onClick={onRunInpaint}
+            disabled={!hasStrokes || running}
+            className="w-full flex items-center justify-center gap-2 py-2 rounded-md bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-white font-semibold transition-colors"
+          >
+            <Sparkles className="w-4 h-4" />
+            {running ? 'Inpainting...' : 'Apply Inpaint (Non-Destructive)'}
+          </button>
+        )}
 
         {state.inpainted_file && (
           <button

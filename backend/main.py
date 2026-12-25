@@ -15,6 +15,7 @@ import re
 import shutil
 import socket
 import threading
+import uuid
 from collections import Counter
 from collections.abc import Container, Iterable, Iterator
 from contextlib import asynccontextmanager, contextmanager
@@ -25,16 +26,17 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 import anyio
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image as PILImage
+from PIL import ImageOps
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from starlette.routing import Route
 
 from captioner import CaptionConfig, caption_service, merge_caption
-from genedit import GenEditError, genedit_service
+from genedit import MAX_REFERENCES, GenEditError, genedit_service
 from image_ops import (
     ChromaKeySettings,
     ColorAdjustments,
@@ -74,6 +76,7 @@ from image_ops import (
     sanitize_mask_suffix,
     save_image,
     save_manifest,
+    unorient_image,
 )
 from inpaint import InpaintMethod, inpaint_service
 from mcp_server import build_mcp_server
@@ -779,6 +782,7 @@ def open_workspace(req: OpenWorkspaceRequest) -> dict[str, Any]:
         session.open(ws, out, backups)
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Could not read the project's saved edits: {exc}") from exc
+    _clear_candidates(out, keep=set(_candidates))  # left over from an earlier run
     app_settings = load_settings()
 
     claimed_exports = _claimed_exports()
@@ -1299,6 +1303,7 @@ def prune_orphans(req: PruneOrphansRequest | None = None) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail="No images found in the source folder; not pruning everything.")
     orphan_keys = [k for k in list(session.states.keys()) if _is_orphan(k, ws, live_keys)]
 
+    _clear_candidates(out_dir)  # unapplied previews are not worth a trip to the recycle bin
     deleted_files: list[str] = []
     for key in orphan_keys:
         state = session.states.pop(key, None)
@@ -2010,6 +2015,184 @@ def clear_inpaint(name: str) -> dict[str, Any]:
         session.states[name] = state
         session.persist()
     return {"name": name, "state": state.model_dump()}
+
+
+# --- Image editing (Qwen) ---
+# A result is staged in .inpaint_cache/.pending until the user discards it, puts it in place of the base image,
+# or saves it as a new source image. Reference images are only ever held for the request.
+_EDIT_MAX_AREA = 2048 * 2048  # the model's native size; larger inputs would only cost VRAM
+_REFERENCE_MAX_AREA = 1024 * 1024
+
+
+@dataclass(frozen=True)
+class _Candidate:
+    out_dir: Path
+    name: str
+    orientation: ImageEditState  # rotate/flips the model saw
+    base: tuple[Path, int]  # base image file and mtime it was made from
+    base_size: tuple[int, int]
+
+
+_candidates: dict[str, _Candidate] = {}  # the only ids that are ever turned into paths
+
+
+def _candidate_path(out_dir: Path, candidate_id: str) -> Path:
+    return out_dir / ".inpaint_cache" / ".pending" / f"{candidate_id}.png"
+
+
+def _clear_candidates(out_dir: Path, keep: Container[str] = ()) -> None:
+    for path in (out_dir / ".inpaint_cache" / ".pending").glob("*"):
+        if path.stem not in keep:
+            path.unlink(missing_ok=True)
+            _candidates.pop(path.stem, None)
+
+
+def _candidate(candidate_id: str) -> _Candidate:
+    _, out_dir = session.require()
+    found = _candidates.get(candidate_id)
+    if found is None or found.out_dir != out_dir or not _candidate_path(out_dir, candidate_id).is_file():
+        raise HTTPException(status_code=404, detail="That edit preview is gone. Generate it again.")
+    return found
+
+
+def _base_of(out_dir: Path, source: Path, inpainted_file: str | None) -> tuple[Path, int]:
+    path = resolve_inpaint_path(out_dir, inpainted_file) or source
+    return path, path.stat().st_mtime_ns
+
+
+def _flatten(img: PILImage.Image) -> PILImage.Image:
+    """RGB with transparency over white, as the model was trained."""
+    if img.mode != "RGBA":
+        return img.convert("RGB")
+    return PILImage.alpha_composite(PILImage.new("RGBA", img.size, "white"), img).convert("RGB")
+
+
+def _fit_area(img: PILImage.Image, area: int) -> PILImage.Image:
+    scale = math.sqrt(area / (img.width * img.height))
+    if scale >= 1:
+        return img
+    return img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))), PILImage.Resampling.LANCZOS)
+
+
+def _read_reference(upload: UploadFile) -> PILImage.Image:
+    try:
+        if (upload.size or 0) > _MAX_UPLOAD_BYTES:
+            raise ValueError("over 50 MB")
+        with PILImage.open(upload.file) as img:
+            return _fit_area(_flatten(ImageOps.exif_transpose(img).convert("RGBA")), _REFERENCE_MAX_AREA)
+    except (OSError, ValueError, PILImage.DecompressionBombError) as exc:
+        raise HTTPException(status_code=400, detail=f"Cannot read reference {upload.filename}: {exc}") from exc
+
+
+@app.post("/api/edit/{name:path}")
+@_canonical_name
+def run_edit(
+    name: str,
+    prompt: Annotated[str, Form(min_length=1, max_length=8000)],
+    lora_strength: Annotated[float, Form(ge=0.0, le=4.0)] = 1.0,
+    mask: UploadFile | None = None,
+    references: Annotated[list[UploadFile] | None, File()] = None,
+) -> dict[str, Any]:
+    source = session.resolve_source(name)
+    ws = session.current()
+    state = ws.snapshot(name)
+    if len(references or []) > MAX_REFERENCES:
+        raise HTTPException(status_code=400, detail=f"At most {MAX_REFERENCES} reference images.")
+    refs = [_read_reference(r) for r in references or []]
+
+    base = _base_of(ws.out_dir, source, state.inpainted_file)
+    base_img = load_oriented_image(base[0])
+    orientation = state.model_copy(update={"straighten": 0.0})
+    oriented = apply_orientation(base_img, orientation)
+    mask_img = None
+    if mask is not None:
+        try:
+            raw = base64.b64encode(mask.file.read(_MAX_UPLOAD_BYTES + 1)).decode("ascii")
+            mask_img = apply_orientation(inpaint_service.decode_mask(raw, base_img.size, state), orientation)
+        except (OSError, ValueError, PILImage.DecompressionBombError) as exc:
+            raise HTTPException(status_code=400, detail=f"Cannot read the mask: {exc}") from exc
+
+    rgb = _flatten(oriented)
+    result = genedit_service.edit([_fit_area(rgb, _EDIT_MAX_AREA), *refs], prompt, lora_strength)
+    if mask_img is not None and mask_img.getbbox():  # a fully erased mask means no mask
+        result = PILImage.composite(result.resize(rgb.size, PILImage.Resampling.LANCZOS), rgb, mask_img)
+        if oriented.mode == "RGBA":
+            result.putalpha(oriented.getchannel("A"))
+
+    candidate_id = uuid.uuid4().hex
+    path = _candidate_path(ws.out_dir, candidate_id)
+    with session.lock:
+        _clear_candidates(ws.out_dir)  # one staged result at a time
+        path.parent.mkdir(parents=True, exist_ok=True)
+        save_image(result, path, format="PNG")
+        _candidates[candidate_id] = _Candidate(ws.out_dir, name, orientation, base, base_img.size)
+    return {"candidate_id": candidate_id, "name": name, "width": result.width, "height": result.height}
+
+
+@app.get("/api/edit-candidate/{candidate_id}")
+def get_edit_candidate(candidate_id: str) -> FileResponse:
+    found = _candidate(candidate_id)
+    return FileResponse(_candidate_path(found.out_dir, candidate_id), media_type="image/png")
+
+
+@app.delete("/api/edit-candidate/{candidate_id}")
+@_locked
+def discard_edit_candidate(candidate_id: str) -> dict[str, Any]:
+    found = _candidate(candidate_id)
+    _candidate_path(found.out_dir, candidate_id).unlink(missing_ok=True)
+    del _candidates[candidate_id]
+    return {"discarded": candidate_id}
+
+
+class ApplyEditRequest(BaseModel):
+    mode: Literal["replace", "new"]
+
+
+@app.post("/api/edit-candidate/{candidate_id}/apply")
+@_locked
+def apply_edit_candidate(candidate_id: str, req: ApplyEditRequest) -> dict[str, Any]:
+    found = _candidate(candidate_id)
+    ws = session.current()
+    path = _candidate_path(found.out_dir, candidate_id)
+    if req.mode == "replace":
+        source = session.resolve_source(found.name)
+        if _base_of(ws.out_dir, source, ws.snapshot(found.name).inpainted_file) != found.base:
+            raise HTTPException(
+                status_code=409, detail="The image changed after this edit was made. Save it as new, or generate again."
+            )
+        result = unorient_image(load_oriented_image(path), found.orientation)
+        if result.size != found.base_size:
+            result = result.resize(found.base_size, PILImage.Resampling.LANCZOS)
+        out_file = ws.out_dir / ".inpaint_cache" / f"{found.name}.png"
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        save_image(result, out_file, format="PNG")
+        with ws.edit(found.name) as live:
+            live.inpainted_file = out_file.relative_to(ws.out_dir).as_posix()
+            live.exported = False
+            response = {"name": found.name, "state": live.model_dump()}
+    else:
+        folder = (ws.root / "generated").resolve()
+        if (
+            not folder.is_relative_to(ws.root)
+            or folder.is_relative_to(ws.out_dir.resolve())
+            or (folder.exists() and not folder.is_dir())
+        ):
+            raise HTTPException(status_code=409, detail="The 'generated' folder must be an ordinary folder in the dataset.")
+        folder.mkdir(exist_ok=True)
+        rel_folder = folder.relative_to(ws.root)
+        stem = Path(found.name).stem
+        number = 1
+        # Never reuse a name: not an existing file, nor one the manifest still has edits for
+        while (target := folder / f"{stem}_edit_{number:03d}.png").exists() or (
+            rel_folder / target.name
+        ).as_posix() in session.states:
+            number += 1
+        with atomic_path(target) as tmp:
+            shutil.copyfile(path, tmp)
+        response = {"name": (rel_folder / target.name).as_posix(), "state": None}
+    path.unlink(missing_ok=True)
+    del _candidates[candidate_id]
+    return response
 
 
 # --- Training Masks (Masked Loss Training) ---

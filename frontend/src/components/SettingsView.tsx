@@ -416,7 +416,7 @@ export function SettingsView({
           <div>
             <h2 className="text-sm font-semibold text-zinc-200">Generative Backend</h2>
             <p className="text-[11px] text-zinc-400 mt-0.5">
-              Runs SDXL inpainting. Can only be changed on the computer running the app, except for the backend choice.
+              Runs SDXL inpainting and Qwen image editing. Can only be changed on the computer running the app, except for the backend choice.
             </p>
           </div>
 
@@ -437,8 +437,17 @@ export function SettingsView({
                 ['comfyui_url', 'ComfyUI URL (localhost or private IP)', 'http://127.0.0.1:8188'],
                 ['comfyui_sdxl_checkpoint', 'SDXL inpaint checkpoint (name as ComfyUI lists it)', 'sdxl_inpaint.safetensors'],
                 ['comfyui_inpaint_workflow', 'Custom inpaint workflow, API format (optional)', 'Bundled workflow'],
+                ['comfyui_qwen_unet', 'Qwen diffusion model (diffusion_models)', 'qwen_image_2.1_int8_convrot.safetensors'],
+                ['comfyui_qwen_clip', 'Qwen text encoder (text_encoders)', 'qwen3vl_8b_int8_convrot.safetensors'],
+                ['comfyui_qwen_vae', 'Qwen VAE (vae)', 'qwen_image_2.1_vae_bf16.safetensors'],
+                ['comfyui_qwen_lora', 'Qwen edit LoRA (loras, optional)', 'No LoRA'],
+                ['comfyui_edit_workflow', 'Custom edit workflow, API format (optional)', 'Bundled workflow'],
               ] as const)
-            : ([['sdxl_model', 'SDXL inpaint model (Hugging Face id or diffusers folder)', '']] as const)
+            : ([
+                ['sdxl_model', 'SDXL inpaint model (Hugging Face id or diffusers folder)', ''],
+                ['qwen_model', 'Qwen edit model (Hugging Face id or diffusers folder)', 'Qwen/Qwen-Image-2.1'],
+                ['qwen_lora', 'Qwen edit LoRA file (optional)', 'No LoRA'],
+              ] as const)
           ).map(([key, label, placeholder]) => (
             <label key={key} className="block space-y-1">
               <span className="text-zinc-400">{label}</span>

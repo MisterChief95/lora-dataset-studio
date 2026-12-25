@@ -1,0 +1,21 @@
+{
+  "1": {"class_type": "UNETLoader", "_meta": {"title": "LDS_UNET"}, "inputs": {"unet_name": "qwen_image_2.1_int8_convrot.safetensors", "weight_dtype": "default"}},
+  "2": {"class_type": "CLIPLoader", "_meta": {"title": "LDS_CLIP"}, "inputs": {"clip_name": "qwen3vl_8b_int8_convrot.safetensors", "type": "qwen_image"}},
+  "3": {"class_type": "VAELoader", "_meta": {"title": "LDS_VAE"}, "inputs": {"vae_name": "qwen_image_2.1_vae_bf16.safetensors"}},
+  "4": {"class_type": "LoraLoaderModelOnly", "_meta": {"title": "LDS_LORA"}, "inputs": {"model": ["1", 0], "lora_name": "", "strength_model": 1.0}},
+  "5": {"class_type": "QwenImage21Cache", "inputs": {"model": ["4", 0], "device": "auto", "dtype": "default"}},
+  "6": {"class_type": "TextEncodeQwenImage21", "_meta": {"title": "LDS_PROMPT"}, "inputs": {"clip": ["2", 0], "vae": ["3", 0], "prompt": "", "negative_prompt": "", "resolution": 0, "images.image_1": ["11", 0], "images.image_2": ["12", 0], "images.image_3": ["13", 0], "images.image_4": ["14", 0], "images.image_5": ["15", 0], "images.image_6": ["16", 0], "images.image_7": ["17", 0], "images.image_8": ["18", 0], "images.image_9": ["19", 0], "images.image_10": ["20", 0]}},
+  "7": {"class_type": "KSampler", "_meta": {"title": "LDS_SEED"}, "inputs": {"model": ["5", 0], "positive": ["6", 0], "negative": ["6", 1], "latent_image": ["6", 2], "seed": 0, "steps": 25, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0}},
+  "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
+  "10": {"class_type": "PreviewImage", "_meta": {"title": "LDS_OUTPUT"}, "inputs": {"images": ["8", 0]}},
+  "11": {"class_type": "LoadImage", "_meta": {"title": "LDS_IMAGE_1"}, "inputs": {"image": ""}},
+  "12": {"class_type": "LoadImage", "_meta": {"title": "LDS_IMAGE_2"}, "inputs": {"image": ""}},
+  "13": {"class_type": "LoadImage", "_meta": {"title": "LDS_IMAGE_3"}, "inputs": {"image": ""}},
+  "14": {"class_type": "LoadImage", "_meta": {"title": "LDS_IMAGE_4"}, "inputs": {"image": ""}},
+  "15": {"class_type": "LoadImage", "_meta": {"title": "LDS_IMAGE_5"}, "inputs": {"image": ""}},
+  "16": {"class_type": "LoadImage", "_meta": {"title": "LDS_IMAGE_6"}, "inputs": {"image": ""}},
+  "17": {"class_type": "LoadImage", "_meta": {"title": "LDS_IMAGE_7"}, "inputs": {"image": ""}},
+  "18": {"class_type": "LoadImage", "_meta": {"title": "LDS_IMAGE_8"}, "inputs": {"image": ""}},
+  "19": {"class_type": "LoadImage", "_meta": {"title": "LDS_IMAGE_9"}, "inputs": {"image": ""}},
+  "20": {"class_type": "LoadImage", "_meta": {"title": "LDS_IMAGE_10"}, "inputs": {"image": ""}}
+}

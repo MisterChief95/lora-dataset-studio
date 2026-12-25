@@ -214,6 +214,13 @@ export interface AppSettings {
   sdxl_model: string;
   comfyui_sdxl_checkpoint: string;
   comfyui_inpaint_workflow: string;
+  qwen_model: string;
+  qwen_lora: string;
+  comfyui_qwen_unet: string;
+  comfyui_qwen_clip: string;
+  comfyui_qwen_vae: string;
+  comfyui_qwen_lora: string;
+  comfyui_edit_workflow: string;
   recent_projects?: ProjectRecord[];
 }
 
@@ -224,6 +231,8 @@ export interface MaskStroke {
 }
 
 export type InpaintMethod = 'opencv_telea' | 'opencv_ns' | 'lama' | 'sdxl';
+/** The Inpaint tab's choices; Qwen editing has its own endpoint. */
+export type PanelMethod = InpaintMethod | 'qwen';
 
 export type CaptionMode = 'booru' | 'natural' | 'combined';
 export type CaptionWriteMode = 'replace' | 'append_line' | 'append_comma';

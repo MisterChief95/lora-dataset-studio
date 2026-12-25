@@ -300,6 +300,21 @@ export const api = {
       }),
     }),
 
+  editImage: (name: string, form: FormData) =>
+    request<{ candidate_id: string; name: string }>(`/api/edit/${encodeRelPath(name)}`, {
+      method: 'POST',
+      body: form,
+    }),
+
+  discardEdit: (id: string) => request(`/api/edit-candidate/${id}`, { method: 'DELETE' }),
+
+  applyEdit: (id: string, mode: 'replace' | 'new') =>
+    request<{ name: string; state: ImageEditState | null }>(`/api/edit-candidate/${id}/apply`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode }),
+    }),
+
   clearInpaint: (name: string) =>
     request<{ name: string; state: ImageEditState }>(`/api/inpaint/${encodeRelPath(name)}`, {
       method: 'DELETE',

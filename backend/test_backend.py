@@ -3457,3 +3457,104 @@ def test_comfyui_inpaint(tmp_path: Path, monkeypatch):
     res = client.post("/api/inpaint/a.png", json=body)
     assert res.status_code == 502 and "LDS_IMAGE_1" in res.json()["detail"]
     assert not fake.calls
+
+
+def _png_bytes(size: tuple[int, int], color) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_qwen_edit_stages_then_replaces_or_saves_new(tmp_path: Path, monkeypatch):
+    import genedit
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    source = tmp_path / "ds" / "a.png"
+    _make_image(source, (320, 160), color=RED)
+    original = source.read_bytes()
+    seen: list = []
+
+    def fake_edit(images, prompt, lora_strength=1.0):
+        seen.append((images, prompt))
+        return Image.new("RGB", (images[0].width, images[0].height), (0, 255, 0))
+
+    monkeypatch.setattr(genedit.genedit_service, "edit", fake_edit)
+    client.put("/api/state/a.png", json={"rotate90": 90, "flip_h": True, "straighten": 10})
+
+    def generate(**files):
+        res = client.post("/api/edit/a.png", data={"prompt": "a hat"}, files=files or None)
+        assert res.status_code == 200, res.text
+        return res.json()["candidate_id"]
+
+    # Rotated (not straightened) image first, then the references
+    first = generate(references=("r.png", _png_bytes((2000, 2000), RED), "image/png"))
+    images = seen[-1][0]
+    assert [i.size for i in images] == [(160, 320), (1024, 1024)]
+    second = generate()
+    assert client.get(f"/api/edit-candidate/{first}").status_code == 404  # only one is staged
+    assert client.get(f"/api/edit-candidate/{second}").status_code == 200
+
+    too_many = [("references", ("r.png", _png_bytes((8, 8), RED), "image/png"))] * 10
+    assert client.post("/api/edit/a.png", data={"prompt": "x"}, files=too_many).status_code == 400
+    assert client.get("/api/edit-candidate/..%2F..%2Fa").status_code == 404
+
+    res = client.post(f"/api/edit-candidate/{second}/apply", json={"mode": "replace"})
+    assert res.status_code == 200, res.text
+    with Image.open(tmp_path / "ds" / "output" / res.json()["state"]["inpainted_file"]) as out:
+        assert out.size == (320, 160)  # back in the base image's orientation and size
+    assert source.read_bytes() == original
+
+    third = generate()
+    client.delete("/api/inpaint/a.png")  # the base changed under the preview
+    assert client.post(f"/api/edit-candidate/{third}/apply", json={"mode": "replace"}).status_code == 409
+    assert client.post(f"/api/edit-candidate/{third}/apply", json={"mode": "new"}).json()["name"] == (
+        "generated/a_edit_001.png"
+    )
+    saved = tmp_path / "ds" / "generated" / "a_edit_001.png"
+    before = saved.read_bytes()
+    fourth = generate()
+    assert client.post(f"/api/edit-candidate/{fourth}/apply", json={"mode": "new"}).json()["name"] == (
+        "generated/a_edit_002.png"
+    )
+    assert saved.read_bytes() == before
+    assert "generated/a_edit_002.png" in [i["name"] for i in client.post("/api/workspace/rescan").json()["images"]]
+
+    fifth = generate()
+    assert client.delete(f"/api/edit-candidate/{fifth}").status_code == 200
+    assert not list((tmp_path / "ds" / "output" / ".inpaint_cache" / ".pending").iterdir())
+
+
+def test_qwen_edit_mask_limits_the_change(tmp_path: Path, monkeypatch):
+    import genedit
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    _make_image(tmp_path / "ds" / "a.png", (64, 64), color=RED)
+    monkeypatch.setattr(genedit.genedit_service, "edit", lambda images, *a: Image.new("RGB", images[0].size, (0, 255, 0)))
+    mask = base64.b64decode(_make_mask_b64((64, 64)).split(",")[1])
+    res = client.post("/api/edit/a.png", data={"prompt": "x"}, files={"mask": ("m.png", mask, "image/png")})
+    assert res.status_code == 200, res.text
+    out = Image.open(io.BytesIO(client.get(f"/api/edit-candidate/{res.json()['candidate_id']}").content))
+    assert out.getpixel((24, 24)) == (0, 255, 0) and out.getpixel((0, 0)) == RED[:3]
+
+
+def test_comfyui_edit_prunes_unused_nodes(tmp_path: Path, monkeypatch):
+    import genedit
+
+    _open_dataset(tmp_path, monkeypatch, {"a.png": RED})
+    fake = _FakeComfy()
+    monkeypatch.setattr(genedit, "_http", fake)
+    client.put("/api/settings", json={"gen_backend": "comfyui", "comfyui_qwen_vae": "v.safetensors"})
+    ref = [("references", ("r.png", _png_bytes((64, 64), RED), "image/png"))]
+
+    res = client.post("/api/edit/a.png", data={"prompt": "a hat"}, files=ref)
+    assert res.status_code == 200, res.text
+    wf = fake.workflow
+    assert "4" not in wf and wf["5"]["inputs"]["model"] == ["1", 0]  # no LoRA set
+    assert [k for k in wf["6"]["inputs"] if k.startswith("images.")] == ["images.image_1", "images.image_2"]
+    assert "13" not in wf and wf["12"]["inputs"]["image"] == "up2.png [temp]"
+    assert wf["6"]["inputs"]["prompt"] == "a hat" and wf["3"]["inputs"]["vae_name"] == "v.safetensors"
+
+    client.put("/api/settings", json={"comfyui_qwen_lora": "swap.safetensors"})
+    assert client.post("/api/edit/a.png", data={"prompt": "x", "lora_strength": "0.8"}).status_code == 200
+    assert fake.workflow["4"]["inputs"] == {"model": ["1", 0], "lora_name": "swap.safetensors", "strength_model": 0.8}
+    assert fake.workflow["5"]["inputs"]["model"] == ["4", 0]

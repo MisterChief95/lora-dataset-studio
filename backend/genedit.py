@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import random
 import time
 import urllib.error
@@ -28,6 +29,7 @@ COMFY_JOB_TIMEOUT = 600.0
 _MAX_RESPONSE_BYTES = 100 * 1024 * 1024
 _MAX_WORKFLOW_BYTES = 2 * 1024 * 1024
 DEFAULT_INPAINT_PROMPT = "seamless natural background, high quality, detailed"
+MAX_REFERENCES = 9  # plus the image being edited: the 10 the Qwen encoder is used with
 
 
 class GenEditError(RuntimeError):
@@ -226,6 +228,7 @@ class GenEditService:
         # One local generative pipeline at a time
         self._pipe: Any = None
         self._model_id: str | None = None
+        self._lora = ""  # LoRA file loaded into the Qwen pipeline
 
     @property
     def loaded_models(self) -> list[str]:
@@ -235,6 +238,7 @@ class GenEditService:
         with model_lock:
             unloaded = self.loaded_models
             self._pipe = self._model_id = None
+            self._lora = ""
         free_vram()
         return unloaded
 
@@ -308,6 +312,106 @@ class GenEditService:
                 num_inference_steps=25,
                 strength=0.95,
             ).images[0]
+
+    def edit(self, images: list[Image.Image], prompt: str, lora_strength: float = 1.0) -> Image.Image:
+        """Qwen-Image-2.1 edit of `images[0]`, with `images[1:]` as references. All RGB, already sized.
+
+        The result follows the shape of `images[0]`, rounded to the model's grid. Strength 0 skips the LoRA.
+        """
+        settings = load_settings()
+        if settings.gen_backend == "comfyui":
+            return self._edit_comfy(settings, images, prompt, lora_strength)
+        return self._edit_diffusers(settings, images, prompt, lora_strength)
+
+    def _edit_comfy(
+        self, settings: AppSettings, images: list[Image.Image], prompt: str, lora_strength: float
+    ) -> Image.Image:
+        custom = settings.comfyui_edit_workflow
+        lora = settings.comfyui_qwen_lora if lora_strength else ""
+        required = {f"LDS_IMAGE_{i}": ("image",) for i in range(1, len(images) + 1)}
+        required |= {"LDS_PROMPT": ("prompt", "text", "value"), "LDS_OUTPUT": ()}
+        if lora:
+            required["LDS_LORA"] = ("lora_name",)
+        path = Path(custom).expanduser() if custom else WORKFLOW_DIR / "qwen_edit_api.json"
+        workflow = load_workflow(path, required)
+
+        # Drop the unused reference and LoRA nodes: ComfyUI would reject their empty file names
+        unused = {f"LDS_IMAGE_{i}" for i in range(len(images) + 1, MAX_REFERENCES + 2)}
+        # A custom workflow's own LoRA stays, unless its name is blank or the strength is 0
+        bypass = {
+            k: n["inputs"]["model"]
+            for k, n in workflow.items()
+            if not lora
+            and _title(n) == "LDS_LORA"
+            and "model" in n["inputs"]
+            and (not custom or not lora_strength or not n["inputs"].get("lora_name"))
+        }
+        dropped = {k for k, n in workflow.items() if _title(n) in unused} | bypass.keys()
+        workflow = {k: n for k, n in workflow.items() if k not in dropped}
+        for node in workflow.values():
+            for key, value in list(node["inputs"].items()):
+                if isinstance(value, list) and value and value[0] in dropped:
+                    if value[0] in bypass:
+                        node["inputs"][key] = bypass[value[0]]
+                    else:
+                        del node["inputs"][key]
+
+        seed = random.randrange(2**53)
+        values: dict[str, dict[str, Any]] = {f"LDS_IMAGE_{i}": {"image": img} for i, img in enumerate(images, 1)}
+        values["LDS_PROMPT"] = dict.fromkeys(required["LDS_PROMPT"], prompt)
+        values["LDS_SEED"] = {"seed": seed, "noise_seed": seed}
+        # Empty setting: keep the file name the workflow already has
+        for title, key, name in (
+            ("LDS_UNET", "unet_name", settings.comfyui_qwen_unet),
+            ("LDS_CLIP", "clip_name", settings.comfyui_qwen_clip),
+            ("LDS_VAE", "vae_name", settings.comfyui_qwen_vae),
+        ):
+            if name:
+                values[title] = {key: name}
+        if lora:
+            values["LDS_LORA"] = {"lora_name": lora, "strength_model": lora_strength}
+        return comfy_image(settings.comfyui_url, run_comfy(settings.comfyui_url, workflow, values))
+
+    def _edit_diffusers(
+        self, settings: AppSettings, images: list[Image.Image], prompt: str, lora_strength: float
+    ) -> Image.Image:
+        lora = settings.qwen_lora if lora_strength else ""
+        width, height = (max(32, round(side / 32) * 32) for side in images[0].size)
+        with model_lock:
+            pipe = self._load(settings.qwen_model, _load_qwen)
+            if lora != self._lora:
+                self._lora = ""
+                pipe.unload_lora_weights()
+                if lora:
+                    try:
+                        pipe.load_lora_weights(lora, adapter_name="edit")
+                    except Exception as exc:  # PEFT and diffusers raise many types for a bad file
+                        pipe.unload_lora_weights()
+                        raise GenEditError(f"Cannot load LoRA {lora}: {exc}") from exc
+                    self._lora = lora
+            if lora:
+                pipe.set_adapters(["edit"], [lora_strength])
+            return pipe(
+                prompt=prompt,
+                image=images,
+                width=width,
+                height=height,
+                # Also the size every input is resized to
+                output_resolution=round(math.sqrt(width * height) / 32) * 32,
+                num_inference_steps=25,
+                true_cfg_scale=1.0,
+            ).images[0].convert("RGB")
+
+
+def _load_qwen(model_id: str) -> Any:
+    import torch
+    from diffusers import QwenImage21Pipeline
+
+    if not torch.cuda.is_available():
+        return QwenImage21Pipeline.from_pretrained(model_id, torch_dtype=torch.float32)
+    pipe = QwenImage21Pipeline.from_pretrained(model_id, torch_dtype=torch.bfloat16)
+    pipe.enable_model_cpu_offload()
+    return pipe
 
 
 def _load_sdxl(model_id: str) -> Any:

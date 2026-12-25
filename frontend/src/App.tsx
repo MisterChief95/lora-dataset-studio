@@ -35,6 +35,7 @@ import { GallerySidebar } from './components/GallerySidebar';
 import { DEFAULT_IMAGE_FILTER, filterImages } from './imageFilter';
 import { InlineExportName } from './components/InlineExportName';
 import { InpaintPanel } from './components/InpaintPanel';
+import { EditPreview, toReference, type EditReference } from './components/QwenEdit';
 import { MaskPanel } from './components/MaskPanel';
 import { SettingsView } from './components/SettingsView';
 import { TransformPanel } from './components/TransformPanel';
@@ -53,7 +54,7 @@ import {
   type EditorTool,
   type HealthInfo,
   type ImageEditState,
-  type InpaintMethod,
+  type PanelMethod,
   type MaskStroke,
   type ProjectRecord,
   type RightTab,
@@ -93,6 +94,13 @@ const DEFAULT_SETTINGS: AppSettings = {
   sdxl_model: 'diffusers/stable-diffusion-xl-1.0-inpainting-0.1',
   comfyui_sdxl_checkpoint: '',
   comfyui_inpaint_workflow: '',
+  qwen_model: 'Qwen/Qwen-Image-2.1',
+  qwen_lora: '',
+  comfyui_qwen_unet: '',
+  comfyui_qwen_clip: '',
+  comfyui_qwen_vae: '',
+  comfyui_qwen_lora: '',
+  comfyui_edit_workflow: '',
 };
 
 function captionSyncNote(count?: number) {
@@ -137,10 +145,14 @@ export default function App() {
   const [strokes, setStrokes] = useState<MaskStroke[]>([]);
   const [brushSize, setBrushSize] = useState(48);
   const [eraser, setEraser] = useState(false);
-  const [inpaintMethod, setInpaintMethod] = useState<InpaintMethod>('opencv_telea');
+  const [inpaintMethod, setInpaintMethod] = useState<PanelMethod>('opencv_telea');
   const [inpaintRadius, setInpaintRadius] = useState(5);
   const [inpaintPrompt, setInpaintPrompt] = useState('');
   const [inpainting, setInpainting] = useState(false);
+  const [editPrompt, setEditPrompt] = useState('');
+  const [editReferences, setEditReferences] = useState<EditReference[]>([]); // memory only
+  const [loraStrength, setLoraStrength] = useState(1);
+  const [editCandidate, setEditCandidate] = useState<{ candidate_id: string; name: string } | null>(null);
 
   // Training mask state
   const [maskCacheKeys, setMaskCacheKeys] = useState<Record<string, number>>({});
@@ -932,7 +944,7 @@ export default function App() {
   // Global keyboard shortcuts (arrows navigate images, or nudge BG when bg-adjust is active)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (view !== 'editor') return;
+      if (view !== 'editor' || editCandidate) return; // the preview dialog is modal
       const el = e.target as HTMLElement;
       // Only text entry swallows every shortcut; a slider keeps just its arrow keys
       if (isTextEntry(el)) return;
@@ -1172,7 +1184,7 @@ export default function App() {
   };
 
   const handleRunInpaint = async () => {
-    if (!selectedImage) return;
+    if (!selectedImage || inpaintMethod === 'qwen') return;
     const maskPng = canvasRef.current?.exportMaskPng();
     if (!maskPng) return;
     setInpainting(true);
@@ -1204,6 +1216,75 @@ export default function App() {
       setStrokes([]);
       showStatus(`Inpaint applied to ${selectedImage.name}`);
       refreshHealth();
+    } catch (err) {
+      showError(err);
+    } finally {
+      setInpainting(false);
+    }
+  };
+
+  const handleAddReferences = async (files: File[]) => {
+    try {
+      const added = await Promise.all(files.map(toReference));
+      setEditReferences((list) => [...list, ...added].slice(0, 9));
+    } catch (err) {
+      showError(err);
+    }
+  };
+
+  const handleRunEdit = async () => {
+    if (!selectedImage) return;
+    const { name } = selectedImage;
+    const maskPng = strokes.length ? canvasRef.current?.exportMaskPng() : null;
+    setInpainting(true);
+    showStatus(`Editing ${name} with Qwen...`);
+    try {
+      await flushStateSaves();
+      const form = new FormData();
+      form.append('prompt', editPrompt);
+      form.append('lora_strength', String(loraStrength));
+      if (maskPng) form.append('mask', await (await fetch(maskPng)).blob(), 'mask.png');
+      editReferences.forEach((ref, i) => form.append('references', ref.blob, `image${i + 2}.png`));
+      setEditCandidate(await api.editImage(name, form));
+      showStatus(`Edit of ${name} is ready to review`);
+      refreshHealth();
+    } catch (err) {
+      showError(err);
+    } finally {
+      setInpainting(false);
+    }
+  };
+
+  const handleDiscardEdit = () => {
+    if (!editCandidate) return;
+    // A preview the server already dropped needs no message
+    api.discardEdit(editCandidate.candidate_id).catch(() => {});
+    setEditCandidate(null);
+  };
+
+  const handleApplyEdit = async (mode: 'replace' | 'new') => {
+    if (!editCandidate) return;
+    setInpainting(true);
+    try {
+      const res = await api.applyEdit(editCandidate.candidate_id, mode);
+      setEditCandidate(null);
+      if (res.state) {
+        const { inpainted_file } = res.state;
+        setImages((list) =>
+          list.map((item) =>
+            item.name === res.name
+              ? { ...item, state: { ...item.state, inpainted_file, exported: false } }
+              : item,
+          ),
+        );
+        setCacheKeys((k) => ({ ...k, [res.name]: (k[res.name] ?? 0) + 1 }));
+        setStrokes([]);
+        showStatus(`Edit applied to ${res.name}`);
+      } else {
+        // `inpainting` is still false in this render's closure, so the rescan is not skipped
+        await handleRescanWorkspace();
+        showStatus(`Saved ${res.name}`);
+      }
     } catch (err) {
       showError(err);
     } finally {
@@ -2300,6 +2381,22 @@ export default function App() {
                 onRunInpaint={handleRunInpaint}
                 onRevertInpaint={handleRevertInpaint}
                 running={inpainting}
+                qwen={{
+                  prompt: editPrompt,
+                  onPromptChange: setEditPrompt,
+                  references: editReferences,
+                  onAddReferences: handleAddReferences,
+                  onRemoveReference: (index) => {
+                    URL.revokeObjectURL(editReferences[index].url);
+                    setEditReferences((list) => list.filter((_, i) => i !== index));
+                  },
+                  loraName:
+                    settings.gen_backend === 'comfyui' ? settings.comfyui_qwen_lora : settings.qwen_lora,
+                  loraStrength,
+                  onLoraStrengthChange: setLoraStrength,
+                  onRun: handleRunEdit,
+                  running: inpainting,
+                }}
               />
             ) : rightTab === 'mask' ? (
               <MaskPanel
@@ -2407,6 +2504,16 @@ export default function App() {
             ←/→ Navigate · X Exclude · Del Delete · Ctrl+Z/Y Undo · 1–5 Tabs · Ctrl+Enter Save Caption
           </span>
         </footer>
+      )}
+
+      {editCandidate && (
+        <EditPreview
+          candidateId={editCandidate.candidate_id}
+          name={editCandidate.name}
+          busy={inpainting}
+          onDiscard={handleDiscardEdit}
+          onApply={handleApplyEdit}
+        />
       )}
     </div>
   );
