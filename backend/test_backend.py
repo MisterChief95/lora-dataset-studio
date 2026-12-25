@@ -17,6 +17,14 @@ BASE_URL = "http://127.0.0.1:8000"
 client = TestClient(app, base_url=BASE_URL, headers={"Host": "127.0.0.1:8000"})
 
 
+@pytest.fixture(autouse=True)
+def _isolated_settings(tmp_path: Path, monkeypatch):
+    """No test may read or write the real settings file, or its project ends up in the recent list."""
+    import settings_store
+
+    monkeypatch.setattr(settings_store, "SETTINGS_PATH", tmp_path / "settings.json")
+
+
 def _make_image(path: Path, size: tuple[int, int] = (1200, 800), color=(40, 120, 200)) -> None:
     Image.new("RGB", size, color).save(path, format="PNG")
 
