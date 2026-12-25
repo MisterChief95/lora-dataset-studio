@@ -805,15 +805,22 @@ export default function App() {
   const matteWanted = Boolean(
     selectedImage?.state.chroma_key?.enabled && selectedImage.state.chroma_key.source === 'model',
   );
-  const matteCurrent = Boolean(selectedImage?.state.matte_file?.includes(`.${matteModel}.`));
+  // <name>.<model>.<base signature>.png, as the server reads it
+  const matteCurrent = selectedImage?.state.matte_file?.split('.').at(-3) === matteModel;
   useEffect(() => {
     if (!selectedName || !matteWanted || matteCurrent) return;
     const name = selectedName;
+    const project = projectRef.current.id;
+    // A later choice, image or project makes this request's answer (or error) irrelevant
+    let cancelled = false;
+    const stale = () => cancelled || projectRef.current.id !== project;
     void (async () => {
       setMattingName(name);
       try {
         await flushStateSaves();
+        if (stale()) return;
         const res = await api.computeMatte(name);
+        if (stale()) return;
         setImages((list) =>
           list.map((item) =>
             item.name === name
@@ -823,11 +830,15 @@ export default function App() {
         );
         setCacheKeys((k) => ({ ...k, [name]: (k[name] ?? 0) + 1 }));
       } catch (err) {
-        showError(err);
+        if (!stale()) showError(err);
       } finally {
-        setMattingName((cur) => (cur === name ? null : cur));
+        if (!cancelled) setMattingName(null);
       }
     })();
+    return () => {
+      cancelled = true;
+      setMattingName(null);
+    };
   }, [selectedName, matteWanted, matteModel, matteCurrent]);
 
   // Apply the newest patch of one history and push what it replaced onto the other

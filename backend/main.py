@@ -1090,9 +1090,17 @@ def _ensure_matte(ws: OpenedWorkspace, rel: str, source: Path) -> None:
     if state.matte_file == matte_file:
         return
     with ws.edit(rel) as live:
+        if not out_file.is_file():  # pruned before it was recorded
+            raise HTTPException(status_code=409, detail="The matte was removed during background removal; try again.")
         if live.chroma_key.model != model or matte_rel(ws.out_dir, rel, model, base_of(live)) != matte_file:
             raise HTTPException(status_code=409, detail="The image changed during background removal; try again.")
         live.matte_file = matte_file
+
+
+def _preview_matte(name: str, apply_effects: bool) -> None:
+    ws = session.current()
+    if apply_effects and needs_matte(ws.snapshot(name).chroma_key):
+        _ensure_matte(ws, name, session.resolve_source(name))
 
 
 @app.post("/api/matte/{name:path}")
@@ -1279,7 +1287,7 @@ def _cleanup_image_artifacts(
 
     matte = resolve_matte_path(out_dir, state.matte_file)
     if matte is not None:
-        matte.unlink()  # derived, so no need to recycle it
+        matte.unlink(missing_ok=True)  # derived, so no need to recycle it
         deleted.append(matte.relative_to(out_root).as_posix())
 
     # Call after removing `state` from the manifest: files another image records are not this one's
@@ -1393,7 +1401,7 @@ def prune_orphans(req: PruneOrphansRequest | None = None) -> dict[str, Any]:
         live_mattes = {resolve_matte_path(out_dir, state.matte_file) for state in session.states.values()}
         for p in list(matte_root.rglob("*.png")):
             if p.is_file() and p.resolve() not in live_mattes:
-                p.unlink()
+                p.unlink(missing_ok=True)
                 deleted_files.append(p.resolve().relative_to(out_root).as_posix())
 
     if orphan_keys or deleted_files:
@@ -2492,6 +2500,8 @@ def create_training_mask_from_chroma_key(name: str) -> dict[str, Any]:
         if out_dir != opened.out_dir:
             raise HTTPException(status_code=409, detail="Another project was opened. Reload before making changes.")
         state = session.states.get(name, ImageEditState())
+        if not state.chroma_key.enabled:
+            raise HTTPException(status_code=409, detail="Background removal was turned off; try again.")
         img = load_oriented_image(session.active_image_path(name, use_inpaint=True))
         if needs_matte(state.chroma_key):
             matte = load_matte(out_dir, state, img.size)
@@ -3189,6 +3199,7 @@ def get_preview(
     show_mask: bool = Query(False),
     mask_opacity: float = Query(0.55, ge=0.0, le=1.0),
 ) -> Response:
+    _preview_matte(name, apply_effects)
     target = session.active_image_path(name, use_inpaint=True)
     _, out_dir = session.require()
     state = session.states.get(name)
@@ -3500,6 +3511,7 @@ class _InProcessStudioBackend:
     ) -> tuple[dict[str, Any], bytes]:
         meta = get_image_info(name)
         name = meta["name"]
+        _preview_matte(name, apply_effects)
         target = session.active_image_path(name, use_inpaint=True)
         _, out_dir = session.require()
         state = session.states.get(name)

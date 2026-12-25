@@ -41,7 +41,10 @@ class MattingService:
 
             if self._session is None or self._session[0] != model:
                 self._session = None
-                gc.collect()
+                # SDXL plus BiRefNet can exceed VRAM. Captioners stay: a caption batch would reload them per image
+                from inpaint import inpaint_service
+
+                inpaint_service.unload()
                 providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
                 self._session = (model, rembg.new_session(model, providers=providers))
             # Always pass the session: without one, rembg silently picks and downloads its own default model

@@ -3669,6 +3669,12 @@ def test_model_background_removal(tmp_path: Path, monkeypatch):
     assert ".u2net." in client.post("/api/matte/a.png").json()["state"]["matte_file"]
     assert runs == ["u2net", "isnet-anime"]
 
+    # An agent's preview computes the matte too
+    client.put("/api/state/a.png", json={"chroma_key": {**ck, "model": "birefnet-portrait"}})
+    assert client.get("/api/preview/a.png").status_code == 200
+    assert runs[-1] == "birefnet-portrait"
+    client.put("/api/state/a.png", json={"chroma_key": ck})
+
     res = client.post("/api/mask/a.png/from-chroma-key")
     assert res.status_code == 200, res.text
     assert res.json()["stats"]["zero_weight_fraction"] == pytest.approx(0.5, abs=0.01)
@@ -3689,7 +3695,7 @@ def test_model_background_removal(tmp_path: Path, monkeypatch):
     errors = client.post("/api/export-all").json()["errors"]
     assert errors and "no weights" in errors[0]
 
-    assert "isnet-anime" in client.post("/api/models/unload").json()["unloaded"]
+    assert "birefnet-portrait" in client.post("/api/models/unload").json()["unloaded"]
 
     # Prune drops unreferenced mattes
     assert list((out / ".matte_cache").iterdir())
