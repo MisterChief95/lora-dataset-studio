@@ -18,9 +18,22 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 
 SETTINGS_PATH = Path.home() / ".lora-dataset-studio-settings.json"
 DEFAULT_SDXL_INPAINT_ID = "diffusers/stable-diffusion-xl-1.0-inpainting-0.1"
+DEFAULT_QWEN_EDIT_ID = "Qwen/Qwen-Image-2.1"
 DEFAULT_COMFYUI_URL = "http://127.0.0.1:8188"
 # Where models run and what gets loaded: only this computer may change these (PUT /api/settings)
-LOCAL_ONLY_SETTINGS = ("comfyui_url", "sdxl_model", "comfyui_sdxl_checkpoint", "comfyui_inpaint_workflow")
+_MODEL_SETTINGS = (  # model names and paths: never UNC
+    "sdxl_model",
+    "comfyui_sdxl_checkpoint",
+    "comfyui_inpaint_workflow",
+    "qwen_model",
+    "qwen_lora",
+    "comfyui_qwen_unet",
+    "comfyui_qwen_clip",
+    "comfyui_qwen_vae",
+    "comfyui_qwen_lora",
+    "comfyui_edit_workflow",
+)
+LOCAL_ONLY_SETTINGS = ("comfyui_url", *_MODEL_SETTINGS)
 
 # In-memory cache keyed by (resolved_path, mtime_ns) so large banned lists aren't re-parsed per image
 _CACHE_KEY: tuple[Path, int] | None = None
@@ -120,8 +133,16 @@ class AppSettings(BaseModel):
     sdxl_model: str = DEFAULT_SDXL_INPAINT_ID  # HF id or local diffusers folder
     comfyui_sdxl_checkpoint: str = ""  # filename as ComfyUI lists it
     comfyui_inpaint_workflow: str = ""  # custom API-format JSON; empty: the bundled one
+    # Qwen-Image-2.1 editing
+    qwen_model: str = DEFAULT_QWEN_EDIT_ID  # HF id or local diffusers folder
+    qwen_lora: str = ""  # LoRA file for diffusers
+    comfyui_qwen_unet: str = ""  # empty: the file name in the workflow
+    comfyui_qwen_clip: str = ""
+    comfyui_qwen_vae: str = ""
+    comfyui_qwen_lora: str = ""  # empty: no LoRA
+    comfyui_edit_workflow: str = ""
 
-    @field_validator("sdxl_model", "comfyui_sdxl_checkpoint", "comfyui_inpaint_workflow")
+    @field_validator(*_MODEL_SETTINGS)
     @classmethod
     def _no_network_paths(cls, value: str) -> str:
         value = value.strip().strip('"').strip()  # Windows "Copy as path" adds quotes
@@ -134,6 +155,11 @@ class AppSettings(BaseModel):
     @classmethod
     def _default_sdxl_model(cls, value: str) -> str:
         return value or DEFAULT_SDXL_INPAINT_ID
+
+    @field_validator("qwen_model")
+    @classmethod
+    def _default_qwen_model(cls, value: str) -> str:
+        return value or DEFAULT_QWEN_EDIT_ID
 
     @field_validator("comfyui_url")
     @classmethod

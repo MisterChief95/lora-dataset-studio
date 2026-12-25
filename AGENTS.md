@@ -11,7 +11,7 @@ Local-first, **non-destructive** image pre-processing, relighting/chroma-keying,
 
 ## Core Design Principles
 
-1. **Source images are never modified.** Every edit, caption, inpaint result, background upload, thumbnail cache, project metadata, and export lives inside `output_dir` (default: `<workspace_dir>/output`).
+1. **Source images are never modified.** Every edit, caption, inpaint result, background upload, thumbnail cache, project metadata, and export lives inside `output_dir` (default: `<workspace_dir>/output`). One owner-approved exception: **generated new images** (Qwen edit, "Save as new image") are written to `<workspace_dir>/generated/` so they join the dataset, only as new files, never over an existing one.
 2. **Edit state lives in JSON (`output_dir/.studio_manifest.json`).** Pydantic model `ImageEditState` in `backend/image_ops.py` is the single source of truth; TypeScript mirror is `ImageEditState` in `frontend/src/types.ts`. Keep both in sync whenever adding/changing fields.
 3. **Deterministic image processing order:**
    1. Load oriented base image (source or `output_dir/<inpainted_file>`).
@@ -37,7 +37,7 @@ Local-first, **non-destructive** image pre-processing, relighting/chroma-keying,
 | `image_ops.py` | `CropBox`, `ChromaKeySettings`, `ColorAdjustments`, `ImageEditState`, `apply_visual_effects`, `apply_chroma_key`, `apply_color_adjustments`, `apply_orientation`, `apply_edits`, `render_thumbnail_bytes`, `export_image`, manifest load/save, solid-border detection. |
 | `settings_store.py` | Global `~/.lora-dataset-studio-settings.json` (`AppSettings`), `ProjectRecord`, `recent_projects`, banned tag filtering/normalization, `write_and_record_project`, `remove_recent_project(..., delete_files=False)`. |
 | `inpaint.py` | Mask decoding (post-orientation natural resolution), OpenCV Telea/NS, LaMa ONNX; SDXL requests go to `genedit.py`. |
-| `genedit.py` | Generative models (SDXL inpainting) through diffusers or ComfyUI (`gen_backend`). ComfyUI workflows are API-format JSON in `backend/workflows/` whose nodes are found by `_meta.title` (`LDS_*`); inputs go to ComfyUI's `temp` folder and results come from `PreviewImage`. |
+| `genedit.py` | Generative models (SDXL inpainting, Qwen-Image-2.1 editing) through diffusers or ComfyUI (`gen_backend`). ComfyUI workflows are API-format JSON in `backend/workflows/` whose nodes are found by `_meta.title` (`LDS_*`); inputs go to ComfyUI's `temp` folder and results come from `PreviewImage`. |
 | `captioner.py` | Booru taggers (PixAI v1.0/v0.9, WD14 v3 ONNX, JoyTag) and VLMs (Florence-2, JoyCaption Alpha 2, BLIP-2), caption merging. |
 | `upscaler.py` | Spandrel tiled GPU upscaler (`4x-UltraSharp`, `4x-NMKD-Siax`, `RealESRGAN x4plus`, custom `.pth`/`.safetensors`). |
 | `mcp_server.py` | MCP server for dataset inspection, captioning, transforms, masks, export and undo (in-process at `/mcp` and as a stdio bridge). Register tools with `tool(...)` so errors reach the client and unknown arguments are rejected. |
@@ -67,7 +67,7 @@ Created inside `output_dir` (never in the source directory root):
 - `project.loraproj.json` — Project metadata & persisted UI preferences
 - `.studio_manifest.json` — Map of `<rel_path> -> ImageEditState`
 - `.thumb_cache/` — Content-hashed JPEG thumbnails
-- `.inpaint_cache/` — Non-destructive inpainted PNGs
+- `.inpaint_cache/` — Non-destructive inpainted PNGs; `.pending/` holds the one unapplied edit preview
 - `.bg_cache/` — Uploaded reusable chroma-key replacement backgrounds
 - Exported images (`.png` / `.jpg` / `.webp`) + sidecar `.txt` captions mirroring source subfolders, under `export/`
 - `export_masks/` — Masks under the image's name, when the project's `export_mask_folder` is on. Clean-up code must accept both folders (`is_export_file`)
@@ -82,7 +82,7 @@ When removing a project with `delete_files=True`, only the app-specific entries 
 - **Native Dialogs:** `POST /api/dialog/pick-folder`, `POST /api/dialog/pick-file` (`tkinter.filedialog` via worker thread; required because browser pickers cannot expose absolute OS paths)
 - **Images & Backgrounds:** `GET /api/image/{name}?use_inpaint=true&apply_effects=true`, `GET /api/thumbnail/{name}`, `GET /api/backgrounds`, `POST /api/backgrounds/upload`, `GET /api/backgrounds/file/{rel}`, `DELETE /api/backgrounds/file/{rel}`
 - **Bulk & dataset:** `POST /api/captions/set`, `POST /api/images/exclude`, `GET /api/dataset/overview`, `POST /api/bulk/undo` (one level, `session.undo`; wrap new bulk writes in `_undoable`). Bulk endpoints resolve names with `_targets` (unknown names 404) and forbid unknown fields.
-- **State, Export & Inpaint:** `PUT /api/state/{name}`, `POST /api/export/{name}`, `POST /api/export-all`, `WS /api/ws/export-all`, `POST /api/inpaint/{name}`, `DELETE /api/inpaint/{name}`, `POST /api/transforms/bulk`
+- **State, Export & Inpaint:** `PUT /api/state/{name}`, `POST /api/export/{name}`, `POST /api/export-all`, `WS /api/ws/export-all`, `POST /api/inpaint/{name}`, `DELETE /api/inpaint/{name}`, `POST /api/edit/{name}` (multipart), `GET/DELETE /api/edit-candidate/{id}`, `POST /api/edit-candidate/{id}/apply`, `POST /api/transforms/bulk`
 - **Captioning & Tags:** `POST /api/caption/{name}`, `POST /api/caption-batch`, `WS /api/ws/caption-batch`, `PATCH /api/caption/{name}`, `POST /api/captions/find-replace`, `POST /api/captions/bulk-edit`, `POST /api/captions/merge-tags`, `GET /api/tags/summary`
 - **System / AI:** `GET /api/health`, `GET /api/settings`, `PUT /api/settings`, `POST /api/models/unload`, `/mcp` (Streamable HTTP MCP server)
 
