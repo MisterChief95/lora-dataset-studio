@@ -944,7 +944,7 @@ export default function App() {
   // Global keyboard shortcuts (arrows navigate images, or nudge BG when bg-adjust is active)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (view !== 'editor') return;
+      if (view !== 'editor' || editCandidate) return; // the preview dialog is modal
       const el = e.target as HTMLElement;
       // Only text entry swallows every shortcut; a slider keeps just its arrow keys
       if (isTextEntry(el)) return;
@@ -2504,6 +2504,16 @@ export default function App() {
             ←/→ Navigate · X Exclude · Del Delete · Ctrl+Z/Y Undo · 1–5 Tabs · Ctrl+Enter Save Caption
           </span>
         </footer>
+      )}
+
+      {editCandidate && (
+        <EditPreview
+          candidateId={editCandidate.candidate_id}
+          name={editCandidate.name}
+          busy={inpainting}
+          onDiscard={handleDiscardEdit}
+          onApply={handleApplyEdit}
+        />
       )}
     </div>
   );

@@ -337,7 +337,15 @@ class GenEditService:
 
         # Drop the unused reference and LoRA nodes: ComfyUI would reject their empty file names
         unused = {f"LDS_IMAGE_{i}" for i in range(len(images) + 1, MAX_REFERENCES + 2)}
-        bypass = {} if lora or custom else {k: n["inputs"]["model"] for k, n in workflow.items() if _title(n) == "LDS_LORA"}
+        # A custom workflow's own LoRA stays, unless its name is blank or the strength is 0
+        bypass = {
+            k: n["inputs"]["model"]
+            for k, n in workflow.items()
+            if not lora
+            and _title(n) == "LDS_LORA"
+            and "model" in n["inputs"]
+            and (not custom or not lora_strength or not n["inputs"].get("lora_name"))
+        }
         dropped = {k for k, n in workflow.items() if _title(n) in unused} | bypass.keys()
         workflow = {k: n for k, n in workflow.items() if k not in dropped}
         for node in workflow.values():

@@ -2131,8 +2131,8 @@ def run_edit(
 
 @app.get("/api/edit-candidate/{candidate_id}")
 def get_edit_candidate(candidate_id: str) -> FileResponse:
-    _candidate(candidate_id)
-    return FileResponse(_candidate_path(session.require()[1], candidate_id), media_type="image/png")
+    found = _candidate(candidate_id)
+    return FileResponse(_candidate_path(found.out_dir, candidate_id), media_type="image/png")
 
 
 @app.delete("/api/edit-candidate/{candidate_id}")
@@ -2172,7 +2172,11 @@ def apply_edit_candidate(candidate_id: str, req: ApplyEditRequest) -> dict[str, 
             response = {"name": found.name, "state": live.model_dump()}
     else:
         folder = (ws.root / "generated").resolve()
-        if not folder.is_relative_to(ws.root) or folder.is_relative_to(ws.out_dir.resolve()):
+        if (
+            not folder.is_relative_to(ws.root)
+            or folder.is_relative_to(ws.out_dir.resolve())
+            or (folder.exists() and not folder.is_dir())
+        ):
             raise HTTPException(status_code=409, detail="The 'generated' folder must be an ordinary folder in the dataset.")
         folder.mkdir(exist_ok=True)
         rel_folder = folder.relative_to(ws.root)
