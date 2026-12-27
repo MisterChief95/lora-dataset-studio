@@ -304,3 +304,25 @@ export const DEFAULT_EDIT_STATE: ImageEditState = {
   exported_mask_file: null,
   excluded: false,
 };
+
+export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+
+export interface Job {
+  id: string;
+  kind: string;
+  title: string;
+  status: JobStatus;
+  created_at: number;
+  started_at: number | null;
+  finished_at: number | null;
+  error: string | null;
+  progress: { step?: number; total?: number };
+  cancelling: boolean;
+}
+
+export interface JobLogLine {
+  seq: number;
+  text: string;
+  /** A progress bar update: the next line replaces it */
+  transient: boolean;
+}

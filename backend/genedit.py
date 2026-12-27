@@ -252,7 +252,7 @@ def comfy_image(url: str, outputs: dict[str, dict[str, Any]], title: str = "LDS_
         raise GenEditError(f"Could not fetch the result from ComfyUI: {exc}") from exc
 
 
-def _free_comfy_memory() -> None:
+def free_comfy_memory() -> None:
     """Ask ComfyUI to drop its models before we load one; best effort."""
     global _comfy_used
     if _comfy_used:
@@ -304,7 +304,7 @@ class GenEditService:
 
             self.unload()
             matting_service.unload()
-            _free_comfy_memory()
+            free_comfy_memory()
             try:
                 self._pipe, self._model_id = factory(model_id), model_id
             except (OSError, ValueError) as exc:

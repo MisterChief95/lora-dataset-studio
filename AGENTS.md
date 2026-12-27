@@ -25,6 +25,7 @@ Local-first, **non-destructive** image pre-processing, relighting/chroma-keying,
 7. **Never lose the user's work.** Write through `atomic_path`; updates are partial (`PUT /api/state` and `/api/settings` change only the fields sent); the UI sends `X-Project-Id` and gets 409 after a project switch; recycle masks and inpaints instead of unlinking.
 8. **Never hold or write back stale state.** Slow work (captioning, inpainting, export) takes `ws = session.current()`, reads from `ws.snapshot(name)`, and commits only its own fields inside `with ws.edit(name) as live:`. Quick read-modify-write handlers use `@_locked`. This keeps concurrent edits and project switches from losing data.
 9. **Lazy model loading + explicit VRAM unload:** all model work runs under `gpu.model_lock`; AI models (captioners, LaMa, SDXL, Spandrel) load lazily on first use and unload via `POST /api/models/unload`.
+10. **Long GPU work is a background job:** submit it to `job_manager` (`backend/jobs.py`) instead of running it in a request. A job holds `gpu.model_lock` for its whole run, and other model work gets `GpuBusyError` (409) instead of waiting.
 
 ---
 
@@ -34,6 +35,8 @@ Local-first, **non-destructive** image pre-processing, relighting/chroma-keying,
 | File | Responsibility |
 | :--- | :--- |
 | `main.py` | FastAPI app, `WorkspaceSession`, REST & WebSocket endpoints, MCP Streamable HTTP mount (`/mcp`), native `tkinter` folder/file dialogs, thumbnail caching (`.thumb_cache/`), background upload/serve/delete (`.bg_cache/`). |
+| `jobs.py` | `JobManager`: one GPU job at a time, queued, cancellable (kills the process tree), with a bounded log in memory. `JobContext.run_process` runs a program without a shell and streams its output; a line ended by `\r` (progress bar) is replaced by the next one. |
+| `jobs_api.py` | Jobs router: `GET /api/jobs`, `GET/DELETE /api/jobs/{id}`, `POST /api/jobs/{id}/cancel`, `WS /api/ws/jobs/{id}?since=<seq>`. |
 | `image_ops.py` | `CropBox`, `ChromaKeySettings`, `ColorAdjustments`, `ImageEditState`, `apply_visual_effects`, `apply_chroma_key`, `apply_color_adjustments`, `apply_orientation`, `apply_edits`, `render_thumbnail_bytes`, `export_image`, manifest load/save, solid-border detection. |
 | `settings_store.py` | Global `~/.lora-dataset-studio-settings.json` (`AppSettings`), `ProjectRecord`, `recent_projects`, banned tag filtering/normalization, `write_and_record_project`, `remove_recent_project(..., delete_files=False)`. |
 | `inpaint.py` | Mask decoding (post-orientation natural resolution), OpenCV Telea/NS, LaMa ONNX; SDXL requests go to `genedit.py`. |
@@ -50,6 +53,7 @@ Local-first, **non-destructive** image pre-processing, relighting/chroma-keying,
 | `types.ts` | TS interfaces & defaults (`DEFAULT_EDIT_STATE`, `DEFAULT_CHROMA_KEY`, `DEFAULT_COLOR_ADJUST`, `EditorTool`, `RightTab`, etc.). |
 | `api.ts` | Fetch wrapper for all REST endpoints (`imageUrl`, `thumbnailUrl`, `listBackgrounds`, `uploadBackground`, `pickFolder`, `pickProjectFile`, `removeRecentProject`, etc.). |
 | `App.tsx` | Top-level workspace state, debounced state/preferences persistence, WebSocket batch progress + cancel, view routing (`gallery`, `editor`, `bulk-transform`, `bulk-tags`, `settings`), editor toolbar (`Crop`, `Pan`, `Mask Brush`) and right inspector tabs (`Transform`, `Color`, `Inpaint`, `Caption`). |
+| `components/Jobs.tsx` | Header button and dialog for background jobs: status, progress, live log, cancel. Hidden until there is a job. |
 | `components/EditorCanvas.tsx` | Konva canvas with zoom-to-cursor (scroll wheel), pan (`Pan` tool, `Space+Drag`, middle-click drag), bottom HUD (`-`/`%`/`+`, `Fit`, `50%`, `100%`, `200%`), rule-of-thirds crop transformer, eyedropper color sampling against raw image, mask brush with `Ctrl+Scroll` resize and live zoom-scaled radius circle cursor. |
 | `components/ColorPanel.tsx` | Relighting & color sliders (`Exposure`, `Contrast`, `Gamma`, `Highlights`, `Shadows`, `Saturation`, `Temperature`, `Tint`), `Foreground Only` vs `Whole Image` scope, **Show Original** toggle, and chroma-key controls (`key_color`, presets, eyedropper, `similarity`, `smoothness`, `despill`, `bg_mode` = `color` \| `image` \| `transparent`, BG upload gallery, `bg_fit`, `bg_blur`). |
 | `components/TransformPanel.tsx` | Rotate/flip/straighten, aspect-locked crop presets + custom `W:H`, megapixel target + snap multiple, upscaler options, export stem, undo/reset/exclude/export actions. |
@@ -94,7 +98,7 @@ When removing a project with `delete_files=True`, only the app-specific entries 
 
 ```powershell
 # Backend tests (use venv directly or uv)
-backend\.venv\Scripts\pytest.exe backend\test_backend.py -q
+backend\.venv\Scripts\pytest.exe backend -q
 # or: uv run --project backend pytest backend/test_backend.py -v
 
 # Frontend type-check + production build
