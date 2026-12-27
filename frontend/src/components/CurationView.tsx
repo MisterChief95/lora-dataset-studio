@@ -2,6 +2,7 @@ import { RefreshCw } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api';
 import type { CurationImage, CurationReport, WorkspaceImage } from '../types';
+import { ConsistencySection } from './ConsistencySection';
 
 interface Props {
   cacheKeys: Record<string, number>;
@@ -190,6 +191,12 @@ export function CurationView({ cacheKeys, images, onScan, onSetExcluded, onOpenI
       {report && report.unreadable.length > 0 && (
         <p className="text-amber-400">Could not read: {report.unreadable.join(', ')}</p>
       )}
+      <ConsistencySection
+        cacheKeys={cacheKeys}
+        images={images}
+        onSetExcluded={onSetExcluded}
+        onOpenImage={onOpenImage}
+      />
       {report && (
         <>
           <section className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/60 p-4">

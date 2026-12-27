@@ -53,7 +53,7 @@ Paint masks directly on the canvas (brush, eraser, adjustable size) to remove wa
 - **VRAM Control:** Live GPU memory indicator and one-click **Unload VRAM** button.
 
 ### Dataset Review
-The **Review** tab flags near-duplicate, blurry and small images, measured on the cropped region. It only suggests: you exclude one image, a whole list, or everything but the best of a duplicate group, and can undo it. It runs on the CPU and needs no model.
+The **Review** tab flags near-duplicate, blurry and small images, measured on the cropped region. It only suggests: you exclude one image, a whole list, or everything but the best of a duplicate group, and can undo it. These checks run on the CPU. **Compare images** also ranks them by how unlike the rest of the set (or your chosen reference images) they look, using DINOv2 as a background job.
 
 ### LoRA Training (Fizgig)
 Train from the **Training** tab with your own [Fizgig](https://github.com/shootthesound/Fizgig) install, for SDXL, Anima, Z-Image (Turbo and Base), Qwen-Image 2.1 and FLUX.2 Klein 9B.
