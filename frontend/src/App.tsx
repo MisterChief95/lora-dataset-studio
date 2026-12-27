@@ -35,6 +35,7 @@ import { GallerySidebar } from './components/GallerySidebar';
 import { DEFAULT_IMAGE_FILTER, filterImages } from './imageFilter';
 import { InlineExportName } from './components/InlineExportName';
 import { InpaintPanel } from './components/InpaintPanel';
+import { Jobs } from './components/Jobs';
 import { EditPreview, toReference, type EditReference } from './components/QwenEdit';
 import { MaskPanel } from './components/MaskPanel';
 import { SettingsView } from './components/SettingsView';
@@ -2051,6 +2052,7 @@ export default function App() {
 
         {/* GPU / VRAM */}
         <div className="ml-auto flex items-center gap-2 shrink-0">
+          <Jobs />
           {health && (
             <div className="hidden md:flex items-center gap-1.5 px-2 py-1 rounded bg-zinc-950 border border-zinc-800 text-[11px] text-zinc-400">
               <Cpu className={`w-3.5 h-3.5 ${health.cuda_available ? 'text-emerald-400' : 'text-amber-400'}`} />

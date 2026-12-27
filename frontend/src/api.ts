@@ -8,6 +8,7 @@ import type {
   HealthInfo,
   ImageEditState,
   InpaintMethod,
+  Job,
   MaskStats,
   ProjectRecord,
   WorkspaceInfo,
@@ -48,6 +49,12 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  listJobs: () => request<{ jobs: Job[] }>('/api/jobs'),
+
+  cancelJob: (id: string) => request<{ job: Job }>(`/api/jobs/${id}/cancel`, { method: 'POST' }),
+
+  removeJob: (id: string) => request<{ removed: string }>(`/api/jobs/${id}`, { method: 'DELETE' }),
+
   undoBulkEdit: () =>
     request<{
       label: string;
