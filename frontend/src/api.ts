@@ -1,4 +1,5 @@
 import type {
+  ConsistencyReport,
   CurationReport,
   AppSettings,
   BackgroundItem,
@@ -62,6 +63,16 @@ const json = (method: string, body: unknown): RequestInit => ({
 });
 
 export const curationApi = {
+  consistency: (references: string[]) => {
+    const query = references.map((n) => `reference=${encodeURIComponent(n)}`).join('&');
+    return request<ConsistencyReport>(`/api/curation/consistency?${query}`);
+  },
+
+  startConsistency: () =>
+    request<{ job_id: string }>('/api/curation/consistency', { method: 'POST' }),
+
+  job: (id: string) => request<{ job: Job }>(`/api/jobs/${id}`),
+
   scan: (distance: number) => request<CurationReport>(`/api/curation/scan?distance=${distance}`),
 };
 

@@ -223,6 +223,12 @@ export interface CurationReport {
   unreadable: string[];
 }
 
+export interface ConsistencyReport {
+  /** Cosine similarity per compared image; excluded images are left out. */
+  scores: Record<string, number>;
+  missing: number;
+}
+
 export type ThumbnailFit = 'cover' | 'contain';
 
 export type GenBackend = 'diffusers' | 'comfyui';

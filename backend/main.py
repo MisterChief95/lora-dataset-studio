@@ -36,6 +36,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from starlette.routing import Route
 
 from captioner import CaptionConfig, caption_service, merge_caption
+from consistency import build_consistency_router
 from curation import build_curation_router
 from genedit import MAX_REFERENCES, GenEditError, free_comfy_memory, genedit_service
 from gpu import GpuBusyError
@@ -3010,6 +3011,7 @@ def _curation_images() -> list[tuple[str, Path, ImageEditState]]:
 
 
 app.include_router(build_curation_router(_curation_images))
+app.include_router(build_consistency_router(job_manager, _curation_images))
 app.include_router(
     build_training_router(job_manager, _training_source, lambda: session.current().out_dir, _require_local)
 )

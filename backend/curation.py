@@ -60,19 +60,31 @@ def _perceptual_hash(gray: np.ndarray) -> np.ndarray:
     return low > np.median(low[1:])
 
 
+def cropped_region(image: Image.Image, state: ImageEditState) -> Image.Image:
+    """The part of an upright source image that its crop keeps."""
+    if state.crop is None:
+        return image
+    turned = apply_orientation(image, state)
+    width, height = turned.size
+    box = state.crop
+    return turned.crop((
+        round(box.x * width),
+        round(box.y * height),
+        max(round(box.x * width) + 1, round((box.x + box.width) * width)),
+        max(round(box.y * height) + 1, round((box.y + box.height) * height)),
+    ))
+
+
+def file_key(path: Path, state: ImageEditState) -> tuple[Any, ...]:
+    """Changes when the file, or what is kept of it, changes."""
+    stat = path.stat()
+    return (stat.st_mtime_ns, stat.st_size, state.rotate90, state.flip_h, state.flip_v,
+            state.straighten, state.crop.model_dump_json() if state.crop else None)
+
+
 def analyze(path: Path, state: ImageEditState) -> Features:
     image = load_oriented_image(path).convert("RGB")
-    cropped = image
-    if state.crop is not None:
-        turned = apply_orientation(image, state)
-        width, height = turned.size
-        box = state.crop
-        cropped = turned.crop((
-            round(box.x * width),
-            round(box.y * height),
-            max(round(box.x * width) + 1, round((box.x + box.width) * width)),
-            max(round(box.y * height) + 1, round((box.y + box.height) * height)),
-        ))
+    cropped = cropped_region(image, state)
     width, height, _ = output_size(*image.size, state.model_copy(update={"target_mp": None}))
 
     measured = cropped.convert("L")
@@ -135,9 +147,7 @@ class Scanner:
     def _one(self, item: tuple[str, Path, ImageEditState]) -> tuple[str, Features | None]:
         name, path, state = item
         try:
-            stat = path.stat()
-            key = (stat.st_mtime_ns, stat.st_size, state.rotate90, state.flip_h, state.flip_v,
-                   state.straighten, state.crop.model_dump_json() if state.crop else None)
+            key = file_key(path, state)
             with self._lock:
                 cached = self._cache.get(path)
             if cached is not None and cached[0] == key:

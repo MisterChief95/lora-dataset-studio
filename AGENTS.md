@@ -40,6 +40,7 @@ run.bat
 - `jobs_api.py` — Jobs router: `GET /api/jobs`, `GET/DELETE /api/jobs/{id}`, `POST /api/jobs/{id}/cancel`, `WS /api/ws/jobs/{id}?since=<seq>`.
 - `training.py` — Fizgig runner & `/api/training/*` router: presets, checks, dataset snapshot in `output/training/<run>/`, cache/train jobs, pause/resume. Paths live in a local-only settings file; never execute anything from a project folder.
 - `curation.py` — Review scan & `GET /api/curation/scan?distance=`: duplicate groups, tiled Laplacian sharpness, size after crop. Read-only, CPU only.
+- `consistency.py` — DINOv2 similarity (`/api/curation/consistency`): background job fills an in-memory embedding cache; scores are computed on request.
 - `image_ops.py` — `ImageEditState` models, effects/chroma-key/orientation/edit/export pipeline, manifest I/O.
 - `settings_store.py` — Global `AppSettings`, recent projects, banned tag filtering, project cleanup.
 - `inpaint.py` — Mask decoding, OpenCV/LaMa inpainting (SDXL delegates to `genedit.py`).
@@ -54,7 +55,7 @@ run.bat
 - `types.ts` — TS types & defaults mirroring backend state.
 - `api.ts` — Fetch wrapper for backend REST endpoints.
 - `App.tsx` — Workspace state, persistence, WS progress, view routing.
-- `components/` — `EditorCanvas.tsx` (Konva crop/pan/eyedropper/mask brush), `ColorPanel.tsx`, `TransformPanel.tsx`, `InpaintPanel.tsx`, `CaptionPanel.tsx`, `GalleryLanding.tsx`, `BulkTransformView.tsx`, `BulkTagsView.tsx`, `SettingsView.tsx`, `Jobs.tsx` (header button & live log/cancel dialog), `TrainingView.tsx` (preset form, Fizgig paths, runs & previews), `CurationView.tsx` (Review tab).
+- `components/` — `EditorCanvas.tsx` (Konva crop/pan/eyedropper/mask brush), `ColorPanel.tsx`, `TransformPanel.tsx`, `InpaintPanel.tsx`, `CaptionPanel.tsx`, `GalleryLanding.tsx`, `BulkTransformView.tsx`, `BulkTagsView.tsx`, `SettingsView.tsx`, `Jobs.tsx` (header button & live log/cancel dialog), `TrainingView.tsx` (preset form, Fizgig paths, runs & previews), `CurationView.tsx` (Review tab), `ConsistencySection.tsx` (similarity ranking).
 
 ## Output Layout (`output_dir/`)
 
