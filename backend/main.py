@@ -105,6 +105,7 @@ from settings_store import (
     save_settings,
     write_and_record_project,
 )
+from training import TrainingSource, build_training_router
 from upscaler import upscale_service
 
 _active_mcp_app: Any = None
@@ -2985,6 +2986,26 @@ def _free_gpu_for_job() -> None:
 
 job_manager = JobManager(on_start=_free_gpu_for_job)
 app.include_router(build_jobs_router(job_manager))
+
+
+def _training_source() -> TrainingSource:
+    ws = session.current()
+    images = [(rel, path, ws.snapshot(rel)) for rel, path in _workspace_images().items()]
+
+    def prepare(rel: str, path: Path, state: ImageEditState) -> ImageEditState:
+        if needs_matte(state.chroma_key):
+            _ensure_matte(ws, rel, path)
+            state.matte_file = ws.snapshot(rel).matte_file
+        return state
+
+    return TrainingSource(
+        ws.out_dir, [item for item in images if not item[2].excluded], prepare, _free_gpu_for_job
+    )
+
+
+app.include_router(
+    build_training_router(job_manager, _training_source, lambda: session.current().out_dir, _require_local)
+)
 
 
 @app.post("/api/models/unload")

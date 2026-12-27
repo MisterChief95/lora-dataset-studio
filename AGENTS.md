@@ -37,6 +37,7 @@ Local-first, **non-destructive** image pre-processing, relighting/chroma-keying,
 | `main.py` | FastAPI app, `WorkspaceSession`, REST & WebSocket endpoints, MCP Streamable HTTP mount (`/mcp`), native `tkinter` folder/file dialogs, thumbnail caching (`.thumb_cache/`), background upload/serve/delete (`.bg_cache/`). |
 | `jobs.py` | `JobManager`: one GPU job at a time, queued, cancellable (kills the process tree), with a bounded log in memory. `JobContext.run_process` runs a program without a shell and streams its output; a line ended by `\r` (progress bar) is replaced by the next one. |
 | `jobs_api.py` | Jobs router: `GET /api/jobs`, `GET/DELETE /api/jobs/{id}`, `POST /api/jobs/{id}/cancel`, `WS /api/ws/jobs/{id}?since=<seq>`. |
+| `training.py` | Fizgig runner and its router (`/api/training/*`): presets, checks, dataset snapshot in `output/training/<run>/`, cache and train commands run as a job, pause and resume. Fizgig and model paths live in their own local-only settings file; never take anything to execute from a project folder. |
 | `image_ops.py` | `CropBox`, `ChromaKeySettings`, `ColorAdjustments`, `ImageEditState`, `apply_visual_effects`, `apply_chroma_key`, `apply_color_adjustments`, `apply_orientation`, `apply_edits`, `render_thumbnail_bytes`, `export_image`, manifest load/save, solid-border detection. |
 | `settings_store.py` | Global `~/.lora-dataset-studio-settings.json` (`AppSettings`), `ProjectRecord`, `recent_projects`, banned tag filtering/normalization, `write_and_record_project`, `remove_recent_project(..., delete_files=False)`. |
 | `inpaint.py` | Mask decoding (post-orientation natural resolution), OpenCV Telea/NS, LaMa ONNX; SDXL requests go to `genedit.py`. |
@@ -54,6 +55,7 @@ Local-first, **non-destructive** image pre-processing, relighting/chroma-keying,
 | `api.ts` | Fetch wrapper for all REST endpoints (`imageUrl`, `thumbnailUrl`, `listBackgrounds`, `uploadBackground`, `pickFolder`, `pickProjectFile`, `removeRecentProject`, etc.). |
 | `App.tsx` | Top-level workspace state, debounced state/preferences persistence, WebSocket batch progress + cancel, view routing (`gallery`, `editor`, `bulk-transform`, `bulk-tags`, `settings`), editor toolbar (`Crop`, `Pan`, `Mask Brush`) and right inspector tabs (`Transform`, `Color`, `Inpaint`, `Caption`). |
 | `components/Jobs.tsx` | Header button and dialog for background jobs: status, progress, live log, cancel. Hidden until there is a job. |
+| `components/TrainingView.tsx` | Training tab: preset form, Fizgig paths, start, and the project's runs with progress and previews. |
 | `components/EditorCanvas.tsx` | Konva canvas with zoom-to-cursor (scroll wheel), pan (`Pan` tool, `Space+Drag`, middle-click drag), bottom HUD (`-`/`%`/`+`, `Fit`, `50%`, `100%`, `200%`), rule-of-thirds crop transformer, eyedropper color sampling against raw image, mask brush with `Ctrl+Scroll` resize and live zoom-scaled radius circle cursor. |
 | `components/ColorPanel.tsx` | Relighting & color sliders (`Exposure`, `Contrast`, `Gamma`, `Highlights`, `Shadows`, `Saturation`, `Temperature`, `Tint`), `Foreground Only` vs `Whole Image` scope, **Show Original** toggle, and chroma-key controls (`key_color`, presets, eyedropper, `similarity`, `smoothness`, `despill`, `bg_mode` = `color` \| `image` \| `transparent`, BG upload gallery, `bg_fit`, `bg_blur`). |
 | `components/TransformPanel.tsx` | Rotate/flip/straighten, aspect-locked crop presets + custom `W:H`, megapixel target + snap multiple, upscaler options, export stem, undo/reset/exclude/export actions. |
@@ -76,6 +78,7 @@ Created inside `output_dir` (never in the source directory root):
 - `.bg_cache/` — Uploaded reusable replacement backgrounds
 - `.matte_cache/` — Model background-removal mattes, per image, model and base image (`matte_file` in the manifest is server-managed)
 - Exported images (`.png` / `.jpg` / `.webp`) + sidecar `.txt` captions mirroring source subfolders, under `export/`
+- `training/<run>/` — Training runs: dataset copy, caches, `run.json`, and `output/` with the LoRAs and previews. Never deleted by project cleanup
 - `export_masks/` — Masks under the image's name, when the project's `export_mask_folder` is on. Clean-up code must accept both folders (`is_export_file`)
 
 When removing a project with `delete_files=True`, only the app-specific entries above plus `.mask_cache/`, `.matte_cache/` and damaged-manifest backups (`.studio_manifest.json.*.bak`) are deleted. Source images and exported images/captions are never deleted.

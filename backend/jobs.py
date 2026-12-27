@@ -178,8 +178,10 @@ class JobManager:
         self._queue: deque[Job] = deque()
         self._worker: threading.Thread | None = None
 
-    def submit(self, kind: str, title: str, run: Callable[[JobContext], None]) -> Job:
-        job = Job(id=uuid.uuid4().hex, kind=kind, title=title, run=run)
+    def submit(
+        self, kind: str, title: str, run: Callable[[JobContext], None], progress: dict[str, Any] | None = None
+    ) -> Job:
+        job = Job(id=uuid.uuid4().hex, kind=kind, title=title, run=run, progress=dict(progress or {}))
         with self._lock:
             self._jobs[job.id] = job
             self._queue.append(job)

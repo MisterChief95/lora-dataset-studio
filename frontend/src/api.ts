@@ -9,8 +9,14 @@ import type {
   ImageEditState,
   InpaintMethod,
   Job,
+  NamedPreset,
   MaskStats,
   ProjectRecord,
+  TrainingConfig,
+  TrainingPreset,
+  TrainingRequest,
+  TrainingRun,
+  TrainingSetup,
   WorkspaceInfo,
 } from './types';
 
@@ -47,6 +53,49 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   }
   return res.json() as Promise<T>;
 }
+
+const json = (method: string, body: unknown): RequestInit => ({
+  method,
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+});
+
+export const trainingApi = {
+  setup: () => request<TrainingSetup>('/api/training/config'),
+
+  saveSetup: (config: TrainingConfig) =>
+    request<TrainingSetup>('/api/training/config', json('PUT', config)),
+
+  presets: () => request<{ presets: NamedPreset[] }>('/api/training/presets'),
+
+  savePreset: (name: string, preset: TrainingPreset) =>
+    request<{ presets: NamedPreset[] }>('/api/training/presets', json('PUT', { name, preset })),
+
+  deletePreset: (name: string) =>
+    request<{ presets: NamedPreset[] }>(`/api/training/presets/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
+    }),
+
+  check: (body: TrainingRequest) =>
+    request<{ errors: string[]; warnings: string[]; images: number }>(
+      '/api/training/check',
+      json('POST', body),
+    ),
+
+  start: (body: TrainingRequest) =>
+    request<{ run: string }>('/api/training/start', json('POST', body)),
+
+  runs: () => request<{ runs: TrainingRun[] }>('/api/training/runs'),
+
+  pause: (run: string) =>
+    request<unknown>(`/api/training/runs/${encodeURIComponent(run)}/pause`, { method: 'POST' }),
+
+  resume: (run: string) =>
+    request<unknown>(`/api/training/runs/${encodeURIComponent(run)}/resume`, { method: 'POST' }),
+
+  sampleUrl: (run: string, file: string) =>
+    `/api/training/runs/${encodeURIComponent(run)}/samples/${encodeURIComponent(file)}`,
+};
 
 export const api = {
   listJobs: () => request<{ jobs: Job[] }>('/api/jobs'),
