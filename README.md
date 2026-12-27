@@ -1,4 +1,4 @@
-# LoRA Dataset Studio
+# LoRA Foundry
 
 A local-first, **non-destructive** image pre-processing, inpainting, upscaling, and auto-captioning studio for LoRA training datasets — built with **FastAPI + PyTorch (CUDA)** on the backend and **React + TypeScript + Vite + Konva** on the frontend.
 
