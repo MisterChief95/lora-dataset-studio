@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api';
 import type { CurationImage, CurationReport, WorkspaceImage } from '../types';
 import { ConsistencySection } from './ConsistencySection';
+import { ShotSection } from './ShotSection';
 
 interface Props {
   cacheKeys: Record<string, number>;
@@ -191,6 +192,7 @@ export function CurationView({ cacheKeys, images, onScan, onSetExcluded, onOpenI
       {report && report.unreadable.length > 0 && (
         <p className="text-amber-400">Could not read: {report.unreadable.join(', ')}</p>
       )}
+      <ShotSection cacheKeys={cacheKeys} images={images} onOpenImage={onOpenImage} />
       <ConsistencySection
         cacheKeys={cacheKeys}
         images={images}

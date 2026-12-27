@@ -55,7 +55,7 @@ run.bat
 - `types.ts` — TS types & defaults mirroring backend state.
 - `api.ts` — Fetch wrapper for backend REST endpoints.
 - `App.tsx` — Workspace state, persistence, WS progress, view routing.
-- `components/` — `EditorCanvas.tsx` (Konva crop/pan/eyedropper/mask brush), `ColorPanel.tsx`, `TransformPanel.tsx`, `InpaintPanel.tsx`, `CaptionPanel.tsx`, `GalleryLanding.tsx`, `BulkTransformView.tsx`, `BulkTagsView.tsx`, `SettingsView.tsx`, `Jobs.tsx` (header button & live log/cancel dialog), `TrainingView.tsx` (preset form, Fizgig paths, runs & previews), `CurationView.tsx` (Review tab), `ConsistencySection.tsx` (similarity ranking).
+- `components/` — `EditorCanvas.tsx` (Konva crop/pan/eyedropper/mask brush), `ColorPanel.tsx`, `TransformPanel.tsx`, `InpaintPanel.tsx`, `CaptionPanel.tsx`, `GalleryLanding.tsx`, `BulkTransformView.tsx`, `BulkTagsView.tsx`, `SettingsView.tsx`, `Jobs.tsx` (header button & live log/cancel dialog), `TrainingView.tsx` (preset form, Fizgig paths, runs & previews), `CurationView.tsx` (Review tab), `ConsistencySection.tsx` (similarity ranking), `ShotSection.tsx` (shot type/angle counts from booru tags).
 
 ## Output Layout (`output_dir/`)
 
