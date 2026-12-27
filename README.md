@@ -1,4 +1,4 @@
-# LoRA Dataset Studio
+# LoRA Foundry
 
 A local-first, **non-destructive** image pre-processing, inpainting, upscaling, and auto-captioning studio for LoRA training datasets — built with **FastAPI + PyTorch (CUDA)** on the backend and **React + TypeScript + Vite + Konva** on the frontend.
 
@@ -51,6 +51,13 @@ Paint masks directly on the canvas (brush, eraser, adjustable size) to remove wa
 - **Bulk Tags Tab:** Tag frequency table with click-to-filter and whole-tag rename/remove, add prefix/suffix tags, remove tags, find & replace, and strip banned tags.
 - **Global Settings:** Import/export `.txt` banned/deprecated tag lists (automatically filtered during captioning), set new-image defaults, switch thumbnail fit (`cover` / `contain`), purge thumbnail cache, and scale UI font size (`80%–150%`).
 - **VRAM Control:** Live GPU memory indicator and one-click **Unload VRAM** button.
+
+### LoRA Training (Fizgig)
+Train from the **Training** tab with your own [Fizgig](https://github.com/shootthesound/Fizgig) install, for SDXL, Anima, Z-Image (Turbo and Base), Qwen-Image 2.1 and FLUX.2 Klein 9B.
+- Install Fizgig with its own installer and download the model files it needs. Set its folder and the file paths on the Training tab (only from the computer running the app).
+- Each run trains on a copy of the edited images, captions and masks in `output/training/<run>/`, leaving your exports alone. LoRAs and previews are written to that run's `output/` folder.
+- Built-in presets per model family, plus your own. **Check** reports missing files and incompatible settings before anything starts.
+- Live log, loss and previews, with cancel, pause at the end of an epoch, and resume. Other GPU features wait until the run ends.
 
 ### AI-Addressable REST API & MCP Server
 Connect an AI assistant (Antigravity, Claude Code, Claude Desktop, Cursor, VS Code) to visually inspect edited images alongside their tags, audit tag consistency, and clean up or merge tags safely.
@@ -215,7 +222,7 @@ In addition to the UI endpoints (documented interactively at `http://127.0.0.1:8
 ## Running Tests
 
 ```bash
-uv run --project backend pytest backend/test_backend.py -v
+uv run --project backend pytest backend -v
 ```
 
 ---

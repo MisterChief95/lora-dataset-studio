@@ -175,7 +175,7 @@ export interface HealthInfo {
 
 export type EditorTool = 'crop' | 'mask' | 'train-mask' | 'pan' | 'eyedropper' | 'bg-adjust';
 export type RightTab = 'transform' | 'color' | 'inpaint' | 'mask' | 'caption';
-export type AppView = 'gallery' | 'editor' | 'bulk-transform' | 'bulk-tags' | 'settings';
+export type AppView = 'gallery' | 'editor' | 'bulk-transform' | 'bulk-tags' | 'training' | 'settings';
 
 export type BulkTagAction = 'add_prefix' | 'add_suffix' | 'remove_tags' | 'strip_banned';
 
@@ -304,3 +304,109 @@ export const DEFAULT_EDIT_STATE: ImageEditState = {
   exported_mask_file: null,
   excluded: false,
 };
+
+export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled';
+
+export interface Job {
+  id: string;
+  kind: string;
+  title: string;
+  status: JobStatus;
+  created_at: number;
+  started_at: number | null;
+  finished_at: number | null;
+  error: string | null;
+  progress: {
+    step?: number;
+    total?: number;
+    stage?: string;
+    epoch?: number;
+    epochs?: number;
+    loss?: number;
+    paused?: boolean;
+  };
+  cancelling: boolean;
+}
+
+export interface JobLogLine {
+  seq: number;
+  text: string;
+  /** A progress bar update: the next line replaces it */
+  transient: boolean;
+}
+
+export type ModelField =
+  | 'dit'
+  | 'vae'
+  | 'text_encoder'
+  | 'training_adapter'
+  | 'speed_lora'
+  | 'preview_checkpoint';
+
+export type Optimizer =
+  | 'adamw8bit'
+  | 'adamw'
+  | 'automagic3'
+  | 'automagic4'
+  | 'prodigy'
+  | 'prodigyplus'
+  | 'muon';
+
+export interface TrainingPreset {
+  family: string;
+  rank: number;
+  alpha: number;
+  learning_rate: number;
+  optimizer: Optimizer;
+  adaptive_lr_min: number | null;
+  adaptive_lr_max: number | null;
+  epochs: number;
+  save_every: number;
+  resolution: number;
+  batch_size: number;
+  num_repeats: number;
+  enable_bucket: boolean;
+  bucket_no_upscale: boolean;
+  ema_decay: number;
+  masked_training: boolean;
+  mask_floor: number;
+  seed: number;
+}
+
+export interface NamedPreset {
+  name: string;
+  preset: TrainingPreset;
+  builtin: boolean;
+}
+
+export interface TrainingConfig {
+  fizgig_dir: string;
+  fizgig_python: string;
+  models: Record<string, Partial<Record<ModelField, string>>>;
+}
+
+export interface TrainingSetup {
+  config: TrainingConfig;
+  /** The Python that will run Fizgig; empty if none was found */
+  python: string;
+  families: Record<string, { label: string; required: ModelField[]; optional: ModelField[] }>;
+}
+
+export interface TrainingRequest {
+  name: string;
+  preset: TrainingPreset;
+  sample_prompts: string[];
+  sample_every: number;
+}
+
+export interface TrainingRun {
+  run: string;
+  name: string;
+  family: string;
+  created: number;
+  folder: string;
+  loras: string[];
+  samples: string[];
+  resumable: boolean;
+  job: Job | null;
+}

@@ -9,7 +9,7 @@ Local-first, **non-destructive** image prep, background removal/relighting, inpa
 
 ```powershell
 # Backend tests (use venv or uv)
-backend\.venv\Scripts\pytest.exe backend\test_backend.py -q
+backend\.venv\Scripts\pytest.exe backend -q
 
 # Frontend type-check + build
 pnpm --dir frontend run build
@@ -28,7 +28,7 @@ run.bat
 5. **Path & host safety:** Verify `.is_relative_to(...)` before reading/serving/deleting. Reject `is_anchored` paths *before* any filesystem call (avoids UNC probes). Requests must use `127.0.0.1`/`localhost` (or private IPs/hostname with `--accept-lan` / `LORA_STUDIO_ACCEPT_LAN`); writes/WebSockets require same origin (keep Vite proxy `changeOrigin: false`). `LOCAL_ONLY_SETTINGS`, dialogs, `/mcp`, mask `file_path`, and `upscale_model_path` are loopback-only.
 6. **Never lose user work:** Write via `atomic_path`; `PUT /api/state` and `/api/settings` are partial updates; UI sends `X-Project-Id` (409 after project switch; omitting it bumps `revision` so the UI reloads); recycle masks/inpaints instead of unlinking.
 7. **Concurrency & bulk ops:** Slow work takes `ws = session.current()`, reads `ws.snapshot(name)`, and commits only its own fields inside `with ws.edit(name) as live:`. Quick read-modify-write handlers use `@_locked`. Wrap new bulk writes in `_undoable`; resolve names with `_targets` (unknown → 404).
-8. **GPU & AI models:** Run model work under `gpu.model_lock`. Lazy-load on first use; unload via `POST /api/models/unload`. For `rembg`, always pass an explicit session (its default is non-commercial `bria-rmbg`).
+8. **GPU & AI models:** Run model work under `gpu.model_lock`. Lazy-load on first use; unload via `POST /api/models/unload`. For `rembg`, always pass an explicit session (its default is non-commercial `bria-rmbg`). Long GPU work runs as a background job via `job_manager` (`backend/jobs.py`), holding `gpu.model_lock` for its whole run; other model work gets `GpuBusyError` (409) instead of waiting.
 9. **Never touch the real user profile:** Tests/scripts must not read or write `~/.lora-dataset-studio-settings.json` or real datasets. Redirect `settings_store.SETTINGS_PATH` (or `HOME`/`USERPROFILE`) and use a temp workspace.
 10. **Verification:** Run `pytest` and `pnpm --dir frontend run build` after changes. Keep verification cheap (diff review + tests + build); skip headless browsers/screenshots unless asked.
 
@@ -36,6 +36,9 @@ run.bat
 
 **Backend (`backend/`):**
 - `main.py` — FastAPI app, `WorkspaceSession`, REST/WS routes, `/mcp` mount, `tkinter` dialogs, caches.
+- `jobs.py` — `JobManager`: one queued/cancellable GPU job at a time (kills process tree, bounded log); `JobContext.run_process` streams output without a shell (`\r` replaces progress lines).
+- `jobs_api.py` — Jobs router: `GET /api/jobs`, `GET/DELETE /api/jobs/{id}`, `POST /api/jobs/{id}/cancel`, `WS /api/ws/jobs/{id}?since=<seq>`.
+- `training.py` — Fizgig runner & `/api/training/*` router: presets, checks, dataset snapshot in `output/training/<run>/`, cache/train jobs, pause/resume. Paths live in a local-only settings file; never execute anything from a project folder.
 - `image_ops.py` — `ImageEditState` models, effects/chroma-key/orientation/edit/export pipeline, manifest I/O.
 - `settings_store.py` — Global `AppSettings`, recent projects, banned tag filtering, project cleanup.
 - `inpaint.py` — Mask decoding, OpenCV/LaMa inpainting (SDXL delegates to `genedit.py`).
@@ -50,14 +53,15 @@ run.bat
 - `types.ts` — TS types & defaults mirroring backend state.
 - `api.ts` — Fetch wrapper for backend REST endpoints.
 - `App.tsx` — Workspace state, persistence, WS progress, view routing.
-- `components/` — `EditorCanvas.tsx` (Konva crop/pan/eyedropper/mask brush), `ColorPanel.tsx`, `TransformPanel.tsx`, `InpaintPanel.tsx`, `CaptionPanel.tsx`, `GalleryLanding.tsx`, `BulkTransformView.tsx`, `BulkTagsView.tsx`, `SettingsView.tsx`.
+- `components/` — `EditorCanvas.tsx` (Konva crop/pan/eyedropper/mask brush), `ColorPanel.tsx`, `TransformPanel.tsx`, `InpaintPanel.tsx`, `CaptionPanel.tsx`, `GalleryLanding.tsx`, `BulkTransformView.tsx`, `BulkTagsView.tsx`, `SettingsView.tsx`, `Jobs.tsx` (header button & live log/cancel dialog), `TrainingView.tsx` (preset form, Fizgig paths, runs & previews).
 
 ## Output Layout (`output_dir/`)
 
 - `project.loraproj.json`, `.studio_manifest.json`
 - `.thumb_cache/`, `.inpaint_cache/` (`.pending/` = unapplied preview), `.bg_cache/`, `.matte_cache/`, `.mask_cache/`
 - `export/` (images + `.txt` captions mirroring subfolders), `export_masks/` (when `export_mask_folder` is on; cleanup accepts both via `is_export_file`)
-- Removing a project with `delete_files=True` deletes only the app files/caches above and `.studio_manifest.json.*.bak` — never sources or exports.
+- `training/<run>/` — Dataset copy, caches, `run.json`, and `output/` (LoRAs & previews); never deleted by project cleanup.
+- Removing a project with `delete_files=True` deletes only the app files/caches above and `.studio_manifest.json.*.bak` — never sources, exports, or training runs.
 
 ## Gotchas
 

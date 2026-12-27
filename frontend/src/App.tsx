@@ -18,6 +18,7 @@ import {
   Sparkles,
   Tags,
   Trash2,
+  Dumbbell,
 } from 'lucide-react';
 import { api, ApiError } from './api';
 import { BulkTagsView } from './components/BulkTagsView';
@@ -35,9 +36,11 @@ import { GallerySidebar } from './components/GallerySidebar';
 import { DEFAULT_IMAGE_FILTER, filterImages } from './imageFilter';
 import { InlineExportName } from './components/InlineExportName';
 import { InpaintPanel } from './components/InpaintPanel';
+import { Jobs } from './components/Jobs';
 import { EditPreview, toReference, type EditReference } from './components/QwenEdit';
 import { MaskPanel } from './components/MaskPanel';
 import { SettingsView } from './components/SettingsView';
+import { TrainingView } from './components/TrainingView';
 import { TransformPanel } from './components/TransformPanel';
 import {
   DEFAULT_CHROMA_KEY,
@@ -2023,6 +2026,7 @@ export default function App() {
               { id: 'editor', label: 'Editor', icon: ImageIcon },
               { id: 'bulk-transform', label: 'Bulk Transform', icon: SlidersHorizontal },
               { id: 'bulk-tags', label: 'Bulk Tags', icon: Tags },
+              { id: 'training', label: 'Training', icon: Dumbbell },
               { id: 'settings', label: 'Settings', icon: Settings },
             ] as const
           ).map(({ id, label, icon: Icon }) => {
@@ -2051,6 +2055,7 @@ export default function App() {
 
         {/* GPU / VRAM */}
         <div className="ml-auto flex items-center gap-2 shrink-0">
+          <Jobs />
           {health && (
             <div className="hidden md:flex items-center gap-1.5 px-2 py-1 rounded bg-zinc-950 border border-zinc-800 text-[11px] text-zinc-400">
               <Cpu className={`w-3.5 h-3.5 ${health.cuda_available ? 'text-emerald-400' : 'text-amber-400'}`} />
@@ -2145,6 +2150,8 @@ export default function App() {
           onFindReplace={handleFindReplace}
           onOpenImage={handleOpenImageInEditor}
         />
+      ) : view === 'training' ? (
+        <TrainingView key={`${workspaceDir}|${outputDir}`} />
       ) : view === 'settings' ? (
         <SettingsView
           settings={settings}

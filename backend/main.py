@@ -36,7 +36,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from starlette.routing import Route
 
 from captioner import CaptionConfig, caption_service, merge_caption
-from genedit import MAX_REFERENCES, GenEditError, genedit_service
+from genedit import MAX_REFERENCES, GenEditError, free_comfy_memory, genedit_service
+from gpu import GpuBusyError
 from image_ops import (
     ChromaKeySettings,
     ColorAdjustments,
@@ -85,6 +86,8 @@ from image_ops import (
     unorient_image,
 )
 from inpaint import InpaintMethod, inpaint_service
+from jobs import JobManager
+from jobs_api import build_jobs_router
 from matting import matte_rel, matting_service
 from mcp_server import build_mcp_server
 from settings_store import (
@@ -102,6 +105,7 @@ from settings_store import (
     save_settings,
     write_and_record_project,
 )
+from training import TrainingSource, build_training_router
 from upscaler import upscale_service
 
 _active_mcp_app: Any = None
@@ -117,7 +121,10 @@ async def _lifespan(_app: FastAPI):
         stateless_http=True,
     )
     async with mcp_srv.session_manager.run():
-        yield
+        try:
+            yield
+        finally:
+            job_manager.shutdown()
     _active_mcp_app = None
 
 
@@ -257,6 +264,11 @@ app.add_middleware(_TrustedAccessMiddleware)
 @app.exception_handler(GenEditError)
 def _genedit_failed(_request: Any, exc: GenEditError) -> JSONResponse:
     return JSONResponse({"detail": str(exc)}, status_code=502)
+
+
+@app.exception_handler(GpuBusyError)
+def _gpu_busy(_request: Any, exc: GpuBusyError) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=409)
 
 
 @dataclass(frozen=True)
@@ -2958,14 +2970,47 @@ def update_settings(settings: AppSettings) -> dict[str, Any]:
     return saved.model_dump()
 
 
-@app.post("/api/models/unload")
-def unload_models() -> dict[str, Any]:
-    unloaded = [
+def _unload_all_models() -> list[str]:
+    return [
         *inpaint_service.unload(),
         *caption_service.unload(),
         *upscale_service.unload(),
         *matting_service.unload(),
     ]
+
+
+def _free_gpu_for_job() -> None:
+    _unload_all_models()
+    free_comfy_memory()  # ComfyUI keeps its models loaded between runs
+
+
+job_manager = JobManager(on_start=_free_gpu_for_job)
+app.include_router(build_jobs_router(job_manager))
+
+
+def _training_source() -> TrainingSource:
+    ws = session.current()
+    images = [(rel, path, ws.snapshot(rel)) for rel, path in _workspace_images().items()]
+
+    def prepare(rel: str, path: Path, state: ImageEditState) -> ImageEditState:
+        if needs_matte(state.chroma_key):
+            _ensure_matte(ws, rel, path)
+            state.matte_file = ws.snapshot(rel).matte_file
+        return state
+
+    return TrainingSource(
+        ws.out_dir, [item for item in images if not item[2].excluded], prepare, _free_gpu_for_job
+    )
+
+
+app.include_router(
+    build_training_router(job_manager, _training_source, lambda: session.current().out_dir, _require_local)
+)
+
+
+@app.post("/api/models/unload")
+def unload_models() -> dict[str, Any]:
+    unloaded = _unload_all_models()
     _, _, vram_mb = _gpu_status()
     return {"unloaded": unloaded, "vram_allocated_mb": vram_mb}
 
