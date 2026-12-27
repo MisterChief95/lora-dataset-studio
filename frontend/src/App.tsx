@@ -14,15 +14,17 @@ import {
   Palette,
   RefreshCw,
   Settings,
+  ScanSearch,
   SlidersHorizontal,
   Sparkles,
   Tags,
   Trash2,
   Dumbbell,
 } from 'lucide-react';
-import { api, ApiError } from './api';
+import { api, ApiError, curationApi } from './api';
 import { BulkTagsView } from './components/BulkTagsView';
 import { BulkTransformView } from './components/BulkTransformView';
+import { CurationView } from './components/CurationView';
 import { CaptionPanel } from './components/CaptionPanel';
 import { ColorPanel } from './components/ColorPanel';
 import {
@@ -2026,6 +2028,7 @@ export default function App() {
               { id: 'editor', label: 'Editor', icon: ImageIcon },
               { id: 'bulk-transform', label: 'Bulk Transform', icon: SlidersHorizontal },
               { id: 'bulk-tags', label: 'Bulk Tags', icon: Tags },
+              { id: 'review', label: 'Review', icon: ScanSearch },
               { id: 'training', label: 'Training', icon: Dumbbell },
               { id: 'settings', label: 'Settings', icon: Settings },
             ] as const
@@ -2148,6 +2151,18 @@ export default function App() {
           onBulkAction={handleBulkTagAction}
           onRenameTag={handleRenameTag}
           onFindReplace={handleFindReplace}
+          onOpenImage={handleOpenImageInEditor}
+        />
+      ) : view === 'review' ? (
+        <CurationView
+          key={`${workspaceDir}|${outputDir}`}
+          images={images}
+          cacheKeys={cacheKeys}
+          onScan={async (distance) => {
+            await flushStateSaves();
+            return curationApi.scan(distance);
+          }}
+          onSetExcluded={handleSetExcluded}
           onOpenImage={handleOpenImageInEditor}
         />
       ) : view === 'training' ? (
