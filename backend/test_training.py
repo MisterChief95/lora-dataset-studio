@@ -42,7 +42,7 @@ if Path("wait").exists():
         time.sleep(0.05)
     print("[pause] requested at epoch 1. Exiting cleanly")
     sys.exit(0)
-print("epoch 2/2  avr_loss=0.1000")
+print("\\rsteps: 100%|##########| 2/2 [00:02<00:00, 1.0it/s, avr_loss=0.1100]INFO:__main__:epoch 2/2  avr_loss=0.1000")
 """
 
 

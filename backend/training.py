@@ -381,9 +381,10 @@ def _follow(ctx: JobContext) -> Callable[[str], None]:
         if match := _STEP_LINE.match(line):
             loss = _LOSS.search(line)
             ctx.set_progress(step=int(match[1]), total=int(match[2]), **({"loss": float(loss[1])} if loss else {}))
-        elif match := _EPOCH_LINE.search(line):
+        # Not exclusive: Fizgig logs these on the end of the progress bar's line
+        if match := _EPOCH_LINE.search(line):
             ctx.set_progress(epoch=int(match[1]), epochs=int(match[2]), loss=float(match[3]))
-        elif "[pause] requested" in line:
+        if "[pause] requested" in line:
             ctx.set_progress(paused=True)
 
     return on_line
