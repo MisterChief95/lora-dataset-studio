@@ -1,4 +1,5 @@
 import type {
+  CurationReport,
   AppSettings,
   BackgroundItem,
   BulkTagAction,
@@ -59,6 +60,10 @@ const json = (method: string, body: unknown): RequestInit => ({
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify(body),
 });
+
+export const curationApi = {
+  scan: (distance: number) => request<CurationReport>(`/api/curation/scan?distance=${distance}`),
+};
 
 export const trainingApi = {
   setup: () => request<TrainingSetup>('/api/training/config'),

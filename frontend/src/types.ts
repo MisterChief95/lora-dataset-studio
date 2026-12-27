@@ -175,7 +175,7 @@ export interface HealthInfo {
 
 export type EditorTool = 'crop' | 'mask' | 'train-mask' | 'pan' | 'eyedropper' | 'bg-adjust';
 export type RightTab = 'transform' | 'color' | 'inpaint' | 'mask' | 'caption';
-export type AppView = 'gallery' | 'editor' | 'bulk-transform' | 'bulk-tags' | 'training' | 'settings';
+export type AppView = 'gallery' | 'editor' | 'bulk-transform' | 'bulk-tags' | 'review' | 'training' | 'settings';
 
 export type BulkTagAction = 'add_prefix' | 'add_suffix' | 'remove_tags' | 'strip_banned';
 
@@ -206,6 +206,21 @@ export interface BulkTransformRequest {
   upscale_preset?: UpscalePreset | null;
   upscale_model_path?: string | null;
   reset_transforms?: boolean;
+}
+
+export interface CurationImage {
+  name: string;
+  width: number;
+  height: number;
+  sharpness: number;
+  excluded: boolean;
+}
+
+export interface CurationReport {
+  images: CurationImage[];
+  /** Groups of look-alike names, the one worth keeping first. */
+  duplicates: string[][];
+  unreadable: string[];
 }
 
 export type ThumbnailFit = 'cover' | 'contain';

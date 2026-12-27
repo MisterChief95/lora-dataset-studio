@@ -52,6 +52,9 @@ Paint masks directly on the canvas (brush, eraser, adjustable size) to remove wa
 - **Global Settings:** Import/export `.txt` banned/deprecated tag lists (automatically filtered during captioning), set new-image defaults, switch thumbnail fit (`cover` / `contain`), purge thumbnail cache, and scale UI font size (`80%–150%`).
 - **VRAM Control:** Live GPU memory indicator and one-click **Unload VRAM** button.
 
+### Dataset Review
+The **Review** tab flags near-duplicate, blurry and small images, measured on the cropped region. It only suggests: you exclude one image, a whole list, or everything but the best of a duplicate group, and can undo it. It runs on the CPU and needs no model.
+
 ### LoRA Training (Fizgig)
 Train from the **Training** tab with your own [Fizgig](https://github.com/shootthesound/Fizgig) install, for SDXL, Anima, Z-Image (Turbo and Base), Qwen-Image 2.1 and FLUX.2 Klein 9B.
 - Install Fizgig with its own installer and download the model files it needs. Set its folder and the file paths on the Training tab (only from the computer running the app).
