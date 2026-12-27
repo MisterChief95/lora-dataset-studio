@@ -1108,7 +1108,9 @@ def export_image(
     mode: ExportMode = "all",
     mask_suffix: str = "_mask",
     mask_folder: bool = False,
+    destination: Path | None = None,
 ) -> tuple[Path | None, Path | None, Path | None, tuple[int, int] | None]:
+    """Write one image with its caption and mask under export/, or all three into `destination` (mode "all")."""
     out_img_path = expected_export_path(
         source_path,
         output_dir,
@@ -1116,6 +1118,8 @@ def export_image(
         rel_dir=rel_dir,
         override_stem=override_stem,
     )
+    if destination is not None:
+        out_img_path = destination / f"{override_stem or source_path.stem}.{state.output_format}"
     target_dir = out_img_path.parent
     caption_text = state.caption.strip()
 
@@ -1188,14 +1192,18 @@ def export_image(
         with Image.open(mask_src_path) as raw_m:
             mask_l = raw_m.convert("L")
         processed_mask = apply_mask_edits(mask_l, state, target_size=processed.size)
-        out_mask_path = expected_mask_export_path(
-            source_path,
-            output_dir,
-            state,
-            rel_dir=rel_dir,
-            override_stem=override_stem,
-            mask_suffix=mask_suffix,
-            mask_folder=mask_folder,
+        out_mask_path = (
+            target_dir / f"{out_img_path.stem}{sanitize_mask_suffix(mask_suffix)}.png"
+            if destination is not None
+            else expected_mask_export_path(
+                source_path,
+                output_dir,
+                state,
+                rel_dir=rel_dir,
+                override_stem=override_stem,
+                mask_suffix=mask_suffix,
+                mask_folder=mask_folder,
+            )
         )
         out_mask_path.parent.mkdir(parents=True, exist_ok=True)
         save_image(processed_mask, out_mask_path, format="PNG")
